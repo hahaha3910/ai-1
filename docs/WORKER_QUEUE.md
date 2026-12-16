@@ -102,7 +102,7 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 ## 5. 검증 (실제 연결 전)
 
 ```
-python3 -m unittest tests.test_queue_server -v      # 48 tests
+python3 -m unittest tests.test_queue_server -v      # 50 tests
 python3 -m unittest tests.test_issue_worker_token -v
 ```
 
