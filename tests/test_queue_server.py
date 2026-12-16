@@ -35,20 +35,29 @@ def _raw_token() -> str:
 
 
 def _entry(raw: str, *, ttl: float = 3600.0, scopes=(SCOPE_POLL, SCOPE_REPORT),
-           worker_id: str = "", agent_id: str = "", revoked: bool = False, token_id: str = "wt-test") -> dict:
+           worker_id: str = "win-pc-01", agent_id: str = "pickle-1", revoked: bool = False, token_id: str = "wt-test") -> dict:
+    # v0.6.4 (GPT-DEV-037): worker_id·agent_id 바인딩은 필수 — 기본값은 win-pc-01/pickle-1
     entry = {
         "token_id": token_id,
         "sha256": sha256_hex(raw),
         "expires_at": time.time() + ttl,
         "scopes": list(scopes),
+        "worker_id": worker_id,
+        "agent_id": agent_id,
     }
-    if worker_id:
-        entry["worker_id"] = worker_id
-    if agent_id:
-        entry["agent_id"] = agent_id
     if revoked:
         entry["revoked"] = True
     return entry
+
+
+def _unbound_entry(raw: str, *, token_id: str = "wt-unbound") -> dict:
+    """바인딩이 없는 구버전 토큰 항목 (거부 검증용)."""
+    return {
+        "token_id": token_id,
+        "sha256": sha256_hex(raw),
+        "expires_at": time.time() + 3600,
+        "scopes": [SCOPE_POLL, SCOPE_REPORT],
+    }
 
 
 def _task(task_id: str = "T-900", **kw) -> dict:
@@ -83,6 +92,9 @@ class QueueServerTestCase(unittest.TestCase):
         self.clock = FakeClock()
         self.poll_token = _raw_token()
         self.report_token = _raw_token()
+        self.pc2_token = _raw_token()
+        self.pc2_pickle2_token = _raw_token()
+        self.pc96_token = _raw_token()
         self.kwargs = {}
         self.store = QueueStore(
             self.state_dir,
@@ -97,6 +109,12 @@ class QueueServerTestCase(unittest.TestCase):
                 "tokens": [
                     _entry(self.poll_token, scopes=(SCOPE_POLL,), token_id="wt-poll"),
                     _entry(self.report_token, scopes=(SCOPE_POLL, SCOPE_REPORT), token_id="wt-report"),
+                    _entry(self.pc2_token, scopes=(SCOPE_POLL, SCOPE_REPORT), worker_id="win-pc-02",
+                           agent_id="pickle-1", token_id="wt-pc2"),
+                    _entry(self.pc2_pickle2_token, scopes=(SCOPE_POLL, SCOPE_REPORT), worker_id="win-pc-02",
+                           agent_id="pickle-2", token_id="wt-pc2-p2"),
+                    _entry(self.pc96_token, scopes=(SCOPE_POLL, SCOPE_REPORT), worker_id="win-pc-96",
+                           agent_id="pickle-1", token_id="wt-pc96"),
                 ]
             }
         )
@@ -195,7 +213,7 @@ class HealthAndAuthTests(QueueServerTestCase):
             "POST", "/results",
             {"worker_token": self.report_token, "worker_id": "win-pc-01", "task_id": "T-900", "attempt": 1},
         )
-        self.assertEqual(payload["code"], "LEASE_NOT_FOUND")  # 인증은 통과, lease 만 없음
+        self.assertEqual(payload["code"], "LEASE_REQUIRED")  # 인증은 통과, 필수 lease_id 누락 (v0.6.4)
         status, payload = self.call(
             "POST", "/tasks",
             {"worker_token": self.poll_token, "worker_id": "win-pc-01", "limit": 1},
@@ -274,6 +292,8 @@ class RegistryTests(unittest.TestCase):
         public = json.dumps(registry.public())
         self.assertNotIn(raw, public)
         self.assertIn("wt-test", public)
+        self.assertIn("win-pc-01", public)
+        self.assertIn("pickle-1", public)
 
 
 class EnqueueTests(QueueServerTestCase):
@@ -318,7 +338,7 @@ class LeaseTests(QueueServerTestCase):
         lock = threading.Lock()
 
         def worker(index: int) -> None:
-            status, payload = self.poll(worker=f"pc-{index:02d}")
+            status, payload = self.poll(worker="win-pc-01")
             with lock:
                 results.append(len(payload.get("tasks", [])))
 
@@ -345,14 +365,29 @@ class LeaseTests(QueueServerTestCase):
     def test_agent_filter(self):
         self.store.enqueue(_task("T-200", agent_id="pickle-1"))
         self.store.enqueue(_task("T-201", agent_id="pickle-2"))
-        status, payload = self.call("POST", "/lease", {"worker_id": "win-pc-01", "agent_id": "pickle-2"}, token=self.poll_token)
+        status, payload = self.call(
+            "POST", "/lease", {"worker_id": "win-pc-02", "agent_id": "pickle-2"}, token=self.pc2_pickle2_token
+        )
         self.assertEqual([t["task_id"] for t in payload["leases"]], ["T-201"])
+        # 토큰에 묶인 agent_id 와 다른 요청은 403 WORKER_AGENT_MISMATCH (v0.6.4)
+        status, bad = self.call(
+            "POST", "/lease", {"worker_id": "win-pc-02", "agent_id": "pickle-2"}, token=self.pc2_token
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(bad["code"], "WORKER_AGENT_MISMATCH")
+        # agent_id 생략 시 토큰 바인딩(pickle-1) 값이 사용된다
+        self.store.enqueue(_task("T-202", agent_id="pickle-1"))
+        status, implicit = self.call("POST", "/lease", {"worker_id": "win-pc-02", "limit": 5}, token=self.pc2_token)
+        self.assertEqual(sorted(t["task_id"] for t in implicit["leases"]), ["T-200", "T-202"])
 
     def test_fencing_token_increases(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
         first = payload["tasks"][0]
-        self.complete(task_id="T-900", attempt=1, fencing_token=first["fencing_token"])
+        status, done = self.complete(task_id="T-900", attempt=1, lease_id=first["lease_id"],
+                                     fencing_token=first["fencing_token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(done["status"], "DONE")
         self.store.enqueue(_task("T-901"))
         _, payload = self.poll()
         self.assertEqual(payload["tasks"][0]["fencing_token"], 2)
@@ -362,42 +397,58 @@ class HeartbeatCheckpointTests(QueueServerTestCase):
     def test_heartbeat_extends_lease(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
         self.clock.advance(500)
-        status, beat = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.poll_token)
+        status, beat = self.call("POST", "/heartbeat", {
+            "worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": task["fencing_token"]
+        }, token=self.poll_token)
         self.assertEqual(status, 200)
         self.assertFalse(beat["stop"])
         self.clock.advance(400)  # 900s after the lease but only 400s after the heartbeat
-        status, done = self.complete(task_id="T-900", attempt=1, lease_id=lease_id)
+        status, done = self.complete(task_id="T-900", attempt=1, lease_id=lease_id,
+                                     fencing_token=task["fencing_token"])
         self.assertEqual(status, 200)
         self.assertEqual(done["status"], "DONE")
 
-    def test_heartbeat_without_lease(self):
-        # 기존 worker 클라이언트는 lease 없이 생존 신고만 보낸다 — 수용하되 연장은 없음
+    def test_heartbeat_requires_lease_and_fencing(self):
+        # v0.6.4: lease 없는 생존 신고는 409 LEASE_REQUIRED
         status, payload = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "status": "IDLE"}, token=self.poll_token)
-        self.assertEqual(status, 200)
-        self.assertTrue(payload["ok"])
-        self.assertFalse(payload["lease_extended"])
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "LEASE_REQUIRED")
+        # lease 는 있어도 fencing_token 이 없으면 409 FENCING_MISMATCH
+        self.store.enqueue(_task())
+        _, polled = self.poll()
+        lease_id = polled["tasks"][0]["lease_id"]
+        status, payload = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.poll_token)
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "FENCING_MISMATCH")
 
     def test_heartbeat_unknown_lease(self):
-        status, payload = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "lease_id": "ls_missing"}, token=self.poll_token)
+        status, payload = self.call("POST", "/heartbeat", {
+            "worker_id": "win-pc-01", "lease_id": "ls_missing", "fencing_token": 1
+        }, token=self.poll_token)
         self.assertEqual(status, 404)
         self.assertEqual(payload["code"], "LEASE_NOT_FOUND")
 
     def test_checkpoint_seq_and_extend(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
+        fence = task["fencing_token"]
         status, first = self.call(
             "POST", "/checkpoint",
-            {"worker_id": "win-pc-01", "lease_id": lease_id, "checkpoint": {"progress": 40, "remaining": ["b"]}},
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": fence,
+             "checkpoint": {"progress": 40, "remaining": ["b"]}},
             token=self.poll_token,
         )
         self.assertEqual(status, 200)
         self.assertEqual(first["checkpoint_seq"], 1)
         status, second = self.call(
             "POST", "/checkpoint",
-            {"worker_id": "win-pc-01", "lease_id": lease_id, "checkpoint": {"progress": 70}},
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": fence,
+             "checkpoint": {"progress": 70}},
             token=self.poll_token,
         )
         self.assertEqual(second["checkpoint_seq"], 2)
@@ -407,10 +458,11 @@ class HeartbeatCheckpointTests(QueueServerTestCase):
     def test_checkpoint_rejects_oversized_payload(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
         status, body = self.call(
             "POST", "/checkpoint",
-            {"worker_id": "win-pc-01", "lease_id": lease_id, "checkpoint": {"blob": "x" * 20000}},
+            {"worker_id": "win-pc-01", "lease_id": task["lease_id"], "fencing_token": task["fencing_token"],
+             "checkpoint": {"blob": "x" * 20000}},
             token=self.poll_token,
         )
         self.assertEqual(status, 400)
@@ -439,12 +491,14 @@ class ExpiryTests(QueueServerTestCase):
     def test_stale_holder_cannot_complete_after_expiry(self):
         self.store.enqueue(_task())
         _, first = self.poll()
+        first_task = first["tasks"][0]
         self.clock.advance(601)
-        _, second = self.poll(worker="win-pc-96")
+        _, second = self.poll(worker="win-pc-96", token=self.pc96_token)
         new_fencing = second["tasks"][0]["fencing_token"]
-        self.assertGreater(new_fencing, first["tasks"][0]["fencing_token"])
+        self.assertGreater(new_fencing, first_task["fencing_token"])
         status, payload = self.complete(
-            task_id="T-900", attempt=1, fencing_token=first["tasks"][0]["fencing_token"]
+            task_id="T-900", attempt=1, lease_id=first_task["lease_id"],
+            fencing_token=first_task["fencing_token"],
         )
         self.assertIn(status, (404, 403, 409))
         self.assertIn(payload["code"], ("FENCING_MISMATCH", "LEASE_NOT_HELD", "LEASE_NOT_FOUND", "ATTEMPT_MISMATCH"))
@@ -453,40 +507,54 @@ class ExpiryTests(QueueServerTestCase):
 class CompletionTests(QueueServerTestCase):
     def test_success_is_done_and_idempotent(self):
         self.store.enqueue(_task())
-        self.poll()
-        status, first = self.complete(task_id="T-900", attempt=1, result={"sha256": "00"})
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, first = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                     fencing_token=task["fencing_token"], result={"sha256": "00"})
         self.assertEqual(status, 200)
         self.assertEqual(first["status"], "DONE")
-        status, second = self.complete(task_id="T-900", attempt=1, result={"sha256": "11"})
+        # 같은 lease_id·fencing_token 재전송은 멱등 DUPLICATE (기존 결과 유지, 덮어쓰기 0)
+        status, second = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                      fencing_token=task["fencing_token"], result={"sha256": "11"})
         self.assertEqual(status, 200)
         self.assertEqual(second["status"], "DUPLICATE")
         self.assertEqual(second["previous"], {"sha256": "00"})
         self.assertEqual(self.store.task("T-900")["task"]["status"], "done")
+        state = json.loads((self.state_dir / "queue_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(state["completed"]), 1)
+        self.assertEqual(state["tasks"]["T-900"]["last_result"]["result"], {"sha256": "00"})
 
     def test_other_worker_cannot_complete(self):
         self.store.enqueue(_task())
-        self.poll(worker="win-pc-01")
-        status, payload = self.complete(worker_id="win-pc-02", task_id="T-900", attempt=1)
+        _, polled = self.poll(worker="win-pc-01")
+        task = polled["tasks"][0]
+        status, payload = self.complete(
+            worker_id="win-pc-02", task_id="T-900", attempt=1,
+            lease_id=task["lease_id"], fencing_token=task["fencing_token"], _token=self.pc2_token,
+        )
         self.assertEqual(status, 403)
         self.assertEqual(payload["code"], "LEASE_NOT_HELD")
 
     def test_attempt_mismatch(self):
         self.store.enqueue(_task())
-        self.poll()
-        status, payload = self.complete(task_id="T-900", attempt=4)
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, payload = self.complete(task_id="T-900", attempt=4, lease_id=task["lease_id"],
+                                        fencing_token=task["fencing_token"])
         self.assertEqual(status, 409)
         self.assertEqual(payload["code"], "ATTEMPT_MISMATCH")
 
     def test_unknown_task(self):
-        status, payload = self.complete(task_id="T-missing", attempt=1)
+        status, payload = self.complete(task_id="T-missing", attempt=1, lease_id="ls_missing", fencing_token=1)
         self.assertEqual(status, 404)
         self.assertEqual(payload["code"], "TASK_NOT_FOUND")
 
     def test_progress_phase_keeps_lease(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
-        status, progress = self.complete(task_id="T-900", attempt=1, lease_id=lease_id, status="RUNNING", phase="progress")
+        task = payload["tasks"][0]
+        status, progress = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                         fencing_token=task["fencing_token"], status="RUNNING", phase="progress")
         self.assertEqual(status, 200)
         self.assertEqual(progress["status"], "PROGRESS")
         self.assertEqual(self.store.task("T-900")["task"]["status"], "leased")
@@ -494,17 +562,21 @@ class CompletionTests(QueueServerTestCase):
     def test_seq_must_increase(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
-        status, _ = self.complete(task_id="T-900", attempt=1, lease_id=lease_id, phase="progress", seq=5)
+        task = payload["tasks"][0]
+        status, _ = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                  fencing_token=task["fencing_token"], phase="progress", seq=5)
         self.assertEqual(status, 200)
-        status, body = self.complete(task_id="T-900", attempt=1, lease_id=lease_id, phase="progress", seq=3)
+        status, body = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                     fencing_token=task["fencing_token"], phase="progress", seq=3)
         self.assertEqual(status, 409)
         self.assertEqual(body["code"], "SEQ_OUT_OF_ORDER")
 
     def test_failure_retries_then_fails(self):
         self.store.enqueue(_task())
-        self.poll()
-        status, first = self.complete(task_id="T-900", attempt=1, status="ERROR", error="boom", defer_seconds=30)
+        _, polled = self.poll()
+        first_task = polled["tasks"][0]
+        status, first = self.complete(task_id="T-900", attempt=1, lease_id=first_task["lease_id"],
+                                      fencing_token=first_task["fencing_token"], status="ERROR", error="boom", defer_seconds=30)
         self.assertEqual(status, 200)
         self.assertEqual(first["status"], "RETRY_QUEUED")
         self.assertEqual(first["attempt"], 2)
@@ -512,19 +584,38 @@ class CompletionTests(QueueServerTestCase):
         self.assertEqual(payload["tasks"], [])  # deferred
         self.clock.advance(31)
         status, payload = self.poll()
-        self.assertEqual(payload["tasks"][0]["attempt"], 2)
-        status, second = self.complete(task_id="T-900", attempt=2, status="DENIED")
+        second_task = payload["tasks"][0]
+        self.assertEqual(second_task["attempt"], 2)
+        status, second = self.complete(task_id="T-900", attempt=2, lease_id=second_task["lease_id"],
+                                       fencing_token=second_task["fencing_token"], status="DENIED")
         self.assertEqual(second["status"], "FAILED")
         self.assertEqual(second["task_status"], "failed")
 
     def test_release_flag_requeues_immediately(self):
         self.store.enqueue(_task())
-        self.poll()
-        status, body = self.complete(task_id="T-900", attempt=1, status="STOPPED", release=True, defer_seconds=120)
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, body = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                     fencing_token=task["fencing_token"], status="STOPPED", release=True, defer_seconds=120)
         self.assertEqual(status, 200)
         self.assertEqual(body["task_status"], "queued")
         status, payload = self.poll()
         self.assertEqual(len(payload["tasks"]), 1)
+
+    def test_result_requires_lease_and_fencing(self):
+        self.store.enqueue(_task())
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, payload = self.complete(task_id="T-900", attempt=1, fencing_token=task["fencing_token"])
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "LEASE_REQUIRED")
+        status, payload = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"])
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "FENCING_MISMATCH")
+        status, payload = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"], fencing_token=999)
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "FENCING_MISMATCH")
+        self.assertEqual(self.store.task("T-900")["task"]["status"], "leased")
 
 
 class RequireFencingTests(QueueServerTestCase):
@@ -532,15 +623,18 @@ class RequireFencingTests(QueueServerTestCase):
 
     def test_result_without_fencing_rejected(self):
         self.store.enqueue(_task())
-        self.poll()
-        status, payload = self.complete(task_id="T-900", attempt=1)
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, payload = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"])
         self.assertEqual(status, 409)
         self.assertEqual(payload["code"], "FENCING_MISMATCH")
 
     def test_result_with_fencing_accepted(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        status, done = self.complete(task_id="T-900", attempt=1, fencing_token=payload["tasks"][0]["fencing_token"])
+        task = payload["tasks"][0]
+        status, done = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                     fencing_token=task["fencing_token"])
         self.assertEqual(status, 200)
         self.assertEqual(done["status"], "DONE")
 
@@ -550,16 +644,22 @@ class StopFlagTests(QueueServerTestCase):
         self.store.enqueue(_task())
         self.store.enqueue(_task("T-901"))
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
-        status, heartbeat = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.poll_token)
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
+        fence = task["fencing_token"]
+        status, heartbeat = self.call("POST", "/heartbeat", {
+            "worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": fence
+        }, token=self.poll_token)
         self.assertFalse(heartbeat["stop"])
         self.store.set_stop(True, "test")
         status, blocked = self.poll()
         self.assertTrue(blocked["stop"])
         self.assertEqual(blocked["tasks"], [])
-        status, heartbeat = self.call("POST", "/heartbeat", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.poll_token)
+        status, heartbeat = self.call("POST", "/heartbeat", {
+            "worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": fence
+        }, token=self.poll_token)
         self.assertTrue(heartbeat["stop"])
-        status, done = self.complete(task_id="T-900", attempt=1, lease_id=lease_id)
+        status, done = self.complete(task_id="T-900", attempt=1, lease_id=lease_id, fencing_token=fence)
         self.assertEqual(done["status"], "DONE")
         self.store.set_stop(False)
         status, resumed = self.poll()
@@ -575,32 +675,74 @@ class HandoffTests(QueueServerTestCase):
     def test_handoff_accept_transfers_fencing(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
         status, handoff = self.call(
             "POST", "/handoff",
-            {"worker_id": "win-pc-01", "lease_id": lease_id, "to_worker_id": "win-pc-02",
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": task["fencing_token"],
+             "to_worker_id": "win-pc-02",
              "reason": "pickle-1 quota", "checkpoint": {"progress": 55, "remaining": ["report"]}},
             token=self.report_token,
         )
         self.assertEqual(status, 200)
         self.assertEqual(handoff["task_status"], "handoff_pending")
         handoff_id = handoff["handoff_id"]
+        # 같은 lease 로 인계 재전송은 멱등 DUPLICATE
+        status, handoff_dup = self.call(
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": task["fencing_token"],
+             "to_worker_id": "win-pc-02"},
+            token=self.report_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(handoff_dup["status"], "DUPLICATE")
+        self.assertEqual(handoff_dup["handoff_id"], handoff_id)
         status, accepted = self.call(
-            "POST", "/handoff/accept", {"worker_id": "win-pc-02", "handoff_id": handoff_id}, token=self.poll_token
+            "POST", "/handoff/accept", {"worker_id": "win-pc-02", "handoff_id": handoff_id}, token=self.pc2_token
         )
         self.assertEqual(status, 200)
         self.assertEqual(accepted["status"], "ACCEPTED")
-        self.assertGreater(accepted["fencing_token"], payload["tasks"][0]["fencing_token"])
+        self.assertGreater(accepted["fencing_token"], task["fencing_token"])
         status, done = self.complete(worker_id="win-pc-02", task_id="T-900", attempt=1,
-                                     fencing_token=accepted["fencing_token"])
+                                     lease_id=accepted["lease_id"], fencing_token=accepted["fencing_token"],
+                                     _token=self.pc2_token)
         self.assertEqual(done["status"], "DONE")
+
+    def test_handoff_requires_lease_and_fencing(self):
+        self.store.enqueue(_task())
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, payload = self.call(
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "task_id": "T-900", "fencing_token": task["fencing_token"]},
+            token=self.report_token,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "LEASE_REQUIRED")
+        status, payload = self.call(
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "lease_id": task["lease_id"]},
+            token=self.report_token,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "FENCING_MISMATCH")
+        status, payload = self.call(
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "lease_id": task["lease_id"], "fencing_token": 999},
+            token=self.report_token,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "FENCING_MISMATCH")
 
     def test_cancel_requeues_task(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
         _, handoff = self.call(
-            "POST", "/handoff", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.report_token
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": task["fencing_token"]},
+            token=self.report_token
         )
         status, cancelled = self.call(
             "POST", "/handoff/cancel", {"worker_id": "win-pc-01", "handoff_id": handoff["handoff_id"]},
@@ -614,9 +756,12 @@ class HandoffTests(QueueServerTestCase):
     def test_cancel_twice_conflicts(self):
         self.store.enqueue(_task())
         _, payload = self.poll()
-        lease_id = payload["tasks"][0]["lease_id"]
+        task = payload["tasks"][0]
+        lease_id = task["lease_id"]
         _, handoff = self.call(
-            "POST", "/handoff", {"worker_id": "win-pc-01", "lease_id": lease_id}, token=self.report_token
+            "POST", "/handoff",
+            {"worker_id": "win-pc-01", "lease_id": lease_id, "fencing_token": task["fencing_token"]},
+            token=self.report_token
         )
         self.call("POST", "/handoff/cancel", {"worker_id": "win-pc-01", "handoff_id": handoff["handoff_id"]},
                   token=self.report_token)
@@ -629,7 +774,7 @@ class HandoffTests(QueueServerTestCase):
 
     def test_accept_unknown_handoff(self):
         status, payload = self.call(
-            "POST", "/handoff/accept", {"worker_id": "win-pc-02", "handoff_id": "ho_missing"}, token=self.poll_token
+            "POST", "/handoff/accept", {"worker_id": "win-pc-02", "handoff_id": "ho_missing"}, token=self.pc2_token
         )
         self.assertEqual(status, 404)
         self.assertEqual(payload["code"], "HANDOFF_NOT_FOUND")
@@ -828,6 +973,112 @@ class BodyAuthScopeBindingTests(unittest.TestCase):
         self.assertEqual(status, 401, payload)
         self.assertEqual(payload["code"], "TOKEN_MISSING")
         self.assertEqual(self.store.status()["leases"], 0)
+
+
+class Hardening037Tests(QueueServerTestCase):
+    """GPT-DEV-037: agent/worker 필수 바인딩·대상 PC 제한·lease/fencing 필수·재전송 멱등성."""
+
+    POST_ROUTES = (
+        ("/tasks", SCOPE_POLL), ("/lease", SCOPE_POLL), ("/heartbeat", SCOPE_POLL),
+        ("/checkpoint", SCOPE_POLL), ("/results", SCOPE_REPORT), ("/handoff", SCOPE_REPORT),
+        ("/handoff/accept", SCOPE_POLL), ("/handoff/cancel", SCOPE_REPORT),
+    )
+
+    def test_registry_rejects_missing_worker_or_agent_binding(self):
+        raw = _raw_token()
+        base = _unbound_entry(raw)
+        only_worker = dict(base, worker_id="win-pc-01")
+        only_agent = dict(base, agent_id="pickle-1")
+        for entry in (base, only_worker, only_agent):
+            with self.assertRaises(ValueError) as ctx:
+                load_token_registry({"tokens": [entry]})
+            self.assertIn("TOKEN_BINDING_MISSING", str(ctx.exception))
+
+    def test_every_post_route_rejects_agent_and_worker_mismatch(self):
+        for path, _scope in self.POST_ROUTES:
+            token = self.report_token  # both scopes, bound win-pc-01 / pickle-1
+            status, body = self.call("POST", path, {
+                "worker_token": token, "worker_id": "win-pc-01", "agent_id": "pickle-2",
+                "task_id": "T-900", "lease_id": "ls_x", "fencing_token": 1, "handoff_id": "ho_x",
+            })
+            self.assertEqual(status, 403, (path, body))
+            self.assertEqual(body["code"], "WORKER_AGENT_MISMATCH", (path, body))
+            status, body = self.call("POST", path, {
+                "worker_token": token, "worker_id": "win-pc-99", "agent_id": "pickle-1",
+                "task_id": "T-900", "lease_id": "ls_x", "fencing_token": 1, "handoff_id": "ho_x",
+            })
+            self.assertEqual(status, 403, (path, body))
+            self.assertEqual(body["code"], "WORKER_ID_MISMATCH", (path, body))
+        # GET /tasks 도 쿼리 agent_id 가 토큰과 다르면 403
+        status, body = self.call("GET", "/tasks?worker_id=win-pc-01&limit=1&agent_id=pickle-2", token=self.poll_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(body["code"], "WORKER_AGENT_MISMATCH")
+
+    def test_omitted_agent_id_uses_token_binding(self):
+        self.store.enqueue(_task("T-P1", agent_id="pickle-1"))
+        self.store.enqueue(_task("T-P2", agent_id="pickle-2"))
+        # pickle-2 토큰은 agent_id 를 생략해도 pickle-2 작업만 받는다
+        status, payload = self.call("POST", "/tasks", {"worker_token": self.pc2_pickle2_token,
+                                                         "worker_id": "win-pc-02", "limit": 5})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([t["task_id"] for t in payload["tasks"]], ["T-P2"])
+
+    def test_target_worker_id_restricts_lease(self):
+        self.store.enqueue(_task("T-TARGET", agent_id="pickle-1", target_worker_id="win-pc-02"))
+        self.store.enqueue(_task("T-OPEN", agent_id="pickle-1"))
+        # 대상이 아닌 win-pc-01 은 T-TARGET 을 보지 못하고 T-OPEN 만 받는다
+        status, payload = self.call("POST", "/tasks", {"worker_token": self.report_token,
+                                                         "worker_id": "win-pc-01", "limit": 5})
+        self.assertEqual([t["task_id"] for t in payload["tasks"]], ["T-OPEN"])
+        # 지정된 win-pc-02 만 T-TARGET 을 lease 한다
+        status, payload = self.call("POST", "/tasks", {"worker_token": self.pc2_token,
+                                                         "worker_id": "win-pc-02", "limit": 5})
+        self.assertEqual([t["task_id"] for t in payload["tasks"]], ["T-TARGET"])
+        with self.assertRaises(QueueError) as ctx:
+            self.store.enqueue(_task("T-BADTARGET", target_worker_id="BAD ID"))
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+
+    def test_retransmit_idempotent_and_stale_fencing_rejected(self):
+        self.store.enqueue(_task())
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, done = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                     fencing_token=task["fencing_token"], result={"mean": 3.0})
+        self.assertEqual(status, 200)
+        self.assertEqual(done["status"], "DONE")
+        status, dup = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                    fencing_token=task["fencing_token"], result={"mean": 99.0})
+        self.assertEqual(status, 200)
+        self.assertEqual(dup["status"], "DUPLICATE")
+        self.assertEqual(dup["previous"], {"mean": 3.0})
+        # 완료된 lease 에 다른 fencing_token 은 오래된 값으로 거부
+        status, stale = self.complete(task_id="T-900", attempt=1, lease_id=task["lease_id"],
+                                      fencing_token=task["fencing_token"] + 1, result={"mean": 99.0})
+        self.assertEqual(status, 409)
+        self.assertEqual(stale["code"], "FENCING_MISMATCH")
+        state = json.loads((self.state_dir / "queue_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(state["completed"]), 1)
+        self.assertEqual(state["tasks"]["T-900"]["last_result"]["result"], {"mean": 3.0})
+
+    def test_handoff_accept_respects_target_worker_id(self):
+        self.store.enqueue(_task("T-HOT", agent_id="pickle-1", target_worker_id="win-pc-01"))
+        _, polled = self.poll()
+        task = polled["tasks"][0]
+        status, handoff = self.call("POST", "/handoff", {
+            "worker_id": "win-pc-01", "lease_id": task["lease_id"],
+            "fencing_token": task["fencing_token"], "reason": "try",
+        }, token=self.report_token)
+        self.assertEqual(status, 200, handoff)
+        status, denied = self.call("POST", "/handoff/accept", {
+            "worker_id": "win-pc-02", "handoff_id": handoff["handoff_id"]
+        }, token=self.pc2_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(denied["code"], "WORKER_TARGET_MISMATCH")
+        status, accepted = self.call("POST", "/handoff/accept", {
+            "worker_id": "win-pc-01", "handoff_id": handoff["handoff_id"]
+        }, token=self.poll_token)
+        self.assertEqual(status, 200, accepted)
+        self.assertEqual(accepted["status"], "ACCEPTED")
 
 
 class BindingAndBindingTests(unittest.TestCase):

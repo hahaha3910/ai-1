@@ -120,7 +120,7 @@ docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMI
 bridge/                Apps Script Worker Bridge v1.3.0 (Code.gs, README.md) — secrets only in Script Properties
 .github/workflows/ci.yml  GitHub Actions CI (secret scan + unittest)
 README_WINDOWS.md      minimum one-time Windows install steps
-tests/                 unittest suite (236 tests in v0.6.1)
+tests/                 unittest suite (271 tests in v0.6.4)
 ```
 
 ## Security notes

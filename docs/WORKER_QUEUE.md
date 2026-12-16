@@ -5,7 +5,7 @@
 
 | 서버 | 실제 주소 | 언제 쓰나 | 인증 전달 |
 | --- | --- | --- | --- |
-| Apps Script 브리지 v1.3 ([`bridge/Code.gs`](../bridge/Code.gs)) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 **POST JSON 본문의 `worker_token` 필드로만** 받는다. GET 은 비비밀 상태만 반환 |
+| Apps Script 브리지 v1.4 ([`bridge/Code.gs`](../bridge/Code.gs)) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 **POST JSON 본문의 `worker_token` 필드로만** 받는다. GET 은 비비밀 상태만 반환 |
 | 로컬 큐 서버 (`lab/queue_server.py`) | `127.0.0.1` 의 loopback 포트(실행 시 출력) | PC 안에서 프로토콜·lease·fencing·STOP 을 그대로 검증할 때 | `Authorization: Bearer <token>` 또는 POST JSON 본문 `worker_token` (쿼리 토큰 불허) |
 
 ### 클라이언트 설정 (`worker/config.example.json`)
@@ -28,7 +28,7 @@
 
 ## 1. 토큰 — 원문은 PC 환경변수에만
 
-- 서버가 아는 것은 **SHA-256 해시·만료 시각·scope·(선택) worker_id/agent_id 묶음** 뿐이다.
+- 서버가 아는 것은 **SHA-256 해시·만료 시각·scope·필수 worker_id/agent_id 바인딩** 뿐이다 (v0.6.4: 둘 다 없으면 `TOKEN_BINDING_MISSING`).
 - 토큰 원문은 사용자 PC의 환경변수 `AI_LAB_WORKER_TOKEN` 에만 둔다. 시트·저장소·채팅·로그에 출력하지 않는다.
 - scope 는 두 개뿐이다.
   - `worker:poll` — 작업 받기(`/tasks`, `/lease`), `heartbeat`, `checkpoint`, `handoff/accept`
@@ -37,7 +37,7 @@
 발급(사용자 PC, 저장소 루트):
 
 ```
-python scripts\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --set-env
+python scripts\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --worker-id win-pc-01 --agent-id pickle-1 --set-env
 ```
 
 - `--set-env` 는 Windows `setx` 로 사용자 환경변수를 설정하며 **토큰을 화면에 출력하지 않는다**(새 프로세스부터 적용).
@@ -77,18 +77,18 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 | `GET /tasks?worker_id=&limit=` | poll | — (Bearer 헤더만) | `{ok, stop, tasks:[...], leases:[...]}` — 쿼리 `worker_token` 이 있으면 401 `TOKEN_MISSING` |
 | `POST /tasks` | poll | `{worker_token, worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 (`auth_mode="body"` 클라이언트가 쓴다) |
 | `POST /lease` | poll | `{worker_token, worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 |
-| `POST /heartbeat` | poll | `{worker_id, lease_id 또는 task_id, fencing_token?}` | `{ok, stop, lease_expires_at}` |
-| `POST /checkpoint` | poll | `{worker_id, lease_id, checkpoint:{progress, remaining, files, test_status}}` | `{ok, checkpoint_seq}` |
-| `POST /results` | report | `{worker_id, task_id, lease_id?, fencing_token?, attempt, status, result, error?, phase?, seq?, release?, defer_seconds?, dedup_key?}` | `{ok, status, task_status, attempt}` |
-| `POST /handoff` | report | `{worker_id, lease_id 또는 task_id, to_worker_id?, reason?, checkpoint}` | `{ok, handoff_id, task_status:"handoff_pending"}` |
+| `POST /heartbeat` | poll | `{worker_token, worker_id, lease_id, fencing_token}` (필수) | `{ok, stop, lease_expires_at}` |
+| `POST /checkpoint` | poll | `{worker_token, worker_id, lease_id, fencing_token, checkpoint:{progress, remaining, files, test_status}}` | `{ok, checkpoint_seq}` |
+| `POST /results` | report | `{worker_token, worker_id, task_id, lease_id, fencing_token, attempt, status, result, error?, phase?, seq?, release?, defer_seconds?, dedup_key?}` (`lease_id`·`fencing_token` 필수) | `{ok, status, task_status, attempt}` |
+| `POST /handoff` | report | `{worker_token, worker_id, lease_id, fencing_token, to_worker_id?, reason?, checkpoint}` | `{ok, handoff_id, task_status:"handoff_pending"}` |
 | `POST /handoff/accept` | poll | `{worker_id, handoff_id}` | `{ok, lease_id, fencing_token, task}` |
 | `POST /handoff/cancel` | report | `{worker_id, handoff_id}` | `{ok, task_status:"queued"}` |
 | `GET /status` | report | — (Bearer 헤더만) | `{ok, stop, counts, leases, tokens:[메타데이터]}` |
 
 - **인증 규칙(v1.3, GPT-DEV-034)**: 큐 서버는 `Authorization: Bearer` 헤더 또는 POST JSON 본문의
   `worker_token` 만 검증한다. **URL 쿼리 `?worker_token=` 은 거부**한다. 모든 경로에서 토큰의
-  `expires_at`·scope·`worker_id` 바인딩을 검증한다.
-- **Apps Script 브리지(v1.3)**: `doGet` 은 어떤 인증도 받지 않고 비비밀 상태
+  `expires_at`·scope·`worker_id`·`agent_id` 바인딩을 검증한다(둘 다 토큰에 필수, 불일치 403 `WORKER_ID_MISMATCH` / `WORKER_AGENT_MISMATCH`).
+- **Apps Script 브리지(v1.4)**: `doGet` 은 어떤 인증도 받지 않고 비비밀 상태
   `{"ok":true,"service":"ai-lab-worker-bridge","note":"use POST body"}` 만 반환한다. 모든 작업자 경로는
   `POST` + JSON 본문 `worker_token` 전용이고 쿼리 `worker_token` 은 `WORKER_TOKEN_IN_QUERY` 로 거부한다.
 
@@ -100,7 +100,7 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 ### 결과 필드
 
 - `fencing_token` — poll 이 발급한 값. 이전 lease 보유자의 늦은 결과를 차단한다.
-  큐 서버는 `--require-fencing` 으로 필수화할 수 있고, 기본은 "보내면 반드시 검증"이다.
+  v0.6.4부터 모든 경로에서 **필수**다(누락·불일치·오래된 값 409 `FENCING_MISMATCH`; `lease_id` 누락 409 `LEASE_REQUIRED`).
 - `phase` — `progress` 면 lease 를 유지한 채 진행 상황만 기록한다(완료 아님).
 - `seq` — 같은 lease 안에서 단조 증가해야 한다(중복·역순 결과 차단, `SEQ_OUT_OF_ORDER`).
 - `release` — 실패 결과를 낼 때 즉시 재큐(대기 시간 무시).
@@ -111,7 +111,8 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 - 작업 상태: `queued` → `leased` → `done` / `failed`, 인계 중에는 `handoff_pending`.
 - `attempt` 는 1부터. 실패 결과나 lease 만료(무응답)는 attempt 를 1 올려 재큐하고,
   `max_attempts`(기본 2)를 넘으면 `failed` 로 종료한다. **무한 재시도는 없다.**
-- `dedup_key` 가 이미 완료된 작업이면 결과를 다시 쓰지 않고 `status:"DUPLICATE"` 와 이전 결과를 돌려준다.
+- `dedup_key` 가 이미 완료된 작업이면 결과를 다시 쓰지 않고 `status:"DUPLICATE"` 와 이전 결과를 돌려준다. 같은 lease·fencing 재전송도 `DUPLICATE`(덮어쓰기 0), 다른 fencing 은 거부한다.
+- 작업 항목에 선택 `target_worker_id` 가 있으면 그 `worker_id` 만 lease 할 수 있다(없으면 기존 `agent_id` 매칭).
 - lease 는 `lease_seconds`(기본 600초)마다 heartbeat 로 연장한다. 만료된 lease 는 자동 회수된다.
 - `fencing_token` 은 서버가 단조 증가로 발급한다. lease 가 바뀌면 반드시 커진다.
 

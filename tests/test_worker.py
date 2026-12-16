@@ -295,7 +295,8 @@ class StopBudgetCacheTests(WorkerTestBase):
         outcome = self.worker.poll_once()
         self.assertTrue(outcome["stopped"])
         self.assertEqual(len(self.transport.pending), 1)  # not polled while stopped
-        self.assertEqual(self.transport.heartbeats[-1]["status"], "STOPPED")
+        # v0.6.4: lease 없는 heartbeat 는 보내지 않는다 (서버가 LEASE_REQUIRED 로 거부)
+        self.assertEqual(len(self.transport.heartbeats), 0)
 
         self.assertTrue(self.worker.resume())
         self.assertFalse(self.worker.is_stopped())
@@ -322,9 +323,13 @@ class StopBudgetCacheTests(WorkerTestBase):
         })
         self.assertEqual(blocked["status"], "WAITING_BUDGET")
         self.assertEqual(self.worker.budget.remaining(), 2)  # reserve for the user untouched
+        self.worker._set_active_lease({"lease_id": "ls_budget", "fencing_token": 1, "task_id": "T-ai-0", "attempt": 1})
         heartbeat = self.worker.heartbeat(force=True)
         self.assertTrue(heartbeat["ok"])
         self.assertEqual(self.transport.heartbeats[-1]["status"], "BUDGET_NEAR_LIMIT")
+        self.assertEqual(self.transport.heartbeats[-1]["lease_id"], "ls_budget")
+        self.assertEqual(self.transport.heartbeats[-1]["fencing_token"], 1)
+        self.worker._set_active_lease(None)
         # local deterministic task (ai_calls=0) is still allowed at zero AI cost
         local = self.worker.process_task({
             "task_id": "T-local", "task_type": "safe_compute",
@@ -360,15 +365,25 @@ class StopBudgetCacheTests(WorkerTestBase):
         self.assertLess(self.worker.metrics["delta_bytes_sent"], self.worker.metrics["full_bytes_would_be"])
 
     def test_poll_once_heartbeat_and_logs_have_no_secret(self):
-        self.transport.push({"task_id": "T-heart", "task_type": "status_check"})
+        self.transport.push({"task_id": "T-heart", "task_type": "status_check",
+                             "lease_id": "ls_heart", "fencing_token": 4})
         outcome = self.worker.poll_once()
         self.assertTrue(outcome["ok"])
         self.assertEqual(len(self.transport.heartbeats), 1)
         heartbeat = self.transport.heartbeats[0]
-        self.assertEqual(heartbeat["status"], "IDLE")
+        self.assertEqual(heartbeat["status"], "BUSY")
         self.assertEqual(heartbeat["listening_ports"], 0)
         self.assertEqual(heartbeat["worker_id"], "win-pc-01")
+        self.assertEqual(heartbeat["agent_id"], "pickle-1")
+        # v0.6.4: heartbeat 에 신원·lease·fencing 을 함께 보낸다
+        self.assertEqual(heartbeat["lease_id"], "ls_heart")
+        self.assertEqual(heartbeat["fencing_token"], 4)
+        self.assertEqual(heartbeat["task_id"], "T-heart")
         self.assertEqual(len(self.transport.results), 1)
+        sent = self.transport.results[0]
+        self.assertEqual(sent["agent_id"], "pickle-1")
+        self.assertEqual(sent["lease_id"], "ls_heart")
+        self.assertEqual(sent["fencing_token"], 4)
         log_path = self.work_dir / "logs" / "worker.jsonl"
         self.assertTrue(log_path.exists())
         for line in log_path.read_text(encoding="utf-8").splitlines():
@@ -553,6 +568,81 @@ class QueueTransportTests(WorkerTestBase):
             self.assertNotIn("socket.bind", text, path.name)
             self.assertNotIn("HTTPServer", text, path.name)
             self.assertNotIn(".listen(", text, path.name)
+
+
+class Hardening037WorkerTests(WorkerTestBase):
+    """GPT-DEV-037: 워커가 모든 결과·하트비트에 agent_id/worker_id/lease_id/fencing_token 을 일관되게 보낸다."""
+
+    def _leased_task(self, **overrides):
+        task = {
+            "task_id": "T-037", "task_type": "safe_compute",
+            "payload": {"op": "mean", "numbers": [1, 2, 6]},
+            "dedup_key": "task-037-dedup", "attempt": 1,
+            "lease_id": "wl_lease_1", "fencing_token": 11,
+        }
+        task.update(overrides)
+        return task
+
+    def test_heartbeat_requires_active_lease(self):
+        self.assertIsNone(self.worker.heartbeat(force=True))
+        self.assertEqual(self.transport.heartbeats, [])
+        self.worker._set_active_lease(self._leased_task())
+        response = self.worker.heartbeat(force=True)
+        self.assertTrue(response["ok"])
+        hb = self.transport.heartbeats[-1]
+        self.assertEqual(hb["worker_id"], "win-pc-01")
+        self.assertEqual(hb["agent_id"], "pickle-1")
+        self.assertEqual(hb["lease_id"], "wl_lease_1")
+        self.assertEqual(hb["fencing_token"], 11)
+        self.assertEqual(hb["task_id"], "T-037")
+
+    def test_result_carries_identity_lease_fencing_and_dedup(self):
+        result = self.worker.process_task(self._leased_task())
+        self.assertEqual(result["worker_id"], "win-pc-01")
+        self.assertEqual(result["agent_id"], "pickle-1")
+        self.assertEqual(result["lease_id"], "wl_lease_1")
+        self.assertEqual(result["fencing_token"], 11)
+        self.assertEqual(result["dedup_key"], "task-037-dedup")
+        submit = self.worker.submit_result(result, "task-037-dedup")
+        self.assertTrue(submit["ok"])
+        sent = self.transport.results[-1]
+        self.assertEqual(sent["lease_id"], "wl_lease_1")
+        self.assertEqual(sent["fencing_token"], 11)
+        self.assertEqual(sent["agent_id"], "pickle-1")
+        self.assertEqual(sent["worker_id"], "win-pc-01")
+        self.assertEqual(sent["dedup_key"], "task-037-dedup")
+
+    def test_delta_resend_keeps_lease_fields(self):
+        task = self._leased_task()
+        first = self.worker.process_task(task)
+        self.worker.submit_result(first, "task-037-dedup")
+        second = self.worker.process_task(task)
+        self.assertEqual(second["status"], "CACHED")
+        self.worker.submit_result(second, "task-037-dedup")
+        envelope = self.transport.results[-1]
+        self.assertTrue(envelope["partial"])
+        self.assertEqual(envelope["lease_id"], "wl_lease_1")
+        self.assertEqual(envelope["fencing_token"], 11)
+        self.assertEqual(envelope["agent_id"], "pickle-1")
+        self.assertEqual(envelope["worker_id"], "win-pc-01")
+        self.assertEqual(envelope["dedup_key"], "task-037-dedup")
+        self.assertLessEqual(set(envelope["delta"].keys()), {"status", "cached"})
+
+    def test_cached_result_is_restamped_with_current_lease_on_retry(self):
+        first_task = self._leased_task()
+        first = self.worker.process_task(first_task)
+        self.worker.submit_result(first, "task-037-dedup")
+        retry = self._leased_task(attempt=2, lease_id="wl_lease_2", fencing_token=12)
+        second = self.worker.process_task(retry)
+        self.assertEqual(second["status"], "CACHED")
+        self.assertEqual(second["lease_id"], "wl_lease_2")
+        self.assertEqual(second["fencing_token"], 12)
+        self.assertEqual(second["attempt"], 2)
+        self.worker.submit_result(second, "task-037-dedup")
+        sent = self.transport.results[-1]
+        self.assertEqual(sent["lease_id"], "wl_lease_2")
+        self.assertEqual(sent["fencing_token"], 12)
+        self.assertNotIn("wl_lease_1", json.dumps(sent))
 
 
 class RemoteTrial036Tests(WorkerTestBase):

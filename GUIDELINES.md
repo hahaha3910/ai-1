@@ -1,6 +1,6 @@
 # GUIDELINES — 공동 개발 규칙 (AI R&D Lab)
 
-버전: v0.6.0 · 2026-12-16 · 대상: 이 저장소에 기여하는 모든 AI/사람
+버전: v0.6.4 · 2026-12-16 · 대상: 이 저장소에 기여하는 모든 AI/사람
 
 ## 1. 절대 원칙
 - 투자금 0원 · 유료 API 0원 · 신규 결제 전 중단 및 사용자 승인.
@@ -67,10 +67,19 @@
 - 무한 재시도: 재시도는 최대 2회 + backoff. 같은 오류를 같은 방법으로 반복하지 않는다.
 - 실패 은폐: 성공으로 표시하거나 검증하지 않은 결과를 완료로 쓰지 않는다.
 
-## 7. 작업자 토큰 (GPT-DEV-032)
+## 7. 작업자 토큰 (GPT-DEV-032, v0.6.4 보강 GPT-DEV-037)
 - 로컬 작업자 인증은 **최소권한 단기 토큰**만 쓴다. 토큰 원문은 사용자 PC의 환경변수
   `AI_LAB_WORKER_TOKEN` 에만 두고, 서버(큐 서버·Apps Script)에는 **SHA-256 해시·만료·권한**만 둔다.
 - scope 는 `worker:poll`(작업 받기·heartbeat·checkpoint·handoff 수락)과
   `worker:report`(결과·handoff 보고)로 제한한다. 관리자 scope 는 만들지 않는다.
 - 토큰은 12시간 기본(최대 7일)으로 발급하고, 폐기(`--revoke`)와 회전을 전제로 운용한다.
-- 결과 제출에는 `fencing_token` 을 함께 보내 이전 lease 보유자의 늦은 제출을 차단한다.
+- **v0.6.4(GPT-DEV-037)부터** 토큰은 `worker_id` 와 `agent_id` 에 **둘 다 필수 바인딩**된다.
+  발급 시 `scripts/issue_worker_token.py --worker-id <id> --agent-id <id>` 를 반드시 지정한다.
+  바인딩 없는 토큰은 `TOKEN_BINDING_MISSING` 으로 거부한다. 요청 신원이 토큰과 다르면
+  `WORKER_ID_MISMATCH` / `WORKER_AGENT_MISMATCH` 로 거부하고, 요청값이 토큰 바인딩을 덮어쓸 수 없다.
+- **대상 PC 제한**: `TASK.target_worker_id`(선택 보조 컬럼)가 있으면 그 worker 만 lease·handoff 인수 가능.
+  빈 값인 기존 행은 `to_ai == agent_id` 매칭을 그대로 쓴다(TASK 10/12컬럼 호환).
+- **lease/fencing 필수**: `heartbeat`·`checkpoint`·`results`·`handoff` 는 `lease_id` 와 `fencing_token` 이 모두 필수다
+  (누락 `LEASE_REQUIRED`, 누락·불일치·오래된 값 `WORKER_FENCING_MISMATCH` / 큐 서버 409 `FENCING_MISMATCH`).
+  완료 후 같은 lease·fencing 재전송은 `DUPLICATE` 로 응답하며 TASK 행·완료 원장을 덮어쓰지 않는다.
+- 마이그레이션·롤백 절차: `docs/SECURITY_HARDENING_037.md` §4·§5. 배포·토큰 재발급은 사용자 승인 후에만 한다.

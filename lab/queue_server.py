@@ -47,7 +47,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
 SERVICE = "ai-lab-queue"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.4"
 
 SCOPE_POLL = "worker:poll"
 SCOPE_REPORT = "worker:report"
@@ -247,10 +247,16 @@ def load_token_registry(data: Any) -> list[TokenRecord]:
         if not re.fullmatch(r"[A-Za-z0-9._:-]{2,40}", token_id):
             raise ValueError(f"token entry #{index} token_id is invalid")
         worker_id = str(entry.get("worker_id") or "").strip()
-        if worker_id and not WORKER_ID_RE.match(worker_id):
-            raise ValueError(f"token entry #{index} worker_id is invalid")
         agent_id = str(entry.get("agent_id") or "").strip()
-        if agent_id and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", agent_id):
+        # v0.6.4 (GPT-DEV-037): worker_id 와 agent_id 바인딩은 필수다 (fail-closed).
+        if not worker_id or not agent_id:
+            raise ValueError(
+                f"TOKEN_BINDING_MISSING: token entry #{index} must bind both worker_id and agent_id "
+                "(issue a new token with scripts/issue_worker_token.py --worker-id <id> --agent-id <id>)"
+            )
+        if not WORKER_ID_RE.match(worker_id):
+            raise ValueError(f"token entry #{index} worker_id is invalid")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", agent_id):
             raise ValueError(f"token entry #{index} agent_id is invalid")
         records.append(
             TokenRecord(
@@ -291,7 +297,7 @@ class TokenRegistry:
     def public(self) -> list[dict]:
         return [record.public() for record in self._records]
 
-    def verify(self, presented: str, required_scope: str, *, worker_id: str = "") -> TokenRecord:
+    def verify(self, presented: str, required_scope: str, *, worker_id: str = "", agent_id: str = "") -> TokenRecord:
         if required_scope not in KNOWN_SCOPES:
             raise ValueError(f"unknown required scope: {required_scope}")
         token = (presented or "").strip()
@@ -321,8 +327,18 @@ class TokenRegistry:
                 f"이 토큰에는 {required_scope} 권한이 없습니다 (허용: {', '.join(match.scopes)})",
                 403,
             )
-        if match.worker_id and worker_id and match.worker_id != worker_id:
+        # v0.6.4 (GPT-DEV-037): worker_id·agent_id 필수 바인딩
+        if not match.worker_id or not match.agent_id:
+            raise AuthError(
+                "TOKEN_BINDING_MISSING",
+                "토큰에 worker_id/agent_id 바인딩이 없습니다 — issue_worker_token.py --worker-id <id> --agent-id <id> 로 새 토큰을 발급하세요",
+                403,
+            )
+        if worker_id and match.worker_id != worker_id:
             raise AuthError("WORKER_ID_MISMATCH", "토큰이 다른 worker_id 에 묶여 있습니다", 403)
+        wanted_agent = str(agent_id or "").strip().lower()
+        if wanted_agent and match.agent_id != wanted_agent:
+            raise AuthError("WORKER_AGENT_MISMATCH", "토큰이 다른 agent_id 에 묶여 있습니다", 403)
         return match
 
 
@@ -346,7 +362,7 @@ class QueueStore:
         clock: Callable[[], float] | None = None,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-        require_fencing: bool = False,
+        require_fencing: bool = True,  # kept for compatibility; fencing is always required (v0.6.4)
     ) -> None:
         self.state_dir = Path(state_dir)
         self.state_path = self.state_dir / "queue_state.json"
@@ -356,7 +372,8 @@ class QueueStore:
         self.max_attempts = int(max_attempts)
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
-        self.require_fencing = bool(require_fencing)
+        # v0.6.4 (GPT-DEV-037): fencing_token 검증은 항상 필수 — 인자는 구버전 호환용으로만 받는다.
+        self.require_fencing = True
         self._lock = threading.RLock()
         self._state = self._load()
 
@@ -434,6 +451,9 @@ class QueueStore:
             raise bad_request("payload must be a JSON object")
         attempt = normalize_attempt(raw.get("attempt"))
         agent_id = _text(raw.get("agent_id"), "agent_id", max_len=32)
+        target_worker_id = _text(raw.get("target_worker_id"), "target_worker_id", max_len=32).lower()
+        if target_worker_id and not WORKER_ID_RE.match(target_worker_id):
+            raise bad_request("target_worker_id 형식이 올바르지 않습니다 (소문자/숫자/._- 2~32자)")
         dedup_key = _text(raw.get("dedup_key"), "dedup_key", max_len=80)
         if dedup_key and not DEDUP_KEY_RE.match(dedup_key):
             raise bad_request("dedup_key 형식이 올바르지 않습니다 (6~80자 영문·숫자·_.:-)")
@@ -444,7 +464,8 @@ class QueueStore:
         with self._lock:
             existing = self._state["tasks"].get(task_id)
             if existing is not None:
-                if existing.get("dedup_key") == dedup_key:
+                if (existing.get("dedup_key") == dedup_key
+                        and (existing.get("target_worker_id") or "") == target_worker_id):
                     return {"ok": True, "status": "DUPLICATE", "duplicate": True, "task": self._view(existing)}
                 raise QueueError("TASK_ID_EXISTS", f"이미 다른 내용으로 등록된 task_id 입니다: {task_id}", 409)
             if dedup_key in self._state["completed"]:
@@ -462,6 +483,7 @@ class QueueStore:
                 "payload": payload,
                 "dedup_key": dedup_key,
                 "agent_id": agent_id,
+                "target_worker_id": target_worker_id,
                 "attempt": attempt,
                 "status": "queued",
                 "available_after": now,
@@ -488,6 +510,7 @@ class QueueStore:
             "payload": dict(task.get("payload") or {}),
             "dedup_key": task.get("dedup_key", ""),
             "agent_id": task.get("agent_id", ""),
+            "target_worker_id": task.get("target_worker_id") or "",
             "attempt": _lenient_attempt(task.get("attempt")),
             "status": task.get("status", ""),
             "lease_id": task.get("lease_id", ""),
@@ -519,7 +542,9 @@ class QueueStore:
                 "counts": counts,
                 "max_attempts": self.max_attempts,
                 "lease_seconds": self.lease_seconds,
-                "require_fencing": self.require_fencing,
+                "require_fencing": True,
+                "fencing_required": True,
+                "token_binding_required": ["worker_id", "agent_id"],
             }
 
     # ------------------------------------------------------------------
@@ -529,13 +554,14 @@ class QueueStore:
         self._state["fencing_counter"] = int(self._state.get("fencing_counter") or 0) + 1
         return int(self._state["fencing_counter"])
 
-    def _new_lease(self, task: dict, worker_id: str, now: float) -> dict:
+    def _new_lease(self, task: dict, worker_id: str, now: float, agent_id: str = "") -> dict:
         fencing = self._next_fencing()
         lease_id = "ls_" + uuid.uuid4().hex[:16]
         lease = {
             "lease_id": lease_id,
             "task_id": task["task_id"],
             "worker_id": worker_id,
+            "agent_id": agent_id,
             "fencing_token": fencing,
             "acquired_at": now,
             "expires_at": now + self.lease_seconds,
@@ -603,15 +629,16 @@ class QueueStore:
             raise QueueError("TASK_NOT_FOUND", "lease 가 가리키는 task 가 없습니다", 404)
         return lease, task
 
-    def _check_fencing(self, lease: dict, fencing_token: Any, *, required: bool) -> int:
+    def _check_fencing(self, lease: dict, fencing_token: Any) -> int:
+        # v0.6.4 (GPT-DEV-037): fencing_token 은 항상 필수다 — 누락·불일치·오래된 값 모두 409 FENCING_MISMATCH
         if fencing_token is None or fencing_token == "":
-            if required or self.require_fencing:
-                raise QueueError(
-                    "FENCING_MISMATCH",
-                    "fencing_token 이 필요합니다 — poll 이 발급한 값을 그대로 보내세요",
-                    409,
-                )
-            return int(lease.get("fencing_token") or 0)
+            raise QueueError(
+                "FENCING_MISMATCH",
+                "fencing_token 이 필요합니다 — poll 이 발급한 값을 그대로 보내세요",
+                409,
+            )
+        if isinstance(fencing_token, bool):
+            raise bad_request("fencing_token must be an integer")
         try:
             presented = int(fencing_token)
         except (TypeError, ValueError) as exc:
@@ -649,7 +676,11 @@ class QueueStore:
                     continue
                 if agent_id and task.get("agent_id") and task["agent_id"] != agent_id:
                     continue
-                self._new_lease(task, worker, now)
+                # v0.6.4 (GPT-DEV-037): target_worker_id 가 있으면 그 worker 만 lease 가능
+                target_worker = task.get("target_worker_id") or ""
+                if target_worker and target_worker != worker:
+                    continue
+                self._new_lease(task, worker, now, agent_id=agent_id)
                 leased.append(self._view(task))
             if leased:
                 self._save()
@@ -668,20 +699,15 @@ class QueueStore:
         task_id = _text(body.get("task_id"), "task_id", max_len=128)
         if not worker_id:
             raise bad_request("worker_id is required")
-        if not lease_id and not task_id:
-            # Liveness ping without a lease (the existing worker client sends this):
-            # accepted, but nothing to extend.
-            now = self.clock()
-            return {
-                "ok": True,
-                "stop": self.stop_requested(),
-                "worker_id": worker_id,
-                "lease_extended": False,
-                "server_time": iso_utc(now),
-            }
+        if not lease_id:
+            raise QueueError(
+                "LEASE_REQUIRED",
+                "lease_id 가 필요합니다 — poll 이 발급한 lease_id 를 그대로 보내세요",
+                409,
+            )
         with self._lock:
             lease, task = self._find_lease(lease_id=lease_id, task_id=task_id, worker_id=worker_id)
-            self._check_fencing(lease, body.get("fencing_token"), required=False)
+            self._check_fencing(lease, body.get("fencing_token"))
             now = self.clock()
             lease["expires_at"] = now + self.lease_seconds
             task["lease_expires_at"] = lease["expires_at"]
@@ -709,9 +735,15 @@ class QueueStore:
             raise bad_request("checkpoint is too large (max 16KB)")
         if not worker_id:
             raise bad_request("worker_id is required")
+        if not lease_id:
+            raise QueueError(
+                "LEASE_REQUIRED",
+                "lease_id 가 필요합니다 — poll 이 발급한 lease_id 를 그대로 보내세요",
+                409,
+            )
         with self._lock:
             lease, task = self._find_lease(lease_id=lease_id, task_id=task_id, worker_id=worker_id)
-            self._check_fencing(lease, body.get("fencing_token"), required=False)
+            self._check_fencing(lease, body.get("fencing_token"))
             now = self.clock()
             self._state["checkpoint_seq"] = int(self._state.get("checkpoint_seq") or 0) + 1
             seq = int(self._state["checkpoint_seq"])
@@ -745,6 +777,26 @@ class QueueStore:
             raise bad_request("worker_id is required")
         if not task_id:
             raise bad_request("task_id is required")
+        # v0.6.4 (GPT-DEV-037): lease_id·fencing_token 누락은 거부 (완료 후 재전송도 예외 없음)
+        if not lease_id:
+            raise QueueError(
+                "LEASE_REQUIRED",
+                "lease_id 가 필요합니다 — poll 이 발급한 lease_id 를 그대로 보내세요",
+                409,
+            )
+        fencing_raw = body.get("fencing_token")
+        if fencing_raw is None or fencing_raw == "":
+            raise QueueError(
+                "FENCING_MISMATCH",
+                "fencing_token 이 필요합니다 — poll 이 발급한 값을 그대로 보내세요",
+                409,
+            )
+        if isinstance(fencing_raw, bool):
+            raise bad_request("fencing_token must be an integer")
+        try:
+            fencing_in = int(fencing_raw)
+        except (TypeError, ValueError) as exc:
+            raise bad_request("fencing_token must be an integer") from exc
         attempt = normalize_attempt(body.get("attempt"))
         release = body.get("release")
         release_flag = bool(release) if not isinstance(release, str) else release.strip().lower() in ("1", "true", "yes")
@@ -765,6 +817,13 @@ class QueueStore:
                 raise QueueError("DEDUP_MISMATCH", "dedup_key 가 이 task 의 값과 다릅니다", 409)
             previous = self._state["completed"].get(dedup_key)
             if previous is not None:
+                # 완료 후 재전송 멱등: 같은 lease·fencing·worker 일 때만 기존 결과를 돌려준다 (덮어쓰기 0)
+                if previous.get("worker_id") and previous["worker_id"] != worker_id:
+                    raise QueueError("LEASE_NOT_HELD", "이 작업은 다른 작업자가 완료했습니다", 403)
+                if previous.get("lease_id") and previous["lease_id"] != lease_id:
+                    raise QueueError("FENCING_MISMATCH", "lease_id 가 완료된 lease 와 다릅니다", 409)
+                if previous.get("fencing_token") is not None and int(previous.get("fencing_token") or 0) != fencing_in:
+                    raise QueueError("FENCING_MISMATCH", "fencing_token 이 완료된 lease 와 다릅니다 (오래된 값)", 409)
                 return {
                     "ok": True,
                     "status": "DUPLICATE",
@@ -777,7 +836,7 @@ class QueueStore:
             if task.get("status") in TERMINAL_TASK_STATUSES and task.get("status") != "done":
                 raise QueueError("TASK_NOT_LEASED", f"task 가 이미 종료되었습니다 (status={task.get('status')})", 409)
             lease, _ = self._find_lease(lease_id=lease_id, task_id=task_id, worker_id=worker_id)
-            fencing = self._check_fencing(lease, body.get("fencing_token"), required=False)
+            fencing = self._check_fencing(lease, fencing_raw)
             if attempt != _lenient_attempt(task.get("attempt")):
                 raise QueueError(
                     "ATTEMPT_MISMATCH",
@@ -804,12 +863,14 @@ class QueueStore:
                     "status": "PROGRESS",
                     "task_status": task.get("status"),
                     "lease_id": lease["lease_id"],
+                    "fencing_token": lease["fencing_token"],
                     "lease_expires_at": iso_utc(lease["expires_at"]),
                 }
 
             store = {
                 "task_id": task_id,
                 "dedup_key": dedup_key,
+                "lease_id": lease["lease_id"],
                 "status": status_raw,
                 "result": result,
                 "error": error,
@@ -826,7 +887,7 @@ class QueueStore:
                 task["status"] = "done"
                 self._state["completed"][dedup_key] = store
                 self._save()
-                return {"ok": True, "status": "DONE", "task_status": "done", "dedup_key": dedup_key, "attempt": attempt}
+                return {"ok": True, "status": "DONE", "task_status": "done", "dedup_key": dedup_key, "attempt": attempt, "lease_id": lease["lease_id"], "fencing_token": fencing}
             # failure: bounded retry, then terminal failure
             next_attempt = attempt + 1
             task["attempt"] = next_attempt
@@ -864,17 +925,39 @@ class QueueStore:
             raise bad_request("checkpoint must be a JSON object")
         if not worker_id:
             raise bad_request("worker_id is required")
-        if not task_id and not lease_id:
-            raise bad_request("task_id 또는 lease_id 가 필요합니다")
+        # v0.6.4 (GPT-DEV-037): handoff 도 lease_id·fencing_token 이 필수
+        if not lease_id:
+            raise QueueError("LEASE_REQUIRED", "lease_id 가 필요합니다 — poll 이 발급한 lease_id 를 그대로 보내세요", 409)
+        fencing_raw = body.get("fencing_token")
+        if fencing_raw is None or fencing_raw == "":
+            raise QueueError("FENCING_MISMATCH", "fencing_token 이 필요합니다 — poll 이 발급한 값을 그대로 보내세요", 409)
+        if isinstance(fencing_raw, bool):
+            raise bad_request("fencing_token must be an integer")
+        try:
+            fencing_in = int(fencing_raw)
+        except (TypeError, ValueError) as exc:
+            raise bad_request("fencing_token must be an integer") from exc
         with self._lock:
-            lease, task = self._find_lease(lease_id=lease_id, task_id=task_id, worker_id=worker_id)
+            try:
+                lease, task = self._find_lease(lease_id=lease_id, task_id=task_id, worker_id=worker_id)
+            except QueueError as exc:
+                if exc.code == "LEASE_NOT_FOUND":
+                    # 같은 lease 로 이미 인계한 경우의 재전송은 멱등 응답
+                    for hid, rec in self._state["handoffs"].items():
+                        if rec.get("lease_id") == lease_id and rec.get("from_worker_id") == worker_id:
+                            if int(rec.get("fencing_token") or 0) != fencing_in:
+                                raise QueueError("FENCING_MISMATCH", "fencing_token 이 인계된 lease 와 다릅니다", 409)
+                            return {"ok": True, "status": "DUPLICATE", "duplicate": True, "handoff_id": hid,
+                                    "task_id": rec.get("task_id"), "task_status": "handoff_pending", "handoff": rec}
+                raise
             task_id = task["task_id"]
-            self._check_fencing(lease, body.get("fencing_token"), required=False)
+            self._check_fencing(lease, fencing_raw)
             now = self.clock()
             handoff_id = "ho_" + uuid.uuid4().hex[:16]
             record = {
                 "handoff_id": handoff_id,
                 "task_id": task_id,
+                "lease_id": lease["lease_id"],
                 "from_worker_id": worker_id,
                 "to_worker_id": to_worker,
                 "reason": reason,
@@ -932,8 +1015,12 @@ class QueueStore:
             task = self._state["tasks"].get(record.get("task_id", ""))
             if task is None:
                 raise QueueError("TASK_NOT_FOUND", "handoff 가 가리키는 task 가 없습니다", 404)
+            # v0.6.4: 대상 PC 제한 — target_worker_id 가 있으면 그 worker 만 인수할 수 있다
+            target_worker = task.get("target_worker_id") or ""
+            if target_worker and target_worker != worker_id:
+                raise QueueError("WORKER_TARGET_MISMATCH", "이 작업은 다른 작업자(target_worker_id)에게 지정되었습니다", 403)
             now = self.clock()
-            lease = self._new_lease(task, worker_id, now)
+            lease = self._new_lease(task, worker_id, now, agent_id=_text(body.get("agent_id"), "agent_id", max_len=32))
             record["status"] = "accepted"
             record["accepted_by"] = worker_id
             record["accepted_at"] = iso_utc(now)
@@ -1032,7 +1119,7 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
             raise bad_request("JSON object required")
         return data
 
-    def _authorize(self, scope: str, worker_id: str = "", presented: str = "") -> TokenRecord:
+    def _authorize(self, scope: str, worker_id: str = "", presented: str = "", agent_id: str = "") -> TokenRecord:
         """Bearer header first; a POST JSON body ``worker_token`` is also accepted (the Apps
         Script bridge cannot read request headers — same short-lived token, hash-verified).
         URL query tokens are never accepted: callers must not pass a query value here."""
@@ -1047,7 +1134,7 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
                 "Authorization: Bearer <token> 헤더 또는 POST JSON 본문의 worker_token 이 필요합니다 (URL 쿼리 토큰 불허)",
                 401,
             )
-        return self.registry.verify(token, scope, worker_id=worker_id)
+        return self.registry.verify(token, scope, worker_id=worker_id, agent_id=agent_id)
 
     def _handle(self, fn: Callable[[], dict]) -> None:
         try:
@@ -1075,10 +1162,13 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
                         401,
                     )
                 worker_id = (query.get("worker_id") or [""])[0]
-                token = self._authorize(SCOPE_POLL, worker_id=worker_id)
+                if worker_id and not WORKER_ID_RE.match(worker_id):
+                    raise bad_request("worker_id 형식이 올바르지 않습니다 (소문자/숫자/._- 2~32자)")
+                requested_agent = (query.get("agent_id") or [""])[0]
+                token = self._authorize(SCOPE_POLL, worker_id=worker_id, agent_id=requested_agent)
                 limit = (query.get("limit") or ["1"])[0]
-                agent_id = (query.get("agent_id") or [token.agent_id])[0]
-                return self.store.lease_tasks(worker_id, limit=limit, agent_id=agent_id)
+                # v0.6.4 (GPT-DEV-037): 요청 agent_id 는 검증만 하고 실제 필터는 토큰 바인딩 값을 쓴다
+                return self.store.lease_tasks(worker_id, limit=limit, agent_id=token.agent_id)
             return self._handle(run)
         if path == "/status":
             def status() -> dict:
@@ -1108,14 +1198,22 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         def run() -> dict:
             body = self._body()
             worker_id = _text(body.get("worker_id"), "worker_id", max_len=32)
+            if worker_id and not WORKER_ID_RE.match(worker_id):
+                raise bad_request("worker_id 형식이 올바르지 않습니다 (소문자/숫자/._- 2~32자)")
+            requested_agent = _text(body.get("agent_id"), "agent_id", max_len=32).lower()
             # v1.3: POST 본문의 worker_token 만 받는다 (쿼리 토큰은 보지 않는다).
-            token = self._authorize(scope, worker_id=worker_id, presented=str(body.get("worker_token") or ""))
+            token = self._authorize(
+                scope, worker_id=worker_id, presented=str(body.get("worker_token") or ""), agent_id=requested_agent
+            )
+            # v0.6.4 (GPT-DEV-037): 요청값이 아니라 토큰 바인딩 신원만 쓴다 (불일치는 위에서 403).
+            effective_worker = worker_id or token.worker_id
+            body["worker_id"] = effective_worker
+            body["agent_id"] = token.agent_id
             if path in ("/tasks", "/lease"):
-                agent_id = _text(body.get("agent_id"), "agent_id", max_len=32) or token.agent_id
                 return self.store.lease_tasks(
-                    worker_id,
+                    effective_worker,
                     limit=body.get("limit", 1),
-                    agent_id=agent_id,
+                    agent_id=token.agent_id,
                 )
             if path == "/heartbeat":
                 return self.store.heartbeat(body)
@@ -1171,7 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=0, help="0 picks a free loopback port")
     parser.add_argument("--lease-seconds", type=float, default=DEFAULT_LEASE_SECONDS)
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    parser.add_argument("--require-fencing", action="store_true", help="reject results without fencing_token")
+    parser.add_argument("--require-fencing", action="store_true", help="(deprecated, always on) fencing_token is required for every lease route")
     parser.add_argument("--enqueue", default="", help="enqueue tasks from a JSON file and exit")
     parser.add_argument("--status", action="store_true", help="print queue status and exit")
     parser.add_argument("--stop", action="store_true", help="create the STOP flag and exit")

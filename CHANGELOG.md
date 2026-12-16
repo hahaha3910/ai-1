@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.6.4
+- Auth-gap fix and security hardening (GPT-DEV-037; follows RP-006 / GPT-DEV-036).
+  No real deployment change, STOP release, trial-row registration or PC execution was done.
+  - **Token binding required**: worker tokens must bind both `worker_id` and `agent_id`.
+    A token without either is rejected with `TOKEN_BINDING_MISSING` (queue registry load fails
+    closed). Request `worker_id`/`agent_id` differing from the token binding is rejected with
+    `WORKER_ID_MISMATCH` / `WORKER_AGENT_MISMATCH` (HTTP 403 on the queue server) on every worker
+    route. An omitted request `agent_id` falls back to the token binding — request values can no
+    longer override the token.
+  - **Target PC restriction**: optional `TASK.target_worker_id` helper column (13th column, added
+    by `setupLab()`/`ensureHelperColumns_`). When set, only that `worker_id` may lease the task or
+    accept its handoff (`WORKER_TARGET_MISMATCH`). Blank values keep the existing
+    `to_ai == agent_id` behaviour — 10-column and 12-column TASK rows remain fully compatible.
+    `lab/queue_server.py` accepts the optional `target_worker_id` on enqueue and applies the same
+    lease filter.
+  - **lease_id / fencing_token required**: `heartbeat`, `checkpoint`, `results` (`complete`) and
+    `handoff` reject a missing `lease_id` (`LEASE_REQUIRED`; 409 on the queue server) and a
+    missing, mismatched or stale `fencing_token` (`WORKER_FENCING_MISMATCH`; 409
+    `FENCING_MISMATCH`). `task_id`-only lease lookup was removed. `CONFIG.WORKER.REQUIRE_FENCING`
+    is now `true`; the queue server always requires fencing (`--require-fencing` kept as a no-op
+    alias).
+  - **Replay idempotency**: the completion ledger stores `lease_id`, `fencing_token`, `worker_id`
+    and `dedup_key`. Re-sending the same completion with the same lease and fencing returns
+    `DUPLICATE` and never rewrites the TASK row or the ledger; a different lease/fencing is
+    rejected. Handoff resend with the same lease is idempotent as well.
+  - **Workers**: `worker/local_worker.py` remembers the active lease and sends `agent_id`,
+    `worker_id`, `lease_id`, `fencing_token` and `task_id` on heartbeat (lease-less heartbeats
+    are skipped because servers now reject them). Results — including delta re-sends — always
+    carry `agent_id`, `worker_id`, `lease_id`, `fencing_token` and `dedup_key`; cached results are
+    re-stamped with the current lease and attempt instead of returning an old lease.
+    `worker/queue.py` classifies `WORKER_AGENT_MISMATCH`, `AGENT_MISMATCH` and
+    `TOKEN_BINDING_MISSING` as auth errors.
+  - **Token issuer**: `scripts/issue_worker_token.py` requires `--worker-id` and `--agent-id` on
+    issuance, validates both, and always writes them to the hash-only registry entry.
+  - `bridge/Code.gs` is **v1.4.0** (byte-identical to `work/ai-lab-bridge/Code.gs`); OpenAPI spec
+    updated to 1.4.0 with the `target_worker_id` column.
+  - Docs: `docs/SECURITY_HARDENING_037.md` (migration, rollback to `7aa48e0`/v0.6.3 or `e33238a`
+    v0.6.0, TASK schema compatibility, error codes, evidence), `bridge/README.md`, `HANDOVER.md`
+    §9-3, `GUIDELINES.md` §7, `docs/WORKER_QUEUE.md`.
+  - Tests: **271 unit tests PASS** (256 + 15: queue-server `Hardening037Tests` 6 + lease/fencing
+    negative tests 3, worker `Hardening037WorkerTests` 4, token issuer 2, bridge static checks 1), secret scan
+    0 findings; Apps Script mock bridge **59/59 PASS** (54 + 5; the pinned v1.3.0 gap test
+    `test_worker_036_known_gap_agent_id_binding_not_enforced` is updated to
+    `test_worker_036_known_gap_agent_id_binding_now_enforced` asserting the rejection); OpenAPI
+    0 failures. 0 KRW; no token reissue, no deployment change, STOP unchanged.
+
 ## 0.6.3
 - Remote single-trial preparation for `safe_compute mean [1,2,6] = 3.0` (GPT-DEV-036):
   - `docs/REMOTE_TEST_PLAN_036.md`: actual queue conflict check against the 2026-12-16 19:00 KST

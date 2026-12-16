@@ -212,6 +212,8 @@ class LocalWorker:
         }
         self.stop_requested = False
         self.last_heartbeat_at = 0.0
+        # v0.6.4 (GPT-DEV-037): 서버가 발급한 lease 를 기억해 heartbeat 에 lease_id·fencing_token 을 함께 보낸다.
+        self.active_lease: dict[str, Any] | None = None
         self.retry = RetryPolicy(
             max_attempts=2,
             base_delay=max(1.0, float(config.poll_interval_seconds)),
@@ -301,14 +303,21 @@ class LocalWorker:
         now = self.clock()
         if not force and self.last_heartbeat_at > 0 and now - self.last_heartbeat_at < float(self.config.heartbeat_interval_seconds):
             return None
+        lease = self.active_lease
+        if not lease or not lease.get("lease_id"):
+            # v0.6.4: lease 없는 heartbeat 는 서버가 LEASE_REQUIRED 로 거부한다 — 보유 lease 가 있을 때만 보낸다.
+            return None
         if self.is_stopped():
             status = "STOPPED"
         elif self.budget.usable_remaining() <= 0:
             status = "BUDGET_NEAR_LIMIT"
         else:
-            status = "IDLE"
+            status = "BUSY"
         payload = {
             "agent_id": self.config.agent_id,
+            "lease_id": lease["lease_id"],
+            "task_id": lease.get("task_id", ""),
+            "fencing_token": lease.get("fencing_token"),
             "status": status,
             "version": WORKER_VERSION,
             "at": iso_now(),
@@ -330,8 +339,19 @@ class LocalWorker:
             self._log("heartbeat_failed", error=str(exc))
             return None
         self.last_heartbeat_at = now
-        self._log("heartbeat", status=status)
+        self._log("heartbeat", status=status, lease_id=lease["lease_id"])
         return response
+
+    def _set_active_lease(self, task: dict | None) -> None:
+        if task and task.get("lease_id"):
+            self.active_lease = {
+                "lease_id": str(task["lease_id"]),
+                "task_id": str(task.get("task_id") or ""),
+                "fencing_token": task.get("fencing_token"),
+                "attempt": _parse_attempt(task.get("attempt")),
+            }
+        else:
+            self.active_lease = None
 
     # ------------------------------------------------------------------
     # Allowed task handlers (whitelist only — never a shell)
@@ -462,8 +482,8 @@ class LocalWorker:
     def _result(task: dict, status: str, *, result: dict | None = None, error: str = "") -> dict:
         payload = {
             "task_id": task.get("task_id", ""),
-            "worker_id": "",
-            "agent_id": "",
+            "worker_id": task.get("worker_id", ""),
+            "agent_id": task.get("agent_id", ""),
             "task_type": task.get("task_type", ""),
             "attempt": _parse_attempt(task.get("attempt")),
             "status": status,
@@ -472,7 +492,9 @@ class LocalWorker:
             "at": iso_now(),
             "version": WORKER_VERSION,
         }
-        # lease/fencing 을 발급한 서버(Apps Script 브리지)는 결과에 같은 lease 를 요구한다.
+        if task.get("dedup_key"):
+            payload["dedup_key"] = str(task["dedup_key"])
+        # lease/fencing 을 발급한 서버(Apps Script 브리지·큐 서버)는 결과에 같은 lease 를 요구한다.
         if task.get("lease_id"):
             payload["lease_id"] = task["lease_id"]
         if task.get("fencing_token") is not None:
@@ -513,13 +535,14 @@ class LocalWorker:
         if cached is not None:
             self.metrics["cache_hits"] += 1
             self._log("task_cache_hit", task_id=task["task_id"], task_type=task_type)
-            return {**cached, "status": "CACHED", "cached": True}
+            # v0.6.4: 캐시된 결과에는 이전 lease 가 들어 있다 — 현재 lease·신원으로 덮어써 일관되게 보낸다.
+            return self._stamp_current_lease({**cached, "status": "CACHED", "cached": True}, task)
         processed = self._state["processed"].get(dedup_key)
         if processed is not None:
             self.metrics["cache_hits"] += 1
             previous = self._state["last_results"].get(dedup_key)
             if isinstance(previous, dict):
-                return {**previous, "status": "CACHED", "cached": True}
+                return self._stamp_current_lease({**previous, "status": "CACHED", "cached": True}, task)
             return self._result(task, "DUPLICATE", result={"processed": processed})
 
         needs_gpu = bool(payload.get("needs_gpu", False))
@@ -584,6 +607,20 @@ class LocalWorker:
     # ------------------------------------------------------------------
     # Result delivery: only changed fields after the first delivery
     # ------------------------------------------------------------------
+    def _stamp_current_lease(self, result: dict, task: dict) -> dict:
+        """캐시·이전 결과를 현재 요청의 신원·lease·attempt 로 다시 맞춘다 (v0.6.4)."""
+        out = dict(result)
+        out["attempt"] = _parse_attempt(task.get("attempt"))
+        out["worker_id"] = self.config.worker_id
+        out["agent_id"] = self.config.agent_id
+        if task.get("dedup_key"):
+            out["dedup_key"] = str(task["dedup_key"])
+        if task.get("lease_id"):
+            out["lease_id"] = task["lease_id"]
+            if task.get("fencing_token") is not None:
+                out["fencing_token"] = task["fencing_token"]
+        return out
+
     def submit_result(self, result: dict, task_key: str) -> dict:
         full_bytes = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
         previous = self._state["last_results"].get(task_key)
@@ -603,7 +640,12 @@ class LocalWorker:
         else:
             envelope = dict(result)
         envelope["worker_id"] = self.config.worker_id
+        envelope["agent_id"] = self.config.agent_id
         envelope["attempt"] = _parse_attempt(envelope.get("attempt", result.get("attempt")))
+        # v0.6.4 (GPT-DEV-037): delta 본문에서도 신원·lease·fencing·dedup_key 를 항상 유지한다
+        for field in ("lease_id", "fencing_token", "dedup_key"):
+            if result.get(field) not in (None, ""):
+                envelope[field] = result[field]
         sent_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         try:
             response = self.transport.submit(self.config.worker_id, envelope)
@@ -659,9 +701,15 @@ class LocalWorker:
         for raw in tasks:
             self.metrics["tasks_polled"] += 1
             task = self._normalize_task(raw) or {}
+            self._set_active_lease(task)
+            if self.active_lease:
+                # lease 를 받은 직후 lease_id·fencing_token 을 붙여 heartbeat 로 알린다
+                self.heartbeat(force=True)
             result = self.process_task(raw)
             task_key = task.get("dedup_key") or self._payload_cache_key(task) if task else ""
             submit = self.submit_result(result, task_key)
+            if submit.get("ok"):
+                self.active_lease = None
             outcomes.append({"result": result, "submit": submit})
         self._save_state()
         return {"ok": True, "stopped": False, "results": outcomes}

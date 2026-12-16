@@ -1,6 +1,6 @@
 # HANDOVER — AI R&D Lab (hahaha3910/ai-1)
 
-버전: v0.6.3 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031, 032, 034~036 반영)
+버전: v0.6.4 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031, 032, 034~037 반영)
 비용: 투자금 0원 · 유료 API 0원 · 비밀키/시트 ID/개인정보 없음
 
 ## 1. 목표와 범위
@@ -20,12 +20,12 @@
 
 ## 3. 환경과 실행법
 ```bash
-python3 -m unittest discover -s tests         # 236 tests PASS
+python3 -m unittest discover -s tests         # 271 tests PASS (v0.6.4)
 python3 app.py --demo                          # 로컬 데모 서버(127.0.0.1:8787)
 python3 scripts/benchmark_v05.py               # 전후 최적화 지표 JSON
 python3 -m worker.local_worker --help          # Windows 로컬 워커 CLI
 python3 -m lab.queue_server --help             # 인증 큐 서버(loopback 전용)
-python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.3 모의 실행 52 tests
+python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59 tests
 ```
 - Windows 설치: `README_WINDOWS.md` (비관리자, 외부 다운로드 0).
 - CI: `ci/github-actions-ci.yml` 템플릿을 `.github/workflows/ci.yml`로 복사해 활성화.
@@ -93,9 +93,28 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.3 모의 실행 52
 - 검증: unittest 256/256 PASS(신규 `RemoteTrial036Tests` 5), 비밀 스캔 0건, 브리지 모의 54/54 PASS(신규 2).
   피클 2(`MSG-GPT-036-PKL2`)와 협업 조율 진행 중(피클 2 독립 검증 회신 대기).
 
+## 9-3. v0.6.4 — 인증 갭 수정·보안 강화 (GPT-DEV-037, 비실행)
+- **토큰 필수 바인딩**: 작업자 토큰은 `worker_id` 와 `agent_id` 를 둘 다 가져야 한다(없으면 `TOKEN_BINDING_MISSING`).
+  요청 `worker_id`/`agent_id` 가 토큰과 다르면 `WORKER_ID_MISMATCH` / `WORKER_AGENT_MISMATCH` 로 거부하고,
+  요청 `agent_id` 생략 시 토큰 값만 사용한다(요청값이 토큰값을 덮어쓰지 못함).
+- **대상 PC 제한**: `TASK` 선택 보조 컬럼 `target_worker_id`(13번째) — 값이 있으면 그 worker 만 lease·handoff 인수.
+  빈 값인 기존 10/12컬럼 행은 `to_ai == agent_id` 로 그대로 동작한다.
+- **lease/fencing 필수**: `heartbeat`/`checkpoint`/`results`(`complete`)/`handoff` 에서 `lease_id` 누락 → `LEASE_REQUIRED`,
+  `fencing_token` 누락·불일치·오래된 값 → `WORKER_FENCING_MISMATCH`(큐 서버 409 `FENCING_MISMATCH`).
+  완료 후 같은 lease·fencing 재전송은 `DUPLICATE` 로 응답하고 행·원장을 덮어쓰지 않는다.
+- **워커**: 활성 lease 를 기억해 heartbeat 에 `agent_id`·`worker_id`·`lease_id`·`fencing_token`·`task_id` 를 보내고,
+  결과(delta 포함)에 `agent_id`·`worker_id`·`lease_id`·`fencing_token`·`dedup_key` 를 항상 유지한다.
+  캐시 응답은 현재 lease 로 다시 맞촌다. lease 없는 heartbeat 는 보내지 않는다.
+- **토큰 발급**: `scripts/issue_worker_token.py` 는 `--worker-id`·`--agent-id` 가 필수다.
+- 파일: `bridge/Code.gs` v1.4.0, `lab/queue_server.py` 0.6.4, `worker/*`, `scripts/issue_worker_token.py`,
+  `docs/SECURITY_HARDENING_037.md`(마이그레이션·롤백·스키마 호환·오류 코드).
+- 검증: unittest **271/271 PASS**(+15), 브리지 모의 **59/59 PASS**(+5, known gap 테스트는 차단 검증으로 갱신),
+  OpenAPI 0 failures, 비밀 스캔 0건. CI·커밋 해시는 시트 `REPORT RP-007` 및 CHANGELOG 참조.
+- **미실행**: 실제 Apps Script 배포 변경·시험 행 등록·PC 실행·STOP 해제·토큰 재발급. 비용 0원.
+
 ## 10. 미해결과 다음 작업
-0. (GPT-DEV-036) 사용자 별도 승인 후 `docs/REMOTE_TEST_PLAN_036.md` §7 최소 절차로 `safe_compute` 단일 시험 1회.
-   승인 전 금지: 시험 행 등록·STOP 해제·`--once` 실행. 브리지 토큰 `agent_id` 바인딩 보강은 선택 제안.
+0. (GPT-DEV-037 후속, 사용자 별도 승인) `docs/SECURITY_HARDENING_037.md` §4 순서로 토큰 재발급·브리지 v1.4.0 새 버전 배포·
+   워커 설치본 갱신·`setupLab()` 실행 → 그 후 GPT-DEV-036 단일 시험 1회. 승인 전 금지: 배포·시험 행·STOP 해제·`--once`.
 1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.3 붙여넣기 → 스크립트 속성
    `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 설정 → 웹앱 배포 → 토큰 발급(`scripts/issue_worker_token.py`) →
    `config.json`의 `queue_url` 에 본인 `/exec` URL, `auth_mode: "body"` 입력 → `run_worker.cmd --status` 확인.

@@ -1,4 +1,4 @@
-"""Static checks for the public-safe Apps Script bridge copy (bridge/Code.gs, v1.3.0).
+"""Static checks for the public-safe Apps Script bridge copy (bridge/Code.gs, v1.4.0).
 
 The runnable Apps Script mock tests live outside this repository (they need the real
 spreadsheet id for the fake sheet). These checks make sure the repository copy stays
@@ -80,6 +80,21 @@ class BridgeRepoSourceTests(unittest.TestCase):
         self.assertIn("WORKER_SCOPE_DENIED", block)
         self.assertIn("WORKER_ID_MISMATCH", block)
         self.assertIn("expires_at", block)
+        # v1.4.0 (GPT-DEV-037): worker_id·agent_id 필수 바인딩, agent_id 불일치 거부
+        self.assertIn("TOKEN_BINDING_MISSING", block)
+        self.assertIn("WORKER_AGENT_MISMATCH", block)
+        self.assertIn("tokenAgent", block)
+        self.assertIn("requestedAgent", block)
+
+    def test_worker_handlers_require_lease_fencing_and_target_filter(self):
+        # v1.4.0: lease_id·fencing_token 필수 검증과 선택 target_worker_id 필터가 저장소 사본에도 있다
+        self.assertIn("LEASE_REQUIRED", self.code)
+        self.assertIn("WORKER_FENCING_MISMATCH", self.code)
+        self.assertIn("REQUIRE_FENCING: true", self.code)
+        self.assertIn("'target_worker_id'", self.code)
+        self.assertIn("cTarget", self.code)
+        self.assertIn("workerFindDone_", self.code)
+        self.assertIn("TOKEN_BINDING_MISSING", self.code)
 
     def test_readme_documents_required_properties_and_approval(self):
         for key in ("LAB_SPREADSHEET_ID", "LAB_API_KEY", "LAB_WORKER_TOKENS"):
@@ -87,6 +102,11 @@ class BridgeRepoSourceTests(unittest.TestCase):
         self.assertIn("사용자 승인", self.readme)
         self.assertIn("auth_mode", self.readme)
         self.assertIn("POST", self.readme)
+        # v1.4.0 문서: 필수 바인딩 플래그와 마이그레이션 문서 참조
+        self.assertIn("--worker-id", self.readme)
+        self.assertIn("--agent-id", self.readme)
+        self.assertIn("SECURITY_HARDENING_037.md", self.readme)
+        self.assertIn("TOKEN_BINDING_MISSING", self.readme)
         # README 에도 시트 ID·실제 배포 URL 이 없어야 한다
         self.assertNotRegex(self.readme, r"\b1[A-Za-z0-9_-]{25,}\b")
         self.assertNotIn("script.google.com/macros/s/", self.readme)

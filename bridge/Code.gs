@@ -35,6 +35,18 @@
  *      모든 경로에서 expires_at · scope(worker:poll/worker:report) · worker_id 바인딩을 검증한다.
  *    - 스프레드시트 ID 는 코드에 하드코딩하지 않고 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
  *
+ *  ★ v1.4.0 변경 — 인증 갭 수정·보안 강화 (GPT-DEV-037)
+ *    - 작업자 토큰은 worker_id 와 agent_id 를 **둘 다 필수**로 바인딩한다.
+ *      바인딩이 없는 토큰은 매칭 단계에서 TOKEN_BINDING_MISSING 으로 거부한다.
+ *    - 모든 작업자 경로에서 요청 worker_id 가 토큰과 다르면 WORKER_ID_MISMATCH,
+ *      요청 agent_id 가 토큰과 다르면 WORKER_AGENT_MISMATCH 로 거부한다.
+ *      요청 agent_id 를 생략하면 토큰 바인딩 agent_id 를 쓰며, 요청값이 토큰값을 덮어쓸 수 없다.
+ *    - TASK 시트 선택 보조 컬럼 target_worker_id: 값이 있으면 그 worker_id 만 lease 할 수 있다.
+ *      빈 값인 기존 행은 to_ai == 토큰 agent_id 조건으로 그대로 동작한다(10/12컬럼 호환).
+ *    - heartbeat / checkpoint / results(complete) / handoff 는 lease_id 와 fencing_token 이
+ *      **필수**다(누락·불일치·오래된 값 거부: LEASE_REQUIRED / WORKER_FENCING_MISMATCH).
+ *    - 완료 후 같은 lease_id·fencing_token 재전송은 DUPLICATE 로 응답하고 행·원장을 덮어쓰지 않는다.
+ *
  *  ★ 중요한 Apps Script 제약 (이 코드의 보안 설계에 직접 반영됨)
  *    1) doGet(e)/doPost(e) 의 e 에는 HTTP 요청 헤더가 없다.
  *       (Authorization, X-API-Key 같은 헤더는 Apps Script 코드가 읽을 수 없음)
@@ -66,7 +78,7 @@
  */
 
 const CONFIG = {
-  VERSION: '1.3.0',
+  VERSION: '1.4.0',
   SERVICE: 'ai-lab-worker-bridge',
 
   // 공동 AI 연구소 스프레드시트 ID 는 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
@@ -90,7 +102,7 @@ const CONFIG = {
     MAX_ATTEMPTS: 2,
     MAX_POLL_LIMIT: 3,
     MAX_COMPLETE_BYTES: 64 * 1024,
-    REQUIRE_FENCING: false,
+    REQUIRE_FENCING: true,
     TOKEN_MIN_LENGTH: 24,
     KNOWN_SCOPES: ['worker:poll', 'worker:report'],
     LEASES_PROP: 'LAB_WORKER_LEASES',
@@ -192,7 +204,8 @@ const EXPECTED_HEADERS = {
 
 // TASK 탭에만 추가되는 보조 컬럼 (기존 A~J 열은 그대로)
 const HELPER_COLUMNS = {
-  'TASK': ['parent_task_id', 'depth']
+  // v1.4.0: target_worker_id 는 선택 컬럼 — 비어 있으면 기존(to_ai == agent_id) 방식 그대로
+  'TASK': ['parent_task_id', 'depth', 'target_worker_id']
 };
 
 const ID_PREFIX = {
@@ -732,7 +745,7 @@ function readSheetSnapshot_(sheet) {
   return withRetry_(function () { return sheet.getDataRange().getValues(); }, 'readDataRange');
 }
 
-// TASK 탭 보조 컬럼(parent_task_id, depth)이 없으면 헤더 오른쪽 끝에 추가
+// TASK 탭 보조 컬럼(parent_task_id, depth, target_worker_id)이 없으면 헤더 오른쪽 끝에 추가
 function ensureHelperColumns_(sheet, sheetKey) {
   const helpers = HELPER_COLUMNS[sheetKey];
   if (!helpers || !helpers.length) return [];
@@ -911,7 +924,11 @@ function actionInfo_(ctx) {
       lease_ttl_seconds: CONFIG.WORKER.LEASE_TTL_SECONDS,
       max_attempts: CONFIG.WORKER.MAX_ATTEMPTS,
       token_min_length: CONFIG.WORKER.TOKEN_MIN_LENGTH,
-      token_storage: 'SHA-256 hash + expiry + scope only (script property LAB_WORKER_TOKENS)',
+      token_binding: 'required: worker_id + agent_id (TOKEN_BINDING_MISSING if absent)',
+      require_fencing: true,
+      lease_required_routes: ['heartbeat', 'checkpoint', 'results', 'complete', 'handoff'],
+      target_column: 'TASK.target_worker_id (optional)',
+      token_storage: 'SHA-256 hash + expiry + scope + worker_id/agent_id binding only (script property LAB_WORKER_TOKENS)',
       stop_property: CONFIG.PROPS.WORKER_STOP
     },
     sheets: columns,
@@ -1219,6 +1236,16 @@ function prepareAppendRow_(sheetKey, data, ctx, sheet, headers) {
     }
     row.status = 'OPEN';
     if (!has_(row, 'output_ref')) row.output_ref = '';
+    // v1.4.0: 선택 대상 PC 제한 — 빈 값이면 기존처럼 to_ai(agent_id) 매칭만 사용
+    const targetWorker = low_(row.target_worker_id);
+    if (targetWorker) {
+      if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(targetWorker)) {
+        throw new AppError('INVALID_FIELD', 'target_worker_id 는 소문자/숫자/._- 2~32자여야 합니다. 받은 값: "' + str_(row.target_worker_id) + '"');
+      }
+      row.target_worker_id = targetWorker;
+    } else {
+      row.target_worker_id = '';
+    }
 
     if (row.task_type === 'PROMOTE_TO_KNOWLEDGE') {
       const allowedVerifiers = verifiersFor_(row.from_ai);
@@ -1529,6 +1556,13 @@ function actionUpdateRow_(params, ctx) {
     if (has_(clean, 'task_type')) {
       clean.task_type = upper_(clean.task_type);
       if (!/^[A-Z0-9_]{2,40}$/.test(clean.task_type)) throw new AppError('INVALID_FIELD', 'task_type 형식이 올바르지 않습니다.');
+    }
+    if (has_(clean, 'target_worker_id')) {
+      const targetWorker = low_(clean.target_worker_id);
+      if (targetWorker && !/^[a-z0-9][a-z0-9._-]{1,31}$/.test(targetWorker)) {
+        throw new AppError('INVALID_FIELD', 'target_worker_id 는 소문자/숫자/._- 2~32자여야 합니다. 받은 값: "' + str_(clean.target_worker_id) + '"');
+      }
+      clean.target_worker_id = targetWorker;
     }
     const newStatus = has_(clean, 'status') ? upper_(clean.status) : '';
     if (has_(clean, 'status')) clean.status = newStatus;
@@ -1931,14 +1965,26 @@ function authenticateWorker_(params, requiredScope) {
     throw new AppError('WORKER_SCOPE_DENIED', '이 토큰에는 ' + requiredScope + ' 권한이 없습니다.', { required_scope: requiredScope });
   }
   const tokenWorker = low_(match.worker_id);
-  const requested = low_(params.worker_id);
-  if (tokenWorker && requested && tokenWorker !== requested) {
+  const tokenAgent = low_(match.agent_id);
+  // v1.4.0: worker_id·agent_id 필수 바인딩 — 하나라도 없으면 토큰 자체를 거부(fail-closed)
+  if (!tokenWorker || !tokenAgent) {
+    throw new AppError('TOKEN_BINDING_MISSING', '작업자 토큰에 worker_id/agent_id 바인딩이 없습니다 — scripts/issue_worker_token.py --worker-id <id> --agent-id <id> 로 새 토큰을 발행해 LAB_WORKER_TOKENS 를 교체하세요.', {});
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(tokenWorker) || !/^[a-z0-9][a-z0-9._-]{0,31}$/.test(tokenAgent)) {
+    throw new AppError('SERVER_NOT_CONFIGURED', 'LAB_WORKER_TOKENS 의 worker_id/agent_id 바인딩 형식이 올바르지 않습니다.', {});
+  }
+  const requested = low_(params && params.worker_id);
+  if (requested && tokenWorker !== requested) {
     throw new AppError('WORKER_ID_MISMATCH', '토큰이 다른 worker_id 에 묶여 있습니다.', {});
+  }
+  const requestedAgent = low_(params && params.agent_id);
+  if (requestedAgent && tokenAgent !== requestedAgent) {
+    throw new AppError('WORKER_AGENT_MISMATCH', '토큰이 다른 agent_id 에 묶여 있습니다.', {});
   }
   return {
     token_id: str_(match.token_id),
     worker_id: tokenWorker,
-    agent_id: low_(match.agent_id),
+    agent_id: tokenAgent,
     scopes: scopes.map(function (s) { return str_(s); }),
     expires_at: kstFromMs_(expiresMs)
   };
@@ -1946,26 +1992,36 @@ function authenticateWorker_(params, requiredScope) {
 
 /* ---- lease 공통 ------------------------------------------------------------ */
 
+function workerRequireLeaseId_(params) {
+  const leaseId = str_(params && params.lease_id);
+  if (!leaseId) {
+    throw new AppError('LEASE_REQUIRED', 'lease_id 가 필요합니다 — poll(tasks/lease)이 발급한 lease_id 를 그대로 보내세요.', {});
+  }
+  return leaseId;
+}
+
+// v1.4.0: lease_id 로만 lease 를 찾는다 (task_id 만으로 찾는 우회 없음). 없으면 null.
 function workerFindLease_(leases, leaseId, taskId) {
   const wanted = str_(leaseId);
-  if (wanted) {
-    const keys = Object.keys(leases);
-    for (let i = 0; i < keys.length; i++) {
-      const lease = leases[keys[i]] || {};
-      if (str_(lease.lease_id) === wanted) return { task_id: keys[i], lease: lease };
-    }
-    return null;
+  if (!wanted) {
+    throw new AppError('LEASE_REQUIRED', 'lease_id 가 필요합니다 — poll(tasks/lease)이 발급한 lease_id 를 그대로 보내세요.', {});
   }
   const tid = str_(taskId);
-  if (tid && leases[tid]) return { task_id: tid, lease: leases[tid] };
+  const keys = Object.keys(leases);
+  for (let i = 0; i < keys.length; i++) {
+    const lease = leases[keys[i]] || {};
+    if (str_(lease.lease_id) !== wanted) continue;
+    if (tid && keys[i] !== tid) return null;
+    return { task_id: keys[i], lease: lease };
+  }
   return null;
 }
 
-function workerCheckFencing_(lease, fencingToken, required) {
+// v1.4.0: fencing_token 필수 — 누락·불일치·오래된 값 모두 WORKER_FENCING_MISMATCH
+function workerCheckFencing_(lease, fencingToken) {
   const raw = str_(fencingToken);
   if (!raw) {
-    if (required) throw new AppError('WORKER_FENCING_REQUIRED', 'fencing_token 이 필요합니다 — poll 이 발급한 값을 그대로 보내세요.', {});
-    return Number(lease.fencing_token || 0);
+    throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 필요합니다 — poll(tasks/lease)이 발급한 값을 그대로 보내세요.', {});
   }
   const n = Number(raw);
   if (!isFinite(n) || Math.floor(n) !== n) throw new AppError('INVALID_FIELD', 'fencing_token 은 정수여야 합니다.', {});
@@ -1973,6 +2029,20 @@ function workerCheckFencing_(lease, fencingToken, required) {
     throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 현재 lease 와 다릅니다 (다른 작업자가 인수했을 수 있음).', {});
   }
   return n;
+}
+
+// 완료 원장(LAB_WORKER_DONE)에서 같은 lease_id(우선) 또는 같은 task_id 항목을 찾는다.
+function workerFindDone_(done, taskId, leaseId) {
+  const keys = Object.keys(done);
+  for (let i = 0; i < keys.length; i++) {
+    const rec = done[keys[i]] || {};
+    if (str_(rec.task_id) === taskId && str_(rec.lease_id) === leaseId) return { key: keys[i], record: rec };
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const rec = done[keys[i]] || {};
+    if (str_(rec.task_id) === taskId) return { key: keys[i], record: rec };
+  }
+  return null;
 }
 
 function workerTaskLookup_(taskId) {
@@ -2032,10 +2102,11 @@ function workerTaskView_(lookup, lease) {
 /* ---- poll / lease --------------------------------------------------------- */
 
 function workerPoll_(params, auth, includeLeases) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
-  const agentId = low_(params.agent_id || auth.agent_id);
+  const workerId = auth.worker_id;
+  // v1.4.0: agent_id 는 항상 토큰 바인딩 값만 쓴다 (요청값으로 덮어쓸 수 없고, 불일치는 authenticateWorker_ 가 거부)
+  const agentId = auth.agent_id;
   if (!agentId) {
-    throw new AppError('WORKER_AGENT_REQUIRED', 'agent_id 가 필요합니다 (토큰에 agent_id 를 묶거나 요청에 넣으세요).', {});
+    throw new AppError('TOKEN_BINDING_MISSING', '작업자 토큰에 agent_id 바인딩이 없습니다.', {});
   }
   if (workerStopActive_()) {
     return { ok: true, stop: true, tasks: [], leases: [], server_time: nowKst_() };
@@ -2043,8 +2114,7 @@ function workerPoll_(params, auth, includeLeases) {
   const limit = workerLimit_(params.limit);
   const tasks = mutate_(function () { return workerLeaseTasks_(workerId, agentId, limit); });
   const result = { ok: true, stop: false, tasks: tasks, server_time: nowKst_(), lease_seconds: CONFIG.WORKER.LEASE_TTL_SECONDS };
-  if (includeLeases) result.leases = tasks;
-  else result.leases = tasks;
+  result.leases = tasks;
   return result;
 }
 
@@ -2059,6 +2129,7 @@ function workerLeaseTasks_(workerId, agentId, limit) {
   const cTo = headers.indexOf('to_ai');
   const cType = headers.indexOf('task_type');
   const cOut = headers.indexOf('output_ref');
+  const cTarget = headers.indexOf('target_worker_id');
   if (cId < 0 || cStatus < 0 || cTo < 0 || cType < 0) {
     throw new AppError('SHEET_NOT_READY', 'TASK 시트 헤더(id/status/to_ai/task_type)를 확인하세요.', {});
   }
@@ -2098,6 +2169,11 @@ function workerLeaseTasks_(workerId, agentId, limit) {
     if (!taskId) continue;
     if (upper_(row[cStatus]) !== 'OPEN') continue;
     if (low_(row[cTo]) !== agentId) continue;
+    // v1.4.0: 대상 PC 제한 — target_worker_id 가 있으면 그 worker_id 만 lease 가능 (빈 값은 기존 호환)
+    if (cTarget >= 0) {
+      const targetWorker = low_(row[cTarget]);
+      if (targetWorker && targetWorker !== workerId) continue;
+    }
     const taskType = low_(row[cType]);
     if (CONFIG.WORKER.ALLOWED_TASKS.indexOf(taskType) < 0) continue;
     const existing = leases[taskId];
@@ -2144,10 +2220,9 @@ function workerLeaseTasks_(workerId, agentId, limit) {
 /* ---- heartbeat / checkpoint ------------------------------------------------ */
 
 function workerHeartbeat_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
-  const leaseId = str_(params.lease_id);
+  const workerId = auth.worker_id;
+  const leaseId = workerRequireLeaseId_(params);
   const taskId = str_(params.task_id);
-  if (!leaseId && !taskId) throw new AppError('MISSING_FIELD', 'lease_id 또는 task_id 가 필요합니다.', {});
   return mutate_(function () {
     const now = Date.now();
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
@@ -2156,7 +2231,7 @@ function workerHeartbeat_(params, auth) {
     const lease = found.lease;
     if (low_(lease.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 lease 는 다른 작업자가 보유하고 있습니다.', {});
     if (Number(lease.expires_at_ms || 0) <= now) throw new AppError('WORKER_LEASE_EXPIRED', 'lease 가 만료되었습니다 — 다시 poll 하세요.', {});
-    workerCheckFencing_(lease, params.fencing_token, false);
+    workerCheckFencing_(lease, params.fencing_token);
     lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
     saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
     return {
@@ -2171,10 +2246,9 @@ function workerHeartbeat_(params, auth) {
 }
 
 function workerCheckpoint_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
-  const leaseId = str_(params.lease_id);
+  const workerId = auth.worker_id;
+  const leaseId = workerRequireLeaseId_(params);
   const taskId = str_(params.task_id);
-  if (!leaseId && !taskId) throw new AppError('MISSING_FIELD', 'lease_id 또는 task_id 가 필요합니다.', {});
   const checkpoint = (params.checkpoint && typeof params.checkpoint === 'object' && !Array.isArray(params.checkpoint)) ? params.checkpoint : {};
   if (JSON.stringify(checkpoint).length > 16000) throw new AppError('FIELD_TOO_LONG', 'checkpoint 가 너무 큽니다 (최대 16KB).', {});
   return mutate_(function () {
@@ -2185,7 +2259,8 @@ function workerCheckpoint_(params, auth) {
     if (!found) throw new AppError('WORKER_LEASE_NOT_FOUND', 'lease 를 찾을 수 없습니다.', {});
     const lease = found.lease;
     if (low_(lease.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 lease 는 다른 작업자가 보유하고 있습니다.', {});
-    workerCheckFencing_(lease, params.fencing_token, false);
+    if (Number(lease.expires_at_ms || 0) <= now) throw new AppError('WORKER_LEASE_EXPIRED', 'lease 가 만료되었습니다 — 다시 poll 하세요.', {});
+    workerCheckFencing_(lease, params.fencing_token);
     const props = PropertiesService.getScriptProperties();
     const seq = (Number(props.getProperty(CONFIG.WORKER.CKPT_SEQ_PROP) || '0') || 0) + 1;
     props.setProperty(CONFIG.WORKER.CKPT_SEQ_PROP, String(seq));
@@ -2195,7 +2270,7 @@ function workerCheckpoint_(params, auth) {
     lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
     saveWorkerPropMap_(CONFIG.WORKER.CHECKPOINTS_PROP, checkpoints);
     saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-    return { ok: true, checkpoint_seq: seq, lease_id: lease.lease_id, lease_expires_at: kstFromMs_(lease.expires_at_ms) };
+    return { ok: true, checkpoint_seq: seq, lease_id: lease.lease_id, fencing_token: lease.fencing_token, lease_expires_at: kstFromMs_(lease.expires_at_ms) };
   });
 }
 
@@ -2209,8 +2284,15 @@ function workerSummary_(result) {
 }
 
 function workerComplete_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
+  const workerId = auth.worker_id;
   const taskId = requireString_(params.task_id, 'task_id');
+  // v1.4.0: lease_id·fencing_token 필수 (완료 후 재전송도 예외 없음)
+  const leaseId = str_(params.lease_id);
+  if (!leaseId) throw new AppError('LEASE_REQUIRED', 'lease_id 가 필요합니다 — poll(tasks/lease)이 발급한 lease_id 를 그대로 보내세요.', {});
+  const fencingRaw = str_(params.fencing_token);
+  if (!fencingRaw) throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 필요합니다 — poll(tasks/lease)이 발급한 값을 그대로 보내세요.', {});
+  const fencingIn = Number(fencingRaw);
+  if (!isFinite(fencingIn) || Math.floor(fencingIn) !== fencingIn) throw new AppError('INVALID_FIELD', 'fencing_token 은 정수여야 합니다.', {});
   const statusRaw = upper_(params.status || 'OK') || 'OK';
   const phase = upper_(params.phase);
   const result = (params.result && typeof params.result === 'object' && !Array.isArray(params.result)) ? params.result : {};
@@ -2227,27 +2309,38 @@ function workerComplete_(params, auth) {
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
     const attempts = workerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP);
     const done = workerPropMap_(CONFIG.WORKER.DONE_PROP);
-    const found = workerFindLease_(leases, str_(params.lease_id), taskId);
+    const found = workerFindLease_(leases, leaseId, taskId);
     if (!found) {
-      const keys = Object.keys(done);
-      for (let i = 0; i < keys.length; i++) {
-        if (str_(done[keys[i]].task_id) === taskId) {
-          return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: taskId, dedup_key: keys[i] };
+      // v1.4.0: 완료 후 재전송 멱등 — 같은 task·lease·fencing·worker 일 때만 기존 완료를 돌려준다.
+      const hit = workerFindDone_(done, taskId, leaseId);
+      if (hit) {
+        const rec = hit.record;
+        if (rec.worker_id && low_(rec.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 작업은 다른 작업자가 완료했습니다.', {});
+        if (rec.lease_id && str_(rec.lease_id) !== leaseId) throw new AppError('WORKER_FENCING_MISMATCH', 'lease_id 가 완료된 lease 와 다릅니다.', {});
+        if (rec.fencing_token !== undefined && rec.fencing_token !== null && Number(rec.fencing_token) !== fencingIn) {
+          throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 완료된 lease 와 다릅니다 (오래된 값).', {});
         }
+        return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: taskId, dedup_key: hit.key, lease_id: rec.lease_id || leaseId, fencing_token: fencingIn };
       }
       throw new AppError('WORKER_LEASE_NOT_FOUND', '이 작업에 대한 유효한 lease 가 없습니다 — 다시 poll 하세요.', {});
     }
     const lease = found.lease;
+    const tid = found.task_id;
     if (low_(lease.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 lease 는 다른 작업자가 보유하고 있습니다.', {});
-    const fencing = workerCheckFencing_(lease, params.fencing_token, CONFIG.WORKER.REQUIRE_FENCING);
+    const fencing = workerCheckFencing_(lease, fencingRaw);
     const leaseAttempt = Number(lease.attempt || 1);
     const attempt = attemptIn === null ? leaseAttempt : attemptIn;
     if (attempt !== leaseAttempt) {
       throw new AppError('WORKER_ATTEMPT_MISMATCH', 'attempt 가 lease 의 attempt 와 다릅니다 (lease=' + leaseAttempt + ', 결과=' + attempt + ').', {});
     }
-    const dedupKey = str_(params.dedup_key) || str_(lease.dedup_key) || workerDedupKey_(taskId, '', '');
+    const paramDedup = str_(params.dedup_key);
+    const leaseDedup = str_(lease.dedup_key);
+    if (paramDedup && leaseDedup && paramDedup !== leaseDedup) {
+      throw new AppError('WORKER_DEDUP_MISMATCH', 'dedup_key 가 lease 의 dedup_key 와 다릅니다.', {});
+    }
+    const dedupKey = leaseDedup || paramDedup || workerDedupKey_(tid, '', '');
     if (done[dedupKey]) {
-      return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: taskId, dedup_key: dedupKey };
+      return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: tid, dedup_key: dedupKey, lease_id: str_(done[dedupKey].lease_id) || leaseId, fencing_token: Number(done[dedupKey].fencing_token || fencing) };
     }
     if (params.seq !== undefined && params.seq !== null && str_(params.seq) !== '') {
       const seq = Number(params.seq);
@@ -2255,37 +2348,37 @@ function workerComplete_(params, auth) {
       if (seq <= Number(lease.seq || 0)) throw new AppError('WORKER_SEQ_OUT_OF_ORDER', 'seq 가 이전 결과보다 크지 않습니다.', {});
       lease.seq = seq;
     }
-    if (phase === 'PROGRESS' || phase === 'CHECKPOINT') {
+    if (phase === 'PROGRESS' || phase === 'CHECKPOINT' || phase === 'HEARTBEAT') {
       lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
       saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-      return { ok: true, status: 'PROGRESS', task_status: 'IN_PROGRESS', lease_id: lease.lease_id, lease_expires_at: kstFromMs_(lease.expires_at_ms) };
+      return { ok: true, status: 'PROGRESS', task_status: 'IN_PROGRESS', lease_id: lease.lease_id, fencing_token: lease.fencing_token, lease_expires_at: kstFromMs_(lease.expires_at_ms) };
     }
 
-    const lookup = workerTaskLookup_(taskId);
-    if (!lookup) throw new AppError('ROW_NOT_FOUND', 'TASK 에서 ' + taskId + ' 행을 찾을 수 없습니다.', {});
+    const lookup = workerTaskLookup_(tid);
+    if (!lookup) throw new AppError('ROW_NOT_FOUND', 'TASK 에서 ' + tid + ' 행을 찾을 수 없습니다.', {});
     const cStatus = lookup.headers.indexOf('status');
     const cOut = lookup.headers.indexOf('output_ref');
     if (cStatus < 0) throw new AppError('SHEET_NOT_READY', 'TASK 시트에 status 헤더가 없습니다.', {});
 
     const success = ['OK', 'CACHED', 'DONE', 'SUCCESS'].indexOf(statusRaw) >= 0;
-    delete leases[taskId];
+    delete leases[tid];
     if (success) {
       lookup.sheet.getRange(lookup.rowIndex, cStatus + 1).setValue('DONE');
       if (cOut >= 0) {
         lookup.sheet.getRange(lookup.rowIndex, cOut + 1).setValue(escapeCell_('WORKER ' + statusRaw + ' · ' + workerId + ' · attempt ' + attempt + ' · ' + workerSummary_(result)));
       }
-      done[dedupKey] = { task_id: taskId, status: statusRaw, at: nowKst_(), fencing_token: fencing, attempt: attempt, worker_id: workerId };
-      delete attempts[taskId];
+      done[dedupKey] = { task_id: tid, dedup_key: dedupKey, lease_id: lease.lease_id, status: statusRaw, at: nowKst_(), fencing_token: fencing, attempt: attempt, worker_id: workerId };
+      delete attempts[tid];
       const doneKeys = Object.keys(done);
       while (doneKeys.length > CONFIG.WORKER.MAX_DONE_ENTRIES) { delete done[doneKeys.shift()]; }
       saveWorkerPropMap_(CONFIG.WORKER.DONE_PROP, done);
       saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
       saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
-      return { ok: true, status: 'DONE', task_status: 'done', attempt: attempt, dedup_key: dedupKey, fencing_token: fencing };
+      return { ok: true, status: 'DONE', task_status: 'done', attempt: attempt, dedup_key: dedupKey, lease_id: lease.lease_id, fencing_token: fencing };
     }
 
     const nextAttempt = attempt + 1;
-    attempts[taskId] = nextAttempt;
+    attempts[tid] = nextAttempt;
     if (nextAttempt > CONFIG.WORKER.MAX_ATTEMPTS) {
       lookup.sheet.getRange(lookup.rowIndex, cStatus + 1).setValue('BLOCKED');
       if (cOut >= 0) {
@@ -2306,10 +2399,14 @@ function workerComplete_(params, auth) {
 }
 
 function workerHandoff_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
+  const workerId = auth.worker_id;
   const leaseId = str_(params.lease_id);
+  if (!leaseId) throw new AppError('LEASE_REQUIRED', 'lease_id 가 필요합니다 — poll(tasks/lease)이 발급한 lease_id 를 그대로 보내세요.', {});
   const taskId = str_(params.task_id);
-  if (!leaseId && !taskId) throw new AppError('MISSING_FIELD', 'lease_id 또는 task_id 가 필요합니다.', {});
+  const fencingRaw = str_(params.fencing_token);
+  if (!fencingRaw) throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 필요합니다 — poll(tasks/lease)이 발급한 값을 그대로 보내세요.', {});
+  const fencingIn = Number(fencingRaw);
+  if (!isFinite(fencingIn) || Math.floor(fencingIn) !== fencingIn) throw new AppError('INVALID_FIELD', 'fencing_token 은 정수여야 합니다.', {});
   const toWorker = low_(params.to_worker_id || params.to_agent_id);
   const reason = str_(params.reason).slice(0, 300);
   const checkpoint = (params.checkpoint && typeof params.checkpoint === 'object' && !Array.isArray(params.checkpoint)) ? params.checkpoint : {};
@@ -2318,15 +2415,30 @@ function workerHandoff_(params, auth) {
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
     const handoffs = workerPropMap_(CONFIG.WORKER.HANDOFFS_PROP);
     const found = workerFindLease_(leases, leaseId, taskId);
-    if (!found) throw new AppError('WORKER_LEASE_NOT_FOUND', 'lease 를 찾을 수 없습니다.', {});
+    if (!found) {
+      // v1.4.0: 같은 lease 로 이미 인계한 경우의 재전송은 멱등 응답
+      const hkeys = Object.keys(handoffs);
+      for (let i = 0; i < hkeys.length; i++) {
+        const rec = handoffs[hkeys[i]] || {};
+        if (str_(rec.lease_id) === leaseId && low_(rec.from_worker_id) === workerId) {
+          if (Number(rec.fencing_token || 0) !== fencingIn) {
+            throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 인계된 lease 와 다릅니다.', {});
+          }
+          return { ok: true, status: 'DUPLICATE', duplicate: true, handoff_id: hkeys[i], task_id: rec.task_id, task_status: rec.status === 'accepted' ? 'in_progress' : 'handoff_pending', fencing_token: Number(rec.fencing_token || 0) };
+        }
+      }
+      throw new AppError('WORKER_LEASE_NOT_FOUND', 'lease 를 찾을 수 없습니다.', {});
+    }
     const lease = found.lease;
     const tid = found.task_id;
     if (low_(lease.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 lease 는 다른 작업자가 보유하고 있습니다.', {});
-    const fencing = workerCheckFencing_(lease, params.fencing_token, false);
+    if (Number(lease.expires_at_ms || 0) <= now) throw new AppError('WORKER_LEASE_EXPIRED', 'lease 가 만료되었습니다 — 다시 poll 하세요.', {});
+    const fencing = workerCheckFencing_(lease, fencingRaw);
     const handoffId = 'wh_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20);
     handoffs[handoffId] = {
       handoff_id: handoffId,
       task_id: tid,
+      lease_id: lease.lease_id,
       from_worker_id: workerId,
       to_worker_id: toWorker,
       reason: reason,
@@ -2358,7 +2470,7 @@ function workerHandoff_(params, auth) {
 }
 
 function workerHandoffAccept_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
+  const workerId = auth.worker_id;
   const handoffId = requireString_(params.handoff_id, 'handoff_id');
   return mutate_(function () {
     const now = Date.now();
@@ -2379,10 +2491,15 @@ function workerHandoffAccept_(params, auth) {
     }
     const lookup = workerTaskLookup_(record.task_id);
     if (!lookup) throw new AppError('ROW_NOT_FOUND', 'handoff 가 가리키는 TASK 행이 없습니다.', {});
+    // v1.4.0: 대상 PC 제한 — target_worker_id 가 있으면 그 worker 만 인수할 수 있다
+    const targetWorker = low_(workerRowGet_(lookup, 'target_worker_id'));
+    if (targetWorker && targetWorker !== workerId) {
+      throw new AppError('WORKER_TARGET_MISMATCH', '이 작업은 다른 작업자(target_worker_id)에게 지정되었습니다.', {});
+    }
     const lease = {
       lease_id: 'wl_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20),
       worker_id: workerId,
-      agent_id: low_(params.agent_id || auth.agent_id),
+      agent_id: auth.agent_id,
       fencing_token: workerNextFence_(),
       acquired_at_ms: now,
       expires_at_ms: now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000,
@@ -2411,7 +2528,7 @@ function workerHandoffAccept_(params, auth) {
 }
 
 function workerHandoffCancel_(params, auth) {
-  const workerId = requireWorkerId_(params.worker_id || auth.worker_id);
+  const workerId = auth.worker_id;
   const handoffId = requireString_(params.handoff_id, 'handoff_id');
   return mutate_(function () {
     const handoffs = workerPropMap_(CONFIG.WORKER.HANDOFFS_PROP);

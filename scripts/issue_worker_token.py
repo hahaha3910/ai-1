@@ -9,7 +9,10 @@ a chat window.
 
 Typical use on the Windows PC (run from the repository root, in cmd.exe):
 
-    python scripts\\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --set-env
+    python scripts\\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --worker-id win-pc-01 --agent-id pickle-1 --set-env
+
+GPT-DEV-037 (v0.6.4) 부터 `--worker-id` 와 `--agent-id` 는 **필수**다. 토큰은 두 값에
+바인딩되지 않으면 서버가 TOKEN_BINDING_MISSING 으로 거부한다.
 
 The registry file it writes is what the queue server reads
 (``--tokens-file``); its compact form is what the user pastes into the Apps
@@ -74,10 +77,14 @@ def build_token(
         raise TokenIssueError("--ttl-hours 는 숫자여야 합니다") from exc
     if not (0 < ttl <= MAX_TTL_HOURS):
         raise TokenIssueError(f"--ttl-hours 는 0보다 크고 {MAX_TTL_HOURS:g} 이하여야 합니다")
-    if worker_id and not all(ch.isalnum() or ch in "._-" for ch in worker_id):
-        raise TokenIssueError("--worker-id 는 영문·숫자·._- 만 허용합니다")
-    if agent_id and not all(ch.isalnum() or ch in "._-" for ch in agent_id):
-        raise TokenIssueError("--agent-id 는 영문·숫자·._- 만 허용합니다")
+    if not worker_id or not agent_id:
+        raise TokenIssueError(
+            "토큰에는 --worker-id 와 --agent-id 를 모두 지정해야 합니다 (v0.6.4 필수 바인딩)"
+        )
+    if not all(ch.isalnum() or ch in "._-" for ch in worker_id) or len(worker_id) < 2 or worker_id != worker_id.lower():
+        raise TokenIssueError("--worker-id 는 소문자·숫자·._- 2~32자여야 합니다")
+    if not all(ch.isalnum() or ch in "._-" for ch in agent_id) or agent_id != agent_id.lower():
+        raise TokenIssueError("--agent-id 는 소문자·숫자·._- 여야 합니다")
 
     factory = token_factory or (lambda: "wt_" + secrets.token_urlsafe(32))
     raw = str(factory()).strip()
@@ -89,13 +96,11 @@ def build_token(
         "sha256": sha256_hex(raw),
         "expires_at": int(created + ttl * 3600),
         "scopes": wanted,
+        "worker_id": worker_id,
+        "agent_id": agent_id,
         "created_at": _iso(created),
         "note": "least privilege worker token (hash only; raw token lives in the local env var)",
     }
-    if worker_id:
-        entry["worker_id"] = worker_id
-    if agent_id:
-        entry["agent_id"] = agent_id
     return raw, entry
 
 
@@ -188,8 +193,8 @@ def main(
     parser.add_argument("--scope", action="append", default=[], choices=list(SCOPES),
                         help="부여할 scope (반복 지정 가능, 기본: worker:poll + worker:report)")
     parser.add_argument("--ttl-hours", type=float, default=DEFAULT_TTL_HOURS)
-    parser.add_argument("--worker-id", default="", help="토큰을 특정 worker_id 에 묶기")
-    parser.add_argument("--agent-id", default="", help="토큰을 특정 agent_id 에 묶기")
+    parser.add_argument("--worker-id", default="", help="(필수) 토큰을 특정 worker_id 에 바인딩")
+    parser.add_argument("--agent-id", default="", help="(필수) 토큰을 특정 agent_id 에 바인딩")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="토큰 레지스트리(해시) 경로")
     parser.add_argument("--set-env", action="store_true", help=f"{ENV_VAR} 를 Windows 사용자 환경변수로 설정")
     parser.add_argument("--print-gas-json", action="store_true", help="Apps Script LAB_WORKER_TOKENS 값(해시만) 출력")
@@ -211,6 +216,11 @@ def main(
             return 0
 
         scopes = args.scope or list(SCOPES)
+        if not str(args.worker_id or "").strip() or not str(args.agent_id or "").strip():
+            raise TokenIssueError(
+                "토큰 발급에는 --worker-id 와 --agent-id 가 모두 필요합니다 "
+                "(예: --worker-id win-pc-01 --agent-id pickle-1)"
+            )
         build = generator or build_token
         raw, entry = build(
             scopes=scopes, ttl_hours=args.ttl_hours, worker_id=args.worker_id, agent_id=args.agent_id

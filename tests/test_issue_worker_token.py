@@ -34,34 +34,48 @@ class FixedRunner:
 
 class BuildTokenTests(unittest.TestCase):
     def test_entry_has_hash_only(self):
-        raw, entry = issuer.build_token(scopes=["worker:poll"], ttl_hours=2, now=1_700_000_000)
+        raw, entry = issuer.build_token(scopes=["worker:poll"], ttl_hours=2, now=1_700_000_000,
+                                        worker_id="win-pc-01", agent_id="pickle-1")
         self.assertTrue(raw.startswith("wt_"))
         self.assertGreaterEqual(len(raw), issuer.MIN_TOKEN_LENGTH)
         self.assertEqual(entry["sha256"], issuer.sha256_hex(raw))
         self.assertEqual(entry["expires_at"], 1_700_000_000 + 7200)
         self.assertEqual(entry["scopes"], ["worker:poll"])
+        self.assertEqual(entry["worker_id"], "win-pc-01")
+        self.assertEqual(entry["agent_id"], "pickle-1")
         for forbidden in ("token", "raw", "secret"):
             self.assertNotIn(forbidden, entry)
         self.assertNotIn(raw, json.dumps(entry))
 
+    def test_worker_and_agent_binding_required(self):
+        with self.assertRaises(issuer.TokenIssueError):
+            issuer.build_token(worker_id="", agent_id="pickle-1")
+        with self.assertRaises(issuer.TokenIssueError):
+            issuer.build_token(worker_id="win-pc-01", agent_id="")
+        with self.assertRaises(issuer.TokenIssueError):
+            issuer.build_token(worker_id="WIN-PC-01", agent_id="pickle-1")
+        with self.assertRaises(issuer.TokenIssueError):
+            issuer.build_token(worker_id="win-pc-01", agent_id="bad agent!")
+
     def test_scopes_are_deduplicated_and_validated(self):
-        _, entry = issuer.build_token(scopes=["worker:poll", "worker:poll", "worker:report"])
+        _, entry = issuer.build_token(scopes=["worker:poll", "worker:poll", "worker:report"],
+                                      worker_id="win-pc-01", agent_id="pickle-1")
         self.assertEqual(entry["scopes"], ["worker:poll", "worker:report"])
         with self.assertRaises(issuer.TokenIssueError):
-            issuer.build_token(scopes=["admin:all"])
+            issuer.build_token(scopes=["admin:all"], worker_id="win-pc-01", agent_id="pickle-1")
         with self.assertRaises(issuer.TokenIssueError):
-            issuer.build_token(scopes=[])
+            issuer.build_token(scopes=[], worker_id="win-pc-01", agent_id="pickle-1")
 
     def test_ttl_bounds(self):
         for value in (0, -1, issuer.MAX_TTL_HOURS + 1):
             with self.assertRaises(issuer.TokenIssueError):
-                issuer.build_token(ttl_hours=value)
+                issuer.build_token(ttl_hours=value, worker_id="win-pc-01", agent_id="pickle-1")
         with self.assertRaises(issuer.TokenIssueError):
-            issuer.build_token(ttl_hours="abc")
+            issuer.build_token(ttl_hours="abc", worker_id="win-pc-01", agent_id="pickle-1")
 
     def test_short_generated_token_rejected(self):
         with self.assertRaises(issuer.TokenIssueError):
-            issuer.build_token(token_factory=lambda: "short")
+            issuer.build_token(token_factory=lambda: "short", worker_id="win-pc-01", agent_id="pickle-1")
 
 
 class RegistryTests(unittest.TestCase):
@@ -73,7 +87,7 @@ class RegistryTests(unittest.TestCase):
     def test_roundtrip_and_merge_cap(self):
         data = issuer.load_registry(self.path)
         for index in range(issuer.MAX_REGISTRY_ENTRIES + 5):
-            _, entry = issuer.build_token()
+            _, entry = issuer.build_token(worker_id="win-pc-01", agent_id="pickle-1")
             entry["token_id"] = f"wt-{index:04d}"
             data = issuer.merge_registry(data, entry)
         issuer.write_registry(self.path, data)
@@ -120,8 +134,11 @@ class MainTests(unittest.TestCase):
             code = issuer.main(argv, generator=self.generator, **kwargs)
         return code, out.getvalue(), err.getvalue()
 
+    def issue_argv(self, *extra):
+        return ["--out", str(self.out), "--worker-id", "win-pc-01", "--agent-id", "pickle-1", *extra]
+
     def test_raw_token_never_printed(self):
-        code, stdout, stderr = self.capture(["--out", str(self.out)])
+        code, stdout, stderr = self.capture(self.issue_argv())
         self.assertEqual(code, 0)
         self.assertNotIn(self.raw, stdout)
         self.assertNotIn(self.raw, stderr)
@@ -130,10 +147,22 @@ class MainTests(unittest.TestCase):
         self.assertNotIn(self.raw, saved)
         entries = json.loads(saved)["tokens"]
         self.assertEqual(entries[0]["sha256"], issuer.sha256_hex(self.raw))
+        self.assertEqual(entries[0]["worker_id"], "win-pc-01")
+        self.assertEqual(entries[0]["agent_id"], "pickle-1")
+
+    def test_binding_flags_required_on_issue(self):
+        code, _, stderr = self.capture(["--out", str(self.out)])
+        self.assertEqual(code, 2)
+        self.assertIn("--worker-id", stderr)
+        self.assertFalse(self.out.exists())
+        code, _, stderr = self.capture(["--out", str(self.out), "--worker-id", "win-pc-01"])
+        self.assertEqual(code, 2)
+        self.assertIn("--agent-id", stderr)
+        self.assertFalse(self.out.exists())
 
     def test_set_env_receives_token_and_stdout_stays_clean(self):
         runner = FixedRunner()
-        code, stdout, _ = self.capture(["--out", str(self.out), "--set-env"], env_runner=runner)
+        code, stdout, _ = self.capture(self.issue_argv("--set-env"), env_runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(runner.calls, [["setx", issuer.ENV_VAR, self.raw]])
         self.assertNotIn(self.raw, stdout)
@@ -144,13 +173,13 @@ class MainTests(unittest.TestCase):
     def test_set_env_refused_on_non_windows(self):
         if sys.platform == "win32":
             self.skipTest("Windows host")
-        code, _, stderr = self.capture(["--out", str(self.out), "--set-env"])
+        code, _, stderr = self.capture(self.issue_argv("--set-env"))
         self.assertEqual(code, 2)
         self.assertIn("Windows", stderr)
         self.assertNotIn(self.raw, stderr)
 
     def test_list_and_revoke(self):
-        self.capture(["--out", str(self.out)])
+        self.capture(self.issue_argv())
         code, stdout, _ = self.capture(["--out", str(self.out), "--list"])
         self.assertEqual(code, 0)
         token_id = json.loads(stdout)["tokens"][0]["token_id"]
@@ -166,13 +195,15 @@ class MainTests(unittest.TestCase):
         self.assertIn("wt-missing", stderr)
 
     def test_gas_json_is_hash_only(self):
-        code, stdout, _ = self.capture(["--out", str(self.out), "--print-gas-json"])
+        code, stdout, _ = self.capture(self.issue_argv("--print-gas-json"))
         self.assertEqual(code, 0)
         self.assertNotIn(self.raw, stdout)
         last_line = stdout.strip().splitlines()[-1]
         gas = json.loads(last_line)
         self.assertEqual(len(gas["tokens"]), 1)
         self.assertEqual(len(gas["tokens"][0]["sha256"]), 64)
+        self.assertEqual(gas["tokens"][0]["worker_id"], "win-pc-01")
+        self.assertEqual(gas["tokens"][0]["agent_id"], "pickle-1")
 
     def test_bad_scope_rejected_by_parser(self):
         with self.assertRaises(SystemExit):

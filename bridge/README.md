@@ -4,11 +4,24 @@
 연결하는 **Google Apps Script 웹앱 코드**다. 이 저장소의 `bridge/Code.gs`가 검토·배포용 원본이며,
 시트 ID·API 키·작업자 토큰 같은 비밀 값은 **전부 스크립트 속성(Script Properties)에만** 둔다.
 
-- 버전: **1.3.0** (GPT-DEV-034 — POST body 전용 인증)
+- 버전: **1.4.0** (GPT-DEV-037 — 토큰 필수 바인딩·대상 PC 제한·lease/fencing 필수·재전송 멱등성)
 - 비용: 투자금 0원 · 유료 API 0원 (Apps Script·Google Sheets 무료 범위)
 - 공개 포트 없음: 이 웹앱은 사용자가 직접 배포한 `/exec` URL 하나만 쓴다.
+- 마이그레이션·롤백: `docs/SECURITY_HARDENING_037.md`
 
-## 1. 이 버전(v1.3.0)에서 바뀐 점
+## 1. 이 버전에서 바뀐 점
+
+### v1.4.0 (GPT-DEV-037) — 인증 갭 수정·보안 강화
+
+| 항목 | v1.3.0 | v1.4.0 |
+| --- | --- | --- |
+| 토큰 바인딩 | `worker_id` 만 선택 검증, `agent_id` 대조 없음 | **`worker_id` + `agent_id` 둘 다 필수**. 바인딩 없는 토큰은 `TOKEN_BINDING_MISSING` |
+| 요청 신원 불일치 | `worker_id` 가 둘 다 있을 때만 비교 | `worker_id` 불일치 `WORKER_ID_MISMATCH`, `agent_id` 불일치 `WORKER_AGENT_MISMATCH`. 요청 `agent_id` 생략 시 토큰 값 사용(요청값이 토큰값을 덮어쓰지 못함) |
+| 대상 PC 제한 | 없음(`to_ai` 만) | TASK 선택 보조 컬럼 **`target_worker_id`**: 값이 있으면 그 `worker_id` 만 lease 가능. 비어 있으면 기존대로 `to_ai == agent_id` |
+| `lease_id`·`fencing_token` | 선택(`REQUIRE_FENCING=false`) | `heartbeat`/`checkpoint`/`results`(`complete`)/`handoff` 에서 **필수**. 누락·불일치·오래된 값은 `LEASE_REQUIRED` / `WORKER_FENCING_MISMATCH` |
+| 재전송 멱등성 | 부분적 | 완료 후 같은 `lease_id`·`fencing_token` 재전송은 `DUPLICATE` — TASK 행·완료 원장을 덮어쓰지 않는다 |
+
+### v1.3.0 (GPT-DEV-034) — POST body 전용 인증
 
 | 항목 | v1.2.0 | v1.3.0 |
 | --- | --- | --- |
@@ -23,16 +36,17 @@
 | --- | --- | --- |
 | `tasks` | `worker:poll` | 작업 받기(lease) — `GET /tasks`는 더 이상 작업을 주지 않는다 |
 | `lease` | `worker:poll` | `tasks`와 같은 응답(`leases` 키 포함) |
-| `heartbeat` | `worker:poll` | lease 연장 |
-| `checkpoint` | `worker:poll` | 진행 체크포인트 저장 |
-| `results` (`complete` 별칭) | `worker:report` | 결과 보고 |
-| `handoff` | `worker:report` | 다른 작업자에게 인계 |
-| `handoff/accept` | `worker:poll` | 인계 수락 |
+| `heartbeat` | `worker:poll` | lease 연장 (`lease_id` + `fencing_token` 필수) |
+| `checkpoint` | `worker:poll` | 진행 체크포인트 저장 (`lease_id` + `fencing_token` 필수) |
+| `results` (`complete` 별칭) | `worker:report` | 결과 보고 (`lease_id` + `fencing_token` 필수) |
+| `handoff` | `worker:report` | 다른 작업자에게 인계 (`lease_id` + `fencing_token` 필수) |
+| `handoff/accept` | `worker:poll` | 인계 수락 (`target_worker_id` 가 있으면 그 worker 만) |
 | `handoff/cancel` | `worker:report` | 인계 취소 |
 
-모든 경로에서 토큰의 **`expires_at` 만료**, **scope(`worker:poll` / `worker:report`)**, **`worker_id` 바인딩**을
-검증한다. 토큰은 서버에 SHA-256 해시로만 저장하며(`LAB_WORKER_TOKENS`), 원문은 사용자 PC의 환경변수
-`AI_LAB_WORKER_TOKEN`에만 둔다.
+모든 경로에서 토큰의 **`expires_at` 만료**, **scope(`worker:poll` / `worker:report`)**, **`worker_id`·`agent_id` 필수 바인딩**을
+검증한다. 요청 본문의 `worker_id`/`agent_id` 가 토큰 바인딩과 다르면 각각 `WORKER_ID_MISMATCH` /
+`WORKER_AGENT_MISMATCH` 로 거부한다. 토큰은 서버에 SHA-256 해시로만 저장하며(`LAB_WORKER_TOKENS`), 원문은
+사용자 PC의 환경변수 `AI_LAB_WORKER_TOKEN`에만 둔다.
 
 > Apps Script는 요청 헤더(`Authorization` 등)를 읽을 수 없고 HTTP 상태코드도 설정할 수 없다.
 > 그래서 인증은 본문으로만 받고, 성공/실패는 HTTP 200 + JSON `ok`/`code`로 판별한다.
@@ -68,13 +82,14 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 ### 2-3. 시트 준비
 
 편집기에서 `setupLab` 함수를 한 번 실행한다. 10개 탭(`RESEARCH`, `DATA`, `DEBATE`, `EXPERIMENT`, `ERROR LOG`,
-`KNOWLEDGE`, `TASK`, `REPORT`, `AGENTS`, `MESSAGES`)의 헤더와 `TASK` 보조 컬럼(`parent_task_id`, `depth`)을
-확인/생성한다. 스크립트 실행 계정에 해당 시트의 편집 권한이 있어야 한다.
+`KNOWLEDGE`, `TASK`, `REPORT`, `AGENTS`, `MESSAGES`)의 헤더와 `TASK` 보조 컬럼(`parent_task_id`, `depth`,
+`target_worker_id`)을 확인/생성한다. `target_worker_id` 는 선택 컬럼이며 비어 있으면 기존 TASK 행(10·12컬럼)과
+100% 같게 동작한다. 스크립트 실행 계정에 해당 시트의 편집 권한이 있어야 한다.
 
 ### 2-4. 웹앱 배포 (사용자 승인 후)
 
 1. 편집기 오른쪽 위 **배포 > 새 배포** → 유형 **웹 앱**.
-2. 설명(예: `worker-bridge v1.3.0`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
+2. 설명(예: `worker-bridge v1.4.0`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
    (ChatGPT Action과 로컬 작업자가 로그인 없이 호출하려면 Anyone이어야 한다. URL은 공개될 수 있으므로
    위 시크릿 값 검증이 유일한 관문이다.)
 3. 배포 후 나오는 **웹 앱 URL(`.../exec`)** 을 복사해 본인 PC의 작업자 설정에만 넣는다.
@@ -83,12 +98,14 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 
 ### 2-5. 작업자 클라이언트 설정 (Windows PC, 저장소 폴더)
 
-1. 단기 토큰 발급(원문 미출력):
+1. 단기 토큰 발급(원문 미출력, **v1.4.0부터 `--worker-id`·`--agent-id` 필수**):
    ```
-   python scripts\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --set-env
+   python scripts\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --worker-id win-pc-01 --agent-id pickle-1 --set-env
    python scripts\issue_worker_token.py --print-gas-json
    ```
-   두 번째 출력(해시만)을 스크립트 속성 `LAB_WORKER_TOKENS`에 붙여넣는다.
+   두 번째 출력(해시만)을 스크립트 속성 `LAB_WORKER_TOKENS`에 붙여넣는다. 기존 토큰에 `worker_id`/`agent_id`
+   바인딩이 없으면 서버가 `TOKEN_BINDING_MISSING` 으로 거부하므로 새 토큰으로 교체해야 한다(같은 PC의
+   `worker_id`·`agent_id`·scope·만료를 유지해 재발급).
 2. `%LOCALAPPDATA%\AiLabWorker\config.json`의 `queue_url`에 2-4에서 복사한 **본인 `/exec` URL**,
    `auth_mode`는 `"body"`, `worker_id`·`agent_id`를 넣는다.
    - `auth_mode: "body"`는 `POST /tasks` JSON 본문에 `worker_token`을 넣고 URL 쿼리·Authorization 헤더에는
@@ -99,7 +116,7 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 ### 2-6. ChatGPT Custom GPT Action (선택)
 
 GPT 편집기의 Actions 인증은 **None**으로 두고, 요청 본문(JSON)의 `api_key` 필드에 `LAB_API_KEY` 값을 넣도록
-Instructions에 적는다. 스키마는 작업 공간의 `work/ai-lab-bridge/openapi.yaml`(v1.3.0)을 쓴다.
+Instructions에 적는다. 스키마는 작업 공간의 `work/ai-lab-bridge/openapi.yaml`(v1.4.0)을 쓴다.
 
 ## 3. 확인 방법 (배포 없이 로컬에서)
 
@@ -125,6 +142,11 @@ python3 -m unittest tests.test_security -v
 | `WORKER_TOKEN_INVALID` / `WORKER_TOKEN_REVOKED` / `WORKER_TOKEN_EXPIRED` | 토큰 불일치·폐기·만료 |
 | `WORKER_SCOPE_DENIED` | 그 경로에 필요한 scope(`worker:poll` 또는 `worker:report`)가 없음 |
 | `WORKER_ID_MISMATCH` | 토큰에 묶인 `worker_id`와 요청 `worker_id`가 다름 |
+| `WORKER_AGENT_MISMATCH` | 토큰에 묶인 `agent_id`와 요청 `agent_id`가 다름 |
+| `TOKEN_BINDING_MISSING` | 토큰 항목에 `worker_id` 또는 `agent_id` 바인딩이 없음 — 새 토큰 발급 필요 |
+| `LEASE_REQUIRED` | `lease_id` 없이 `heartbeat`/`checkpoint`/`results`/`handoff` 를 호출함 |
+| `WORKER_FENCING_MISMATCH` | `fencing_token` 누락·현재 lease 와 불일치·완료된 lease 와 다름(오래된 값) |
+| `WORKER_TARGET_MISMATCH` | TASK 에 `target_worker_id` 가 있는데 다른 worker 가 인수 시도 |
 | `SERVER_NOT_CONFIGURED` | `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 등 필수 속성이 없음 |
 | `UNAUTHORIZED` | 일반 브리지 작업의 `api_key`가 없거나 틀림 |
 

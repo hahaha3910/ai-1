@@ -328,19 +328,28 @@ class ExecServerCase(unittest.TestCase):
             self.assertEqual(paths, {"/exec"})
             actions = [item["body"].get("action") for item in self.seen]
             self.assertIn("tasks", actions)
+            self.assertIn("heartbeat", actions)
             self.assertIn("results", actions)
             poll_body = [item["body"] for item in self.seen if item["body"].get("action") == "tasks"][0]
             self.assertEqual(poll_body["agent_id"], "pickle-1")  # 브리지는 agent_id 필수
+            heartbeat_body = [item["body"] for item in self.seen if item["body"].get("action") == "heartbeat"][0]
+            # v0.6.4: heartbeat 에도 신원·lease·fencing_token 을 일관되게 보낸다
+            self.assertEqual(heartbeat_body["worker_id"], "win-pc-01")
+            self.assertEqual(heartbeat_body["agent_id"], "pickle-1")
+            self.assertEqual(heartbeat_body["lease_id"], "wl_test_0001")
+            self.assertEqual(heartbeat_body["fencing_token"], 7)
             result_body = [item["body"] for item in self.seen if item["body"].get("action") == "results"][0]
             self.assertEqual(result_body["task_id"], "T-100")
             self.assertEqual(result_body["worker_token"], VALID_TOKEN)
             # 브리지가 발급한 lease/fencing 을 결과에 그대로 돌려준다
             self.assertEqual(result_body["lease_id"], "wl_test_0001")
             self.assertEqual(result_body["fencing_token"], 7)
+            self.assertEqual(result_body["agent_id"], "pickle-1")
+            self.assertEqual(result_body["dedup_key"], "task-t-100")
 
             log_text = (Path(tmp) / "logs" / "worker.jsonl").read_text(encoding="utf-8")
             self.assertNotIn("heartbeat_failed", log_text)
-            self.assertIn("heartbeat_unsupported", log_text)  # Apps Script 는 lease 없는 heartbeat 를 거절
+            self.assertNotIn("heartbeat_unsupported", log_text)
             self.assertNotIn(VALID_TOKEN, log_text)
 
 
