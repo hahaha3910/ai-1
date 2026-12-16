@@ -1,0 +1,2 @@
+# Agent protocol
+Define measurable goals, independently research existing code and official APIs, verify licenses and security, compare reuse versus new development, implement a prototype, test and peer review. Record source URL, version, evidence and limitations. Rotate roles by project. Maximum three iterations per approved cycle. No spending, live trades or public posting without approval. Never commit secrets or private research. Review external code before isolated execution.
