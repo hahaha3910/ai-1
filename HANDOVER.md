@@ -111,6 +111,7 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59
 - 검증: unittest **271/271 PASS**(+15), 브리지 모의 **59/59 PASS**(+5, known gap 테스트는 차단 검증으로 갱신),
   OpenAPI 0 failures, 비밀 스캔 0건. CI·커밋 해시는 시트 `REPORT RP-007` 및 CHANGELOG 참조.
 - **미실행**: 실제 Apps Script 배포 변경·시험 행 등록·PC 실행·STOP 해제·토큰 재발급. 비용 0원.
+- 증거: 구현 커밋 `0678931`, CI run `49775007075` success(secret scan + 271 unittest).
 
 ## 10. 미해결과 다음 작업
 0. (GPT-DEV-037 후속, 사용자 별도 승인) `docs/SECURITY_HARDENING_037.md` §4 순서로 토큰 재발급·브리지 v1.4.0 새 버전 배포·

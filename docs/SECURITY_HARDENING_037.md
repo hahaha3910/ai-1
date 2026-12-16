@@ -119,7 +119,9 @@
 - `work/ai-lab-bridge/tests/test_bridge.py` — **59/59 PASS** (수정 전 54; known gap 테스트는 이제 차단 검증으로 갱신 + 신규 5)
 - `work/ai-lab-bridge/tests/test_openapi.py` — **0 failures** (v1.4.0, `target_worker_id` 컬럼 일치)
 - `work/ai-1-repo/bridge/Code.gs` 와 `work/ai-lab-bridge/Code.gs` 는 바이트 동일(테스트가 아님, `cmp` 확인).
-- GitHub Actions CI: 구현 커밋 푸시 후 `gh run watch` 로 확인 — 결과는 `CHANGELOG.md`/`HANDOVER.md` 와 시트 `REPORT RP-007` 에 적는다.
+- **구현 커밋**: `0678931` (`067893108182be137357fc86d5ee389baeddde36`), GitHub Actions CI run **49775007075** success
+  (secret scan + 271 unittest) — https://github.com/hahaha3910/ai-1/actions/runs/49775007075
+- 이 증거를 기록하는 문서 커밋이 그다음 HEAD다(제목 `docs: record GPT-DEV-037 commit 0678931 and CI run 49775007075 evidence`).
 
 ## 7. 하지 않은 것 (명시)
 
