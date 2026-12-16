@@ -120,7 +120,8 @@ worker/                Windows local worker MVP (guard, queue, local_worker, han
 scripts/               install_worker.ps1, register_autostart.ps1, issue_worker_token.py,
                        rotate_worker_token.py, backup_state.py, benchmark_v05.py
 docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMIZATION.md, WORKER_QUEUE.md,
-                       SECURITY_HARDENING_037.md, SECURITY_HARDENING_038.md, AUTOSTART_24H.md
+                       SECURITY_HARDENING_037.md, SECURITY_HARDENING_038.md, AUTOSTART_24H.md,
+                       OPS24H_INTEGRATION_CONTRACT_039.md
 bridge/                Apps Script Worker Bridge v1.4.1 (Code.gs, README.md) — secrets only in Script Properties
 .github/workflows/ci.yml  GitHub Actions CI (secret scan + unittest)
 README_WINDOWS.md      minimum one-time Windows install steps

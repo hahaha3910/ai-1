@@ -93,7 +93,8 @@ powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -Remove
 - `register_autostart.ps1` 는 관리자 권한·서비스·포트·다운로드를 쓰지 않는다. `schtasks /Create` 는 `-Install`
   을 줬을 때만 실행되고, `worker/autostart.py` 가 만든 XML 을 검증한 뒤에만 호출한다.
 - 재시작 한도를 넘으면 supervisor 가 `STOP` 파일을 써서 스스로 멈춘다(무한 재시작 금지).
-- 자세한 시나리오와 남은 수동 단계: `docs/AUTOSTART_24H.md`.
+- 자세한 시나리오와 남은 수동 단계: `docs/AUTOSTART_24H.md`. 통합 계약(진입점·exit code·실패 주입):
+  `docs/OPS24H_INTEGRATION_CONTRACT_039.md`.
 
 - **로그**: `%LOCALAPPDATA%\AiLabWorker\logs\worker.jsonl` (토큰 없음, 1MB 초과 시 `.1`로 순환).
 - **자원 가드**: C: 여유 40GB 미만, 다운로드 후 40GB 미만, RAM 88% 이상이면 작업을 거부한다.
