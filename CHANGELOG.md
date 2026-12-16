@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.1
+- Sheets 병목 개선 — 공용 통신 관리자·캐시·쓰기 큐 (QUOTA-RESILIENCE, `MSG-GPT-QUOTA-1216`/`MUSE1-MSG-029`).
+  신규 `lab/sheets_transport.py`(표준 라이브러리만, 네트워크 코드 없음) 한 모듈로 조회를 모으고,
+  기존 `lab/sheets_bridge.py`(오류·프로토콜·`parse_retry_after`·`MemorySheetsBackend`)와
+  `lab/optimization.py::TTLCache`를 **무변경 재사용**했다. `orchestrator.py`·`queue_server.py`·039~043 파일 무변경.
+  - **BatchReader**: 다중 범위 일괄 조회(backend가 `batch_get_values` 제공 시 chunk 단위), 없으면 순차 +
+    `degraded_reasons=["backend_without_batch_get"]`로 정직하게 표시. `gog sheets`에는 batchGet 명령이 없어
+    현 백엔드에서는 캐시·single-flight·넓은 범위 조회가 실제 절감 경로다.
+  - **TTLCache + SingleFlight**: 동시 동일 키 요청 1회 병합, 읽기 전용 TTL 캐시(`source`/`version` 기록).
+  - **안전 강제**: `CachePolicy(allow_stale_for_auth=True|allow_cache_for_claim=True)` → `CachePolicyViolation`.
+    `ReadPurpose.AUTH`는 항상 live·캐시 미기록·동시 병합 없음·실패 시 `AuthReadFailed`(fail-closed),
+    `ReadPurpose.CLAIM`은 캐시 완전 우회 + `claim_atomic` 플래그. `DeltaSyncTracker`는 권한 판단에 사용 불가(`auth_check()`).
+  - **DeltaSyncTracker**: `version`/`modifiedTime` 커서, 변경 없으면 fetch 생략, 변경 시 추가/수정/삭제 행만 반환.
+  - **RetryPolicy**: `Retry-After` 우선(지터 없음, 600초 초과 시 포기) → 지수 backoff(1s×2^n, 상한 60s, 지터 ±25%, 4회).
+  - **WriteQueue**: FIFO 순서 보장(실패 시 머리 유지), `dedup_key` 중복 제거(flush 후에도 차단), 재시도,
+    `max_write_attempts` 후 dead-letter, 선택적 백그라운드 flush.
+  - **QuotaResilienceMetrics**: `quota-resilience/1` 스냅샷 — 조회량·캐시 적중률·병합 수·429 건수·큐 지연(p95/max)·pending.
+  - Tests: **+82 `tests/test_sheets_transport.py`** (모의 in-memory, 전체 470 PASS), 비밀 스캔 0건.
+  - 문서: `docs/QUOTA_RESILIENCE_DESIGN.md` — 불변식 표(S1~S8), 재시도·큐 규칙, 실측/모의 구분, 감시 연동, 한계.
+  - 정리: `docs/COMMAND_CENTER_CONTRACT.md`에 있던 실제 시트 ID를 환경변수 표기로 교체(비밀 스캔 실패 원인, GPT-DEV-042 문서).
+
 ## 0.7.0
 - 외부 자동 운영 엔진 통합 오케스트레이터 (GPT-DEV-043). LangGraph·CrewAI·n8n·APScheduler 공식 저장소의
   라이선스/의존성/보안/무료 범위를 검증한 뒤 **외부 프레임워크 0개 채택**, 표준 라이브러리 자체 구현
