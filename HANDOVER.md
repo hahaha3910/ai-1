@@ -18,7 +18,7 @@
 
 ## 3. 환경과 실행법
 ```bash
-python3 -m unittest discover -s tests         # 221 tests PASS
+python3 -m unittest discover -s tests         # 225 tests PASS
 python3 app.py --demo                          # 로컬 데모 서버(127.0.0.1:8787)
 python3 scripts/benchmark_v05.py               # 전후 최적화 지표 JSON
 python3 -m worker.local_worker --help          # Windows 로컬 워커 CLI
@@ -53,7 +53,7 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.2 모의 실행 46
 
 ## 8. 테스트 증거
 - `work/ai-1-v0.5-test-results.txt`: 156/156 PASS (기존 85 + 신규 71), 비밀 스캔 0건.
-- v0.6: `python3 -m unittest discover -s tests` 221/221 PASS (156 + `tests/test_queue_server.py` 50 +
+- v0.6: `python3 -m unittest discover -s tests` 225/225 PASS (156 + `tests/test_queue_server.py` 52 +
   `tests/test_issue_worker_token.py` 15), `tests/test_security.py` 비밀 스캔 0건.
   브리지: `test_bridge.py` 46/46 PASS(기존 37 + 작업자 큐 9), `test_openapi.py` 0 failures.
 - CI: run 49747828898 (headSha 6ed3c9a) success — secret scan + unittest, GitHub Actions 실측.

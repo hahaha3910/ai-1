@@ -1024,11 +1024,21 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
             raise bad_request("JSON object required")
         return data
 
-    def _authorize(self, scope: str, worker_id: str = "") -> TokenRecord:
-        header = self.headers.get("Authorization") or ""
-        if not header.lower().startswith("bearer "):
-            raise AuthError("TOKEN_MISSING", "Authorization: Bearer <token> 헤더가 필요합니다", 401)
-        return self.registry.verify(header[7:].strip(), scope, worker_id=worker_id)
+    def _authorize(self, scope: str, worker_id: str = "", presented: str = "") -> TokenRecord:
+        """Bearer header first; a body/query ``worker_token`` is accepted for the Apps Script
+        bridge, which cannot read request headers (same short-lived token, hash-verified)."""
+        token = (presented or "").strip()
+        if not token:
+            header = self.headers.get("Authorization") or ""
+            if header.lower().startswith("bearer "):
+                token = header[7:].strip()
+        if not token:
+            raise AuthError(
+                "TOKEN_MISSING",
+                "Authorization: Bearer <token> 헤더 또는 본문 worker_token 이 필요합니다",
+                401,
+            )
+        return self.registry.verify(token, scope, worker_id=worker_id)
 
     def _handle(self, fn: Callable[[], dict]) -> None:
         try:
@@ -1049,7 +1059,9 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         if path == "/tasks":
             def run() -> dict:
                 worker_id = (query.get("worker_id") or [""])[0]
-                token = self._authorize(SCOPE_POLL, worker_id=worker_id)
+                token = self._authorize(
+                    SCOPE_POLL, worker_id=worker_id, presented=(query.get("worker_token") or [""])[0]
+                )
                 limit = (query.get("limit") or ["1"])[0]
                 agent_id = (query.get("agent_id") or [token.agent_id])[0]
                 return self.store.lease_tasks(worker_id, limit=limit, agent_id=agent_id)
@@ -1081,7 +1093,7 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         def run() -> dict:
             body = self._body()
             worker_id = _text(body.get("worker_id"), "worker_id", max_len=32)
-            self._authorize(scope, worker_id=worker_id)
+            self._authorize(scope, worker_id=worker_id, presented=str(body.get("worker_token") or ""))
             if path == "/lease":
                 return self.store.lease_tasks(
                     worker_id,

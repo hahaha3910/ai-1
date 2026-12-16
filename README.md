@@ -119,7 +119,7 @@ scripts/               install_worker.ps1 (non-admin), benchmark_v05.py
 docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMIZATION.md
 .github/workflows/ci.yml  GitHub Actions CI (secret scan + unittest)
 README_WINDOWS.md      minimum one-time Windows install steps
-tests/                 unittest suite (221 tests in v0.6)
+tests/                 unittest suite (225 tests in v0.6)
 ```
 
 ## Security notes

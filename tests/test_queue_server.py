@@ -188,6 +188,20 @@ class HealthAndAuthTests(QueueServerTestCase):
             registry.verify(raw, SCOPE_POLL)
         self.assertEqual(getattr(ctx.exception, "code", ""), "TOKEN_REVOKED")
 
+    def test_body_worker_token_accepted(self):
+        """Apps Script 브리지처럼 헤더를 못 쓰는 클라이언트는 본문/쿼리 토큰을 쓴다."""
+        self.store.enqueue(_task())
+        status, payload = self.call(
+            "POST", "/results",
+            {"worker_token": self.report_token, "worker_id": "win-pc-01", "task_id": "T-900", "attempt": 1},
+        )
+        self.assertEqual(payload["code"], "LEASE_NOT_FOUND")  # 인증은 통과, lease 만 없음
+        status, payload = self.call(
+            "GET", f"/tasks?worker_id=win-pc-01&limit=1&worker_token={self.poll_token}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["tasks"]), 1)
+
     def test_scope_denied_on_results(self):
         self.store.enqueue(_task())
         self.poll()
@@ -653,6 +667,38 @@ class ClientIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+class BodyAuthClientTests(QueueServerTestCase):
+    def test_worker_client_with_body_auth(self):
+        from worker.guard import ResourceSnapshot
+        from worker.local_worker import LocalWorker, WorkerConfig
+        from worker.queue import HttpQueueTransport
+
+        class _Probe:
+            def snapshot(self):
+                return ResourceSnapshot(disk_free_gb=200.0, disk_total_gb=900.0, ram_used_percent=40.0, captured_at=time.time())
+
+            def disk_usage(self):
+                return (200.0, 900.0)
+
+            def gpu_info(self):
+                return (False, "")
+
+        self.store.enqueue(_task())
+        work = Path(self.tmp.name) / "worker-body"
+        config = WorkerConfig(
+            worker_id="win-pc-01", agent_id="pickle-1", work_dir=str(work),
+            queue_url=f"http://127.0.0.1:{self.port}", poll_interval_seconds=1.0, auth_mode="body",
+        )
+        worker = LocalWorker(
+            config,
+            HttpQueueTransport(config.queue_url, self.report_token, timeout=5.0, auth_mode="body"),
+            probe=_Probe(),
+        )
+        outcome = worker.poll_once()
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(self.store.task("T-900")["task"]["status"], "done")
 
 
 class BindingAndBindingTests(unittest.TestCase):

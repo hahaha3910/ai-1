@@ -82,6 +82,8 @@ class WorkerConfig:
     work_dir: str = ""
     queue_url: str = ""
     token_env: str = "AI_LAB_WORKER_TOKEN"
+    # "header" (기본, Authorization: Bearer) 또는 "body" (Apps Script 웹앱: 헤더를 읽을 수 없음)
+    auth_mode: str = "header"
     poll_interval_seconds: float = 30.0
     heartbeat_interval_seconds: float = 60.0
     min_free_disk_gb: float = HARD_MIN_FREE_DISK_GB
@@ -111,6 +113,9 @@ class WorkerConfig:
             raise ValueError("poll_interval_seconds must be >= 1")
         if int(self.daily_call_budget) < 1 or not (0 <= int(self.reserve_for_user) < int(self.daily_call_budget)):
             raise ValueError("daily_call_budget must be > 0 and reserve_for_user must be within it")
+        if str(self.auth_mode).strip().lower() not in ("header", "body"):
+            raise ValueError("auth_mode must be 'header' or 'body'")
+        self.auth_mode = str(self.auth_mode).strip().lower()
         if Path(self.stop_file).name != self.stop_file:
             raise ValueError("stop_file must be a plain filename inside the work folder")
         if Path(self.sandbox_subdir).name != self.sandbox_subdir:
@@ -141,6 +146,7 @@ def load_config(path: str | os.PathLike, environ: dict[str, str] | None = None) 
         "AI_LAB_WORKER_ID": "worker_id",
         "AI_LAB_WORKER_AGENT_ID": "agent_id",
         "AI_LAB_WORKER_QUEUE_URL": "queue_url",
+        "AI_LAB_WORKER_AUTH_MODE": "auth_mode",
         "AI_LAB_WORKER_DIR": "work_dir",
     }
     for env_name, field_name in overrides.items():
@@ -701,7 +707,9 @@ def main(argv: list[str] | None = None) -> int:
     except QueueAuthError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    transport = HttpQueueTransport(config.queue_url, token, timeout=config.request_timeout_seconds)
+    transport = HttpQueueTransport(
+        config.queue_url, token, timeout=config.request_timeout_seconds, auth_mode=config.auth_mode
+    )
     worker = LocalWorker(config, transport)
     if args.once:
         outcome = worker.poll_once()

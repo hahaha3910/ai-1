@@ -20,8 +20,12 @@
   routes `/tasks`, `/lease`, `/heartbeat`, `/checkpoint`, `/results`, `/handoff`,
   `/handoff/accept`, `/handoff/cancel` with in-body `worker_token`, hash+expiry+scope checks,
   lease/fencing, bounded attempts, STOP property.
-- Docs: `docs/WORKER_QUEUE.md` (protocol, tokens, STOP, verification), `docs/LOCAL_WORKER.md` §7.
-- Tests: 221 unit tests (156 + 50 queue server + 15 token issuer); bridge 46/46, OpenAPI 0 failures.
+- Worker client: `auth_mode` (`header` default, `body` for the Apps Script web app which cannot
+  read request headers) in `worker/queue.py` and `WorkerConfig`; `config.example.json` no longer
+  carries an example queue URL (the operator pastes their own deployed `/exec` address).
+- Docs: `docs/WORKER_QUEUE.md` (protocol, tokens, STOP, client auth mode, verification),
+  `docs/LOCAL_WORKER.md` §7.
+- Tests: 225 unit tests (156 + 52 queue server + 17 incl. body-auth worker tests); bridge 46/46, OpenAPI 0 failures.
 
 ## 0.5.0
 - GitHub Actions CI (`.github/workflows/ci.yml` + `ci/github-actions-ci.yml` template): secret scan + full unittest on push/PR.

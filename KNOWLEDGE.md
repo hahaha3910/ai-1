@@ -4,7 +4,7 @@
 
 ## 1. 재현 테스트 (신규 AI 온보딩용, 약 6초)
 ```bash
-python3 -m unittest discover -s tests          # 221 tests OK
+python3 -m unittest discover -s tests          # 225 tests OK
 python3 -m unittest tests.test_security -v     # 비밀 스캔 0건
 python3 scripts/benchmark_v05.py               # 최적화 전후 JSON 출력
 ```

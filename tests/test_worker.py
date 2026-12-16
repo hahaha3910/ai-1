@@ -481,6 +481,49 @@ class QueueTransportTests(WorkerTestBase):
         self.assertEqual(sent[0]["attempt"], 1)
         self.assertEqual(sent[1]["attempt"], 2)
 
+    def test_body_auth_mode_for_apps_script(self):
+        """Apps Script 웹앱은 헤더를 읽을 수 없으므로 토큰을 본문/쿼리로 보낸다."""
+        captured = []
+
+        class FakeResponse:
+            def read(self):
+                return b'{"ok": true, "tasks": []}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def opener(request, timeout=None):
+            captured.append({
+                "url": request.full_url,
+                "auth": request.get_header("Authorization"),
+                "body": json.loads(request.data.decode("utf-8")) if request.data else None,
+                "method": request.get_method(),
+            })
+            return FakeResponse()
+
+        with self.assertRaises(ValueError):
+            HttpQueueTransport("https://queue.example/api", "tok", auth_mode="cookie")
+
+        transport = HttpQueueTransport("https://queue.example/api", "tok-body", opener=opener, auth_mode="body")
+        transport.poll("win-pc-01", limit=1)
+        transport.heartbeat("win-pc-01", {"status": "IDLE"})
+        transport.submit("win-pc-01", {"task_id": "T-1", "attempt": 2})
+        self.assertIsNone(captured[0]["auth"], "body 모드에서는 Authorization 헤더를 보내지 않는다")
+        self.assertIn("worker_token=tok-body", captured[0]["url"])
+        self.assertEqual(captured[1]["body"]["worker_token"], "tok-body")
+        self.assertEqual(captured[2]["body"]["worker_token"], "tok-body")
+        self.assertEqual(captured[2]["body"]["attempt"], 2)
+        self.assertNotIn("tok-body", repr(transport))
+
+    def test_auth_mode_config_validation(self):
+        config = WorkerConfig(work_dir=str(self.work_dir), auth_mode="body")
+        self.assertEqual(config.auth_mode, "body")
+        with self.assertRaises(ValueError):
+            WorkerConfig(work_dir=str(self.work_dir), auth_mode="query")
+
     def test_worker_source_never_listens_on_socket(self):
         source = (Path(__file__).resolve().parents[1] / "worker").rglob("*.py")
         for path in source:

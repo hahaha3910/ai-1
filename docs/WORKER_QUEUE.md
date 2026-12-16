@@ -8,6 +8,16 @@
 | Apps Script 브리지 v1.2 (`work/ai-lab-bridge/Code.gs`) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 JSON 본문의 `worker_token` 필드로 보낸다 |
 | 로컬 큐 서버 (`lab/queue_server.py`) | `127.0.0.1` 의 loopback 포트(실행 시 출력) | PC 안에서 프로토콜·lease·fencing·STOP 을 그대로 검증할 때 | `Authorization: Bearer <token>` |
 
+### 클라이언트 설정 (`worker/config.example.json`)
+
+| 서버 | `auth_mode` | 토큰 전달 |
+| --- | --- | --- |
+| 로컬 큐 서버 | `"header"` (기본) | `Authorization: Bearer <token>` |
+| Apps Script `/exec` | `"body"` | 본문/쿼리의 `worker_token` (헤더를 읽을 수 없음) |
+
+- `queue_url` 은 비워 두고, 사용자가 배포한 주소를 직접 넣는다(예시 도메인 없음).
+- `auth_mode` 는 환경변수 `AI_LAB_WORKER_AUTH_MODE` 로도 덮어쓸 수 있다.
+
 > 실제 HTTPS 주소는 **사용자가 배포한 결과로만** 정해진다. 이 문서와 코드에는 예시 도메인을 적지 않는다.
 > 큐 서버는 loopback 외 바인딩을 거부하므로(`create_server` 가 `0.0.0.0` 을 거부) 공개 포트가 생기지 않는다.
 
@@ -102,7 +112,7 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 ## 5. 검증 (실제 연결 전)
 
 ```
-python3 -m unittest tests.test_queue_server -v      # 50 tests
+python3 -m unittest tests.test_queue_server -v      # 52 tests
 python3 -m unittest tests.test_issue_worker_token -v
 ```
 

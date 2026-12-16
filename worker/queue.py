@@ -66,6 +66,8 @@ class HttpQueueTransport:
       POST /results                           → {"ok": true}
     """
 
+    AUTH_MODES = ("header", "body")
+
     def __init__(
         self,
         base_url: str,
@@ -73,6 +75,7 @@ class HttpQueueTransport:
         *,
         timeout: float = 15.0,
         opener: Callable[..., Any] | None = None,
+        auth_mode: str = "header",
     ) -> None:
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme not in ("https", "http") or not parsed.hostname:
@@ -81,6 +84,10 @@ class HttpQueueTransport:
             raise ValueError("평문 HTTP 큐는 loopback만 허용 — 원격 큐는 HTTPS 필수")
         if not token:
             raise QueueAuthError("worker token is required")
+        mode = str(auth_mode or "header").strip().lower()
+        if mode not in self.AUTH_MODES:
+            raise ValueError("auth_mode must be 'header' or 'body'")
+        self.auth_mode = mode
         self.base_url = base_url.rstrip("/")
         self.__token = token
         self.timeout = float(timeout)
@@ -90,9 +97,17 @@ class HttpQueueTransport:
         return f"HttpQueueTransport(base_url={self.base_url!r})"
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
-        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = None if payload is None else dict(payload)
+        if self.auth_mode == "body":
+            # Apps Script(웹앱)는 요청 헤더를 읽을 수 없어 토큰을 본문/쿼리로 보낸다.
+            if body is None:
+                body = {"worker_token": self.__token}
+            else:
+                body.setdefault("worker_token", self.__token)
+        data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(self.base_url + path, data=data, method=method)
-        request.add_header("Authorization", "Bearer " + self.__token)
+        if self.auth_mode == "header":
+            request.add_header("Authorization", "Bearer " + self.__token)
         request.add_header("Accept", "application/json")
         if data is not None:
             request.add_header("Content-Type", "application/json; charset=utf-8")
@@ -116,7 +131,10 @@ class HttpQueueTransport:
         return parsed
 
     def poll(self, worker_id: str, *, limit: int = 1) -> list[dict]:
-        query = urllib.parse.urlencode({"worker_id": worker_id, "limit": max(1, int(limit))})
+        params = {"worker_id": worker_id, "limit": max(1, int(limit))}
+        if self.auth_mode == "body":
+            params["worker_token"] = self.__token
+        query = urllib.parse.urlencode(params)
         response = self._request("GET", f"/tasks?{query}")
         tasks = response.get("tasks")
         if not isinstance(tasks, list):

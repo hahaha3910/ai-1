@@ -2,7 +2,8 @@
   "worker_id": "win-pc-01",
   "agent_id": "pickle-1",
   "work_dir": "%LOCALAPPDATA%/AiLabWorker",
-  "queue_url": "https://your-queue-host.example/api/worker",
+  "queue_url": "",
+  "auth_mode": "header",
   "token_env": "AI_LAB_WORKER_TOKEN",
   "poll_interval_seconds": 30,
   "heartbeat_interval_seconds": 60,
@@ -10,7 +11,11 @@
   "max_ram_used_percent": 88,
   "max_concurrent_jobs": 1,
   "max_concurrent_gpu_jobs": 1,
-  "allowed_tasks": ["status_check", "sandbox_test_file", "safe_compute"],
+  "allowed_tasks": [
+    "status_check",
+    "sandbox_test_file",
+    "safe_compute"
+  ],
   "daily_call_budget": 200,
   "reserve_for_user": 20,
   "cache_ttl_seconds": 300,
