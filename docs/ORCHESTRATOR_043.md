@@ -1,0 +1,240 @@
+# 외부 자동 운영 엔진 통합 오케스트레이터 — 구현·검증서 (GPT-DEV-043)
+
+- 작성: Pickle-1 · 2026-12-16 · **격리 테스트만 실시** · 비용 **0원** · 실제 배포/PC 실행/STOP 해제 없음
+- 구현: `lab/orchestrator.py` (**표준 라이브러리만 사용**, v0.7.0) · 테스트: `tests/test_orchestrator.py`
+- 재사용 원본(무변경): `lab/queue_server.py`(0.6.5), `worker/autostart.py`(039), `worker/backup.py`(038)
+- 소비자: 피클 2(독립 실패주입 테스트), 뮤즈 1(공식 기술 조사 교차검증), Claude(설계 검토), ChatGPT(데이터 계약), 부이(운영 감사)
+- 이 문서의 F1~F15 표 하나로 제3자가 **그대로 가져다 실패를 주입해 검증**할 수 있게 진입점·함수·기대값을 고정한다.
+
+---
+
+## 0. 결론 요약
+
+| 항목 | 결과 |
+| --- | --- |
+| 외부 프레임워크 채택 | **0개** — LangGraph·CrewAI·n8n·APScheduler 모두 공식 저장소 기준 검토 후 **미채택**(근거 §1) |
+| 선택 | **표준 라이브러리 자체 통합 오케스트레이터** (`lab/orchestrator.py`) + APScheduler 호환 경량 인터페이스(`LightweightScheduler`, interval 트리거 부분집합) |
+| 직접 재사용 | `QueueStore`(dedup_key·lease·fencing·ACK·재시도·체크포인트·STOP), `worker.autostart`(STOP 검사·백오프 이력·회로 차단·로그 마스킹), `worker.backup`(체크포인트 스냅샷·손상 복구) |
+| 통합 항목 | 지속 폴링(429 적응형 간격 + STOP fail-closed), 이벤트 큐(`dedup_key` 멱등), ACK/lease/fencing, 재시도/backoff, 체크포인트 저장/복구, 가용성/예산(0원·유료 API 차단·일일 호출 상한), 독립 업무 자동 배정, 학습/지식 공유 인덱스, 미니앱 상태 스냅샷 |
+| AI별 어댑터 | `OfficialAPIScheduledAdapter`(공식 연결·예약), `ManualHandoffAdapter`(ChatGPT·Claude **소비자 세션 자동 호출 미지원 명시**, 수동 인계 큐), `MiniAppStateAdapter`(읽기 전용 JSON 계약, **추정 진행률 금지**) |
+| ChatGPT/Claude 소비자 세션 | **공식 자동 호출 미지원** — 우회 금지(브라우저 자동화·쿠키/세션 재사용·한도 우회 전부 차단, `BYPASS_FORBIDDEN`). 대안은 MESSAGES/TASK 수동 인계 행 또는 AI 본인이 시트를 폴링하는 공식 예약 |
+| 실제 실행 여부 | **미실행** — 루프·어댑터·스케줄러 모두 테스트에서 주입된 clock/handler로만 동작. 네트워크·프로세스·유료 API 호출 0건, 비용 0원 |
+| 격리 테스트 | `tests/test_orchestrator.py` — 엔진 결정·예산·간격·이벤트 큐·폴링·복구·어댑터·배정·지식·미니앱 계약·스케줄러·CLI |
+| 피클 2 파일 | `projects/local-worker-mvp/lwm/` **열람·수정 0건** |
+| 미니앱 파일 | GPT-DEV-042 병렬 작업 중 — 미니앱 자체 파일 수정 **0건**, 오케스트레이터 측 스냅샷 JSON 계약만 구현 |
+
+---
+
+## 1. 공식 저장소 검증 — 라이선스·의존성·보안·무료 범위 (2026-12-16 조회)
+
+| 엔진 | 라이선스 | 런타임/의존성 | 보안·한도 주의 | 무료 범위 | 채택 |
+| --- | --- | --- | --- | --- | --- |
+| **LangGraph** | **MIT** (`langchain-ai/langgraph`, 46k★) | Python ≥3.11, `langgraph` 1.3.3 — `langchain-core>=1.4.7,<2`, `langgraph-checkpoint>=4.3`, `langgraph-sdk`, `langgraph-prebuilt`, `pydantic>=2.7.4`, `xxhash>=3.5` | 큰 전이 의존성 트리(공급망 표면 확대), 체크포인트 백엔드가 DB 드라이버를 끌어옴, LLM 호출은 별도 유료 API 키 필요 | 라이브러리만 0원, 모델 호출은 유료 | ❌ 미채택 — 로컬 stdlib 큐+스케줄 루프에 LangChain 의존성 트리는 과함. 저장소의 무의존성(오프라인 CI) 원칙을 깬다 |
+| **CrewAI** | **MIT** (`crewAIInc/crewAI`, 61k★) | Python ≥3.10,<3.14, `crewai` 1.15.52 — `openai>=2.30`, `instructor`, `lancedb`, `qdrant-client`, `opentelemetry-*`, `pdfplumber`, `pydantic`, `pyjwt` 등 수십 개 | `OPENAI_API_KEY`·`ANTHROPIC_API_KEY` 등 LLM 제공자 API 키가 필수, 원격 텔레메트리/벡터DB 포함 | 라이브러리 0원, 실행에 **유료 LLM API 키** 필요 | ❌ 미채택 — 0원 원칙(유료 API 차단) 위반, 기존 어댑터와 역할 중복 |
+| **n8n** | **Sustainable Use License(SUL, fair-code)** — OSI 오픈소스 아님, `.ee.` 파일은 Enterprise License | Node.js/Docker **상시 서버** 필수(n8n 3.0+ Docker 전용, Compose 기준 4GB RAM·2 vCPU), SQLite 또는 PostgreSQL | 공개 웹훅·자격증명 저장소를 직접 운영·보안해야 함. SUL: 내부 업무·비상업·개인만 무료, 외부인에게 워크플로 편집 허용·호스팅 서비스 제공 금지 | 자체 호스팅 Community만 개인/내부 무료, n8n Cloud는 유료 | ❌ 미채택 — 비표준 라이선스 + 상시 서버 운영 부담. 필요한 기능(예약·시트·HTTP)은 Pickle 예약 작업·Apps Script 트리거·GitHub Actions cron으로 이미 0원에 덮인다 |
+| **APScheduler** | **MIT** (`agronholm/apscheduler`, 7.7k★) | 3.x 안정선 **3.11.3**(2026-06-28), Python ≥3.8 — `anyio~=4.0`, `attrs>=22.1`, `tenacity>=8.0,<10`, `tzlocal>=3.0`. 4.x는 **프리릴리스**(4.0.0a6, 공식 README가 "v4.0 프리릴리스는 프로덕션 사용 금지" 경고) | 순수 인프로세스 스케줄러, 의존성 적음, 선택적 DB 스토어는 드라이버 추가 | MIT, 0원, 완전 오프라인 | ⚠️ 기능은 가장 근접하나 **미채택** — 우리가 쓰는 것은 interval 트리거 부분집합뿐이라 stdlib 약 60줄로 충분. `LightweightScheduler`가 `add_job(func,'interval',seconds=…,id=…,kwargs=…)`·`remove_job`·`get_jobs`·`run_pending` 호환 인터페이스를 제공해 나중에 APScheduler 3.x로 교체 가능 |
+
+**결정 근거 (코드 상수 `ENGINE_REVIEW`에도 박제)**
+
+1. **0원·무료 API 원칙**: CrewAI는 유료 LLM 키가 전제이고, LangGraph도 모델 호출은 유료다. 우리 어댑터는 공식 연결·예약·수동 인계만으로 동작해야 한다.
+2. **라이선스**: n8n SUL은 OSI 오픈소스가 아니고 상시 서버·웹훅 운영을 떠안는다. MIT라 해도 외부 의존성을 새로 들이면 공급망 표면과 CI 결정성이 나빠진다(현재 ai-1 저장소는 **표준 라이브러리만** 사용).
+3. **이미 있는 것 재사용**: `lab/queue_server.py`(dedup_key·lease·fencing·ACK·재시도·checkpoint·STOP), `worker/autostart.py`(STOP·백오프 이력·회로 차단·마스킹 로그), `worker/backup.py`(스냅샷·복구)가 이미 검증돼 있다. 이들을 조합하면 프레임워크 없이 같은 기능이 나온다.
+4. **교체 경로 확보**: 스케줄 부분만 APScheduler와 같은 시그니처로 감싸 두어, 필요해지면 의존성 1개 추가로 바로 바꿀 수 있다.
+
+출처(모두 2026-12-16 조회)
+- LangGraph: https://github.com/langchain-ai/langgraph · https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/pyproject.toml · https://pypi.org/project/langgraph/ · https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/LICENSE
+- CrewAI: https://github.com/crewAIInc/crewAI · https://github.com/crewAIInc/crewAI/blob/main/lib/crewai/pyproject.toml · https://pypi.org/project/crewai/ · https://docs.crewai.com/edge/en/concepts/llms
+- n8n: https://docs.n8n.io/n8n-community-license · https://docs.n8n.io/n8n-community-license/community-license/license-faq · https://github.com/n8n-io/n8n/blob/master/LICENSE.md · https://docs.n8n.io/deploy/host-n8n/install-options/production-requirements
+- APScheduler: https://github.com/agronholm/apscheduler · https://github.com/agronholm/apscheduler/blob/master/pyproject.toml · https://pypi.org/project/APScheduler/ · https://github.com/agronholm/apscheduler/releases · https://github.com/agronholm/apscheduler/blob/master/LICENSE.txt
+
+---
+
+## 2. 아키텍처 — 기존 모듈 직접 재사용 지도
+
+```text
+                    ┌──────────────────── lab/orchestrator.py (v0.7.0) ────────────────────┐
+ 이벤트 ─submit──▶  │ EventQueue ──dedup_key──▶ QueueStore.enqueue ──▶ queue_state.json   │
+                    │                                            │                         │
+                    │ tick(): STOP 검사 ─▶ LightweightScheduler ─▶ BudgetGuard.check       │
+                    │        │                                              │               │
+                    │        ├─ lease_tasks() ◀── QueueStore (lease_id + fencing_token)    │
+                    │        ├─ handler(envelope) ─▶ BudgetGuard.consume(0원)              │
+                    │        ├─ 선택: QueueStore.checkpoint ─▶ complete(ACK, status,        │
+                    │        │        defer_seconds=backoff)              lease+fencing)    │
+                    │        ├─ 실패: autostart.record_restart/recent_restarts → 회로 차단    │
+                    │        │        (초과 시 QueueStore.set_stop → STOP 파일, fail-closed) │
+                    │        ├─ 주기적 backup.snapshot / backup.recover (체크포인트)         │
+                    │        └─ MiniAppStateAdapter.export(orchestrator_state.json)         │
+                    │ AutoAssigner(유휴 AI → 비중복 배정) · KnowledgeIndex(RESEARCH/KNOWLEDGE)│
+                    │ 어댑터: OfficialAPIScheduledAdapter / ManualHandoffAdapter             │
+                    └───────────────────────────────────────────────────────────────────────┘
+```
+
+### 2-1. 재사용 매핑 (무변경)
+
+| 통합 항목 | 재사용 대상 | 오케스트레이터에서 쓰는 방법 |
+| --- | --- | --- |
+| 이벤트 큐 `dedup_key` 멱등 | `QueueStore.enqueue` (`lab/queue_server.py`) | `EventQueue.submit`이 `evt-<sha256 24>` dedup_key를 파생(또는 명시값), 원장(`orchestrator_events.json`)을 먼저 조회해 같은 키의 두 번째 제출을 `DUPLICATE`로 반환 |
+| ACK / lease / fencing | `QueueStore.lease_tasks` / `complete` / `checkpoint` | `tick()`이 `lease_tasks(worker_id, limit=1, agent_id)` → envelope에 `lease_id`·`fencing_token`·`attempt`를 실어 handler에 전달 → 결과를 같은 값으로 `complete` |
+| 재시도 / backoff | `QueueStore.complete`의 `max_attempts`/`defer_seconds` + `autostart.DEFAULT_BACKOFF_SECONDS (5, 15, 45)` | 실패 시 `defer_seconds = backoff[attempt-1]` (5→15→45초, 상한 후 마지막 값 유지). 429(`RateLimitedError`/`QueueError(status=429)`)는 현재 적응형 interval을 `defer_seconds`로 사용 |
+| 회로 차단 / STOP | `autostart.stop_present`, `record_restart`, `recent_restarts`; `QueueStore.set_stop` | 실패마다 `record_restart(state_dir, window_seconds=3600)` 누적 → 창 내 `> circuit_max_restarts(5)`면 `set_stop(True)`로 STOP 파일 기록, `action="circuit_open"` |
+| 체크포인트 저장/복구 | `QueueStore.checkpoint`(태스크별 lease 체크포인트), `worker.backup.snapshot/recover`(상태 전체 스냅샷) | handler가 `checkpoint`를 반환하면 lease 검증 후 저장(다음 attempt envelope의 `checkpoint`로 전달). `save_state_snapshot()` = `backup.snapshot(state_dir)`, `recover_state()` = `backup.recover(state_dir)` → 복구 시 `QueueStore` 재로드. 복구 불가 시 STOP(fail-closed) |
+| 로그 마스킹 | `autostart.mask_fields` | `logs/orchestrator.jsonl`에 이벤트 기록(토큰·비밀 패턴 `[REDACTED]`) |
+| 미니앱 상태 연동 | 신규 `MiniAppStateAdapter` (계약만; 미니앱 파일 무수정) | 매 tick `orchestrator_state.json` 원자적 교체 |
+
+### 2-2. 상태 파일 (모두 `state_dir` 아래)
+
+| 파일 | 내용 |
+| --- | --- |
+| `queue_state.json` / `STOP` | `QueueStore` 상태·STOP 플래그(재사용) |
+| `orchestrator_state.json` | 미니앱/관제센터가 읽는 읽기 전용 스냅샷(계약 `orchestrator-state/1`) |
+| `orchestrator_budget.json` | `BudgetGuard` 일일 호출 카운터(UTC 날짜 롤오버, 비용 0) |
+| `orchestrator_events.json` | `EventQueue` dedup_key 원장 |
+| `orchestrator_assignments.json` | `AutoAssigner` 배정 원장(중복 배정 방지) |
+| `manual_handoff_queue.json` | ChatGPT/Claude 수동 인계 큐(MESSAGES/TASK 행 템플릿) |
+| `orchestrator_schedule.json` | 공식 예약 대안 기록(실행 안 함, `executed:false`) |
+| `knowledge_index.json` | RESEARCH/KNOWLEDGE 공유 인덱스 스냅샷 |
+| `autostart_restarts.json` | 회로 차단용 실패 이력(`autostart.record_restart` 재사용) |
+| `logs/orchestrator.jsonl` | 마스킹 이벤트 로그 |
+| `backups/snap-*` | `worker.backup` 체크포인트 스냅샷 |
+
+---
+
+## 3. 구성 요소 계약
+
+### 3-1. `BudgetGuard` — 가용성/예산
+
+| 규칙 | 동작 |
+| --- | --- |
+| 0원 원칙 | `cost_krw != 0`(음수·NaN 포함) → `PAID_API_BLOCKED`. `max_cost_krw`는 0만 허용(아니면 `ValueError`) |
+| 일일 호출 상한 | 기본 200회/일(UTC 날짜). 초과 시 `DAILY_CALL_LIMIT`, tick은 리스 없이 `action="budget_blocked"` |
+| 기록 | `total_calls`, `calls_by_agent`, `cost_krw=0.0`, `paid_api="blocked"`, `blocked_calls`, `paid_api_blocked` |
+| 롤오버 | UTC 날짜가 바뀌면 카운터 초기화 |
+
+### 3-2. `AdaptiveInterval` — 429 적응형 폴링 간격
+
+- 기본 30초, 상한 900초, 429 시 ×2(`retry_after`가 더 크면 그것 사용), 성공 시 ×0.5로 기본값까지 회복.
+- `on_rate_limited()`는 `rate_limit_events` 증가. `reset()`은 기본값 복귀.
+
+### 3-3. `EventQueue` — 이벤트 큐
+
+- `submit(task_type, payload, event_id="", dedup_key="", agent_id="", target_worker_id="")`
+- dedup_key 미지정 시 `evt-` + sha256(event_id, task_type, payload)[:24]. 같은 이벤트 재제출 → `DUPLICATE`(task 1개만 존재).
+- 명시 `dedup_key`가 같으면 event_id가 달라도 원장에서 먼저 잡아 `DUPLICATE`(원 task_id 반환).
+- 반환: `{ok, status: QUEUED|DUPLICATE, duplicate, task_id, dedup_key, task?}`
+
+### 3-4. `Orchestrator.tick()` — 1회 폴링 단위
+
+순서: ① STOP 검사(있으면 리스 0회, `action="stopped"`) → ② `scheduler.run_pending(now)` → ③ `budget.check`(실패 시 `budget_blocked`) → ④ `store.lease_tasks(worker_id, limit=1, agent_id)`(429면 `rate_limited` + 간격 ×2) → ⑤ 없으면 `idle`(간격 회복) → ⑥ 있으면 handler 실행:
+- `handler(envelope)` 반환 `{status, result?, error?, checkpoint?, cost_krw?}`. handler 미등록 = `ERROR NO_HANDLER`(조용히 성공 처리하지 않음).
+- 성공(`OK`/`DONE`/`SUCCESS`/`CACHED`) → `complete` ACK → `action="done"`.
+- 실패 → `complete(status=ERROR)`가 `RETRY_QUEUED` 또는 `FAILED` 반환 → 실패 이력 누적 → 상한 초과면 `circuit_open`+STOP.
+- ⑦ `snapshot_every_ticks`마다 `backup.snapshot` → ⑧ `MiniAppStateAdapter.export`.
+
+`run(max_ticks=None, sleep=…, handler=…)`: tick 반복. STOP·circuit_open 시 즉시 종료, tick 사이 `interval.current`만큼 sleep(주입 가능).
+
+### 3-5. `AutoAssigner` — 독립 업무 자동 배정
+
+- 입력: `items[{work_id, required_skills?, task_type?, payload?, instruction?}]`, `agents[{agent_id, adapter, connected, idle, skills}]`
+- 규칙: 연결되고 유휴(`idle=true`)이며 스킬이 맞는 **공식 어댑터** AI를 우선 선택(부하 적은 순). 한 번 유휴 감지된 AI에는 1건만 배정(다음 tick에 다시 유휴면 또 배정). 공식 AI가 없으면 수동 인계 가능한 AI(`manual_handoff`)에 `MANUAL_QUEUED`. 후보가 없으면 `UNASSIGNED`(사유: `all_capable_agents_busy` / `no_connected_agent`).
+- **비중복**: `work_id`는 배정 원장에 기록되어 재요청 시 `DUPLICATE`. `release(work_id)`로 완료 해제.
+- `assign_work(..., dispatch=True)`: 배정 결과를 어댑터로 실제 라우팅(공식 → 이벤트 큐, 수동 → 수동 인계 큐).
+
+### 3-6. `KnowledgeIndex` — 학습/지식 공유
+
+- `build_snapshot(research_rows, knowledge_rows)` → `{schema:"knowledge-index/1", built_at, counts:{research, knowledge, total}, tag_index, entries}` 를 `knowledge_index.json`으로 원자적 저장.
+- id가 없는 행은 건너뛰거나(연구) 규칙 문장 해시로 id 생성(지식). **행이 없으면 count 0** — 추정·창작 없음.
+- `search(query, tags=(), kind=)` — 태그 AND + 부분 문자열.
+
+---
+
+## 4. AI별 어댑터 구분 — 공식 / 예약 / 수동
+
+| 어댑터 | 대상 | 자동 호출 | 동작 |
+| --- | --- | --- | --- |
+| `OfficialAPIScheduledAdapter` | Pickle 공식 앱(예약 작업·시트 폴링), Google Drive/Sheets 공식 연결(gog), GitHub(git/gh·Actions), Apps Script 브리지, Pickle 클론 브리지 | ✅ 공식 경로만 | 큐가 연결돼 있으면 `EventQueue.submit`으로 이벤트 적재(`status="queued"`, 중복이면 `"duplicate"`). 큐가 없으면 공식 예약 대안 기록(`status="scheduled"`, `executed:false`)만 남김 — **아무것도 실행하지 않음**. `cost_krw != 0` → `PAID_API_BLOCKED`, 모르는 채널 → `UNSUPPORTED_CHANNEL` |
+| `ManualHandoffAdapter` | **ChatGPT·Claude 소비자 웹 세션** | ❌ **미지원** | 아래 §4-1 |
+| `MiniAppStateAdapter` | 미니앱 「AI 관제센터」 / 관제센터 | — (읽기 전용) | 아래 §5 |
+
+### 4-1. ChatGPT / Claude 소비자 세션 — 명시적 미지원·우회 금지
+
+- **공식 자동 호출 미지원**: ChatGPT·Claude의 소비자 웹 세션에는 무인 자동 호출을 허용하는 공식 API가 없다. 이 사실을 `capability()`/`describe()`의 `automatic_call_supported: false`, 코드 `CONSUMER_SESSION_AUTO_UNSUPPORTED`로 명시한다. 추정하거나 "될 것 같다"고 적지 않는다.
+- **우회 금지**: 브라우저 자동화(playwright/selenium/puppeteer 등), 쿠키·세션 토큰 재사용, 한도/쿼터 우회 요청은 envelope에 해당 키가 있는 순간 `BYPASS_FORBIDDEN`으로 거부된다(중첩 dict 포함 스캔). `require_auto=true`로 강제 자동 호출을 요청해도 `CONSUMER_SESSION_AUTO_UNSUPPORTED`로 거부된다.
+- **대안(수동 인계 큐)**: `dispatch()`는 `manual_handoff_queue.json`에
+  - `MESSAGES` 9열 행 `[msg_id, created_at, from_ai, target, research_id, "MANUAL_HANDOFF", content, "0", dedup_key]`
+  - `TASK` 10열 행 `[task_id, created_at, from_ai, target, research_id, task_type, instruction, priority, "OPEN", ""]`
+  을 만들어 `status="queued_manual"`, `code="MANUAL_HANDOFF_QUEUED"`, `executed=false`로 보관한다. 같은 요청은 `duplicate`. 사람(또는 시트를 스스로 폴링하는 AI의 공식 예약)이 이 행을 집어 간다.
+- **잘못된 라우팅 차단**: `chatgpt`/`claude` 에이전트가 `adapter="official_api"`로 잘못 등록돼 있으면 기본 채널이 `unsupported`가 되어 `UNSUPPORTED_CHANNEL`로 거절된다.
+
+---
+
+## 5. 미니앱 상태 스냅샷 계약 (`MiniAppStateAdapter`, `orchestrator-state/1`)
+
+- 파일: `<state_dir>/orchestrator_state.json` — 매 tick **원자적으로 교체**, `read_only: true`. 미니앱(GPT-DEV-042)은 읽기만 한다(이 작업은 미니앱 파일을 건드리지 않는다).
+- 필수 키: `schema`, `read_only`, `generated_at`, `stop`, `queue`, `budget`, `poll`, `adapters` (+ `knowledge_index`, `manual_queue`, `assignments`, `progress_rule`).
+- `queue`: `QueueStore.status()`의 **실제** 카운트(tasks, counts, leases, handoffs_pending).
+- `poll`: `last_at`, `outcome`, `ticks`, `leased`, `succeeded`, `failed`, `circuit_open`, `interval_seconds`, `rate_limit_events`.
+- `budget`: 실제 카운터(`total_calls`, `daily_call_limit`, `remaining`, `cost_krw=0.0`, `paid_api="blocked"`).
+- **추정 진행률 금지**: `validate()`가 키 이름 패턴 `(^|[_\-\s])(estimat*|project*|predict*|eta|guess*)`를 재귀 검사해 `estimated_progress`·`projected_completion`·`eta_seconds`·`predicted_percent`·`guess_rate` 등을 만나면 `ValueError`로 거부하고 **파일을 쓰지 않는다**. 진행은 오직 실제 완료 카운트(`queue.counts.done` 등)로만 읽는다.
+- `read_contract()`가 소비자용 필드 설명·규칙을 JSON으로 제공한다(`python -m lab.orchestrator --contract`).
+
+---
+
+## 6. 실패 주입 인터페이스 (피클 2 독립 테스트용) — F1~F15
+
+모든 테스트는 `Orchestrator(state_dir, worker_id=…, agent_id=…, clock=<fake>, lease_seconds=…, max_attempts=…, backoff_seconds=(5,15,45), daily_call_limit=…, circuit_max_restarts=…, snapshot_every_ticks=…)` 로 격리 실행한다. 네트워크·실제 시계·실제 sleep 없음.
+
+| # | 주입 | 기대 |
+| --- | --- | --- |
+| F1 | `store.set_stop(True)` 또는 `<state_dir>/STOP` 파일 후 `tick(handler)` | `action="stopped"`, `stop=true`, handler 호출 0회, task는 `queued` 유지, 스냅샷 `stop=true` |
+| F2 | 같은 이벤트 2회 `enqueue_event(task_type, payload)` | 1회 `QUEUED`, 2회 `DUPLICATE(duplicate=true, 같은 task_id)`, 큐 tasks=1 |
+| F3 | 명시 `dedup_key="k-0001"`으로 event_id만 바꿔 2회 제출 | 2회 `DUPLICATE`, 첫 task_id 반환, tasks=1, `events.summary().duplicates=1` |
+| F4 | `tick(handler=lambda e: {"status":"OK","result":…})` | `action="done"`, handler가 받은 `lease_id`는 `ls_…`, `fencing_token>=1`, `attempt=1`; `store._state["completed"][dedup_key]["result"]` 저장; budget `total_calls=1` |
+| F5 | 폴링 없이 `store.lease_tasks(...)` 후 틀린 `fencing_token`으로 `store.complete(...)` | `QueueError.code == "FENCING_MISMATCH"` |
+| F6 | handler 1회차 `{"status":"ERROR","error":"boom","checkpoint":{"step":1}}`, 2회차 `OK` ( `max_attempts=2` ) | 1회차 `retry_queued`, `defer_seconds=5.0`, `attempt=2`, `checkpoint=true`, task.checkpoint.data=`{"step":1}`; 시계 +4초엔 `idle`; +5초에 `done`, 2회차 envelope의 `checkpoint.data.step==1` |
+| F7 | handler가 매번 `RuntimeError`, `max_attempts=3` | `defer_seconds` 5.0 → 15.0, 3회차 `FAILED`(task.status=failed) |
+| F8 | handler 미등록 task_type으로 `tick()` | `retry_queued`(조용한 성공 처리 금지), `failed` 카운터 증가 |
+| F9 | `store.lease_tasks`를 몽키패치해 `QueueError("RATE_LIMITED",…,429)` 발생 | `action="rate_limited"`, interval 30→60→120; 해제 후 `idle` 성공마다 60→30으로 회복 |
+| F10 | handler가 `RateLimitedError("429", retry_after=90)` 발생 | `retry_queued`, `interval_seconds=90.0`, `defer_seconds=90.0`, `rate_limit_events=1` |
+| F11 | `daily_call_limit=2`로 3건 제출, handler OK | 2건 `done`, 3회차 `budget_blocked`(`DAILY_CALL_LIMIT`), 큐에 1건 `queued` 유지; 시계 +86400초 후 `done` |
+| F12 | handler가 `{"status":"OK","cost_krw":5}` 반환 / `dispatch_agent`에 `cost_krw=100` | consume 시 `PAID_API_BLOCKED`로 실패 처리·`paid_api_blocked>=1`·`cost_krw=0.0` / dispatch는 `code="PAID_API_BLOCKED"` |
+| F13 | `max_attempts=1, circuit_max_restarts=2`로 실패 3회 | 1·2회차 `failed`(`failures_in_window` 1→2), 3회차 `circuit_open`, `STOP` 파일 생성, 다음 tick `stopped` |
+| F14 | (a) 정상 1건 후 `save_state_snapshot()` → `queue_state.json`을 깨진 JSON으로 덮기 → `recover_state()` / (b) 백업 없이 깨기 | (a) `status="restored"`, `snapshot_id` 일치, `store` 재로드 후 기존 task `done`, 다음 tick 정상 / (b) `stopped_no_backup` + STOP + tick `stopped` |
+| F15 | `ManualHandoffAdapter.dispatch` 계열: (a) `target="chatgpt"` 정상 / (b) `require_auto=True` / (c) `browser_automation`·`payload.cookies`·`rate_limit_bypass` 키 / (d) 같은 요청 재전송 | (a) `queued_manual`, MESSAGES 9열·TASK 10열 행, `executed=false`, `automatic_call_supported=false` / (b) `CONSUMER_SESSION_AUTO_UNSUPPORTED` / (c) `BYPASS_FORBIDDEN`(대기 0건) / (d) `duplicate`, 대기 1건 |
+
+보조 확인(같은 파일에 포함): `MiniAppStateAdapter.validate`가 `estimated_progress`·`eta_seconds` 등 키를 `ValueError`로 거부하고 파일을 쓰지 않음 / `AutoAssigner` 유휴·스킬·비중복·수동 인계 배정 / `KnowledgeIndex` 실제 카운트·태그 검색·빈 입력 0건 / `LightweightScheduler` interval 실행·missed run 스킵 / CLI `--version`·`--contract`·`--status` 읽기 전용·무인자 exit 2.
+
+### 6-1. 진입점 요약
+
+```text
+python -m lab.orchestrator --version
+python -m lab.orchestrator --contract
+python -m lab.orchestrator --status --state-dir <state_dir>   # 읽기 전용, 상태 파일을 바꾸지 않음
+python3 -m unittest tests.test_orchestrator -v
+python3 -m unittest discover -s tests
+python3 -m unittest tests.test_security -v
+```
+
+CLI에는 **실제 폴링 루프 실행 명령이 없다**(조사·상태 확인만). 루프는 라이브러리 API(`Orchestrator.tick/run`)로만 호출하며 실험실 테스트에서 주입된 clock/handler로 실행된다.
+
+---
+
+## 7. 이번 작업에서 하지 않은 것 (제약 준수)
+
+- 실제 배포·서버 기동·PC 실행·`--run` 류 상시 루프 실행 없음 — **전부 미실행**.
+- STOP 해제 없음(테스트는 임시 디렉터리에 STOP을 만들고 지우는 것만 함), 작업 스케줄러 등록·Apps Script 배포 없음.
+- 유료 API·결제·LLM 호출 없음 — **비용 0원**. 네트워크 소켓·하위 프로세스 없음(정적 검사 테스트 포함).
+- `projects/local-worker-mvp/lwm/`(피클 2) 열람·수정 0건.
+- 미니앱 자체 파일(GPT-DEV-042 병렬 작업) 수정 0건 — 오케스트레이터 측 스냅샷 JSON 계약만 구현.
+- 비밀키·토큰 값 기록 없음 — 스냅샷·로그·문서에 토큰은 이름조차 넣지 않았다.
+
+---
+
+## 8. 변경 이력 · 검증 (GPT-DEV-043)
+
+| 항목 | 내용 |
+| --- | --- |
+| 구현 | `lab/orchestrator.py` v0.7.0 신규 — BudgetGuard·AdaptiveInterval·EventQueue·KnowledgeIndex·AutoAssigner·OfficialAPIScheduledAdapter·ManualHandoffAdapter·MiniAppStateAdapter·LightweightScheduler·Orchestrator·CLI. 기존 `lab/queue_server.py`·`worker/autostart.py`·`worker/backup.py` 무변경 재사용 |
+| 테스트 | `tests/test_orchestrator.py` 신규(§6 F1~F15 + 보조 확인) |
+| 검증 | `python3 -m unittest discover -s tests` 전체 PASS, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) — 커밋·CI run 번호는 시트 TASK 63행 `output_ref`와 MESSAGES 보고에 기록 |
+| 커밋·CI | 시트 `GPT-DEV-043` 행 및 `REPORT`/`MESSAGES` 참조 |

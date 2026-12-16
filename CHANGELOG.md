@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0
+- 외부 자동 운영 엔진 통합 오케스트레이터 (GPT-DEV-043). LangGraph·CrewAI·n8n·APScheduler 공식 저장소의
+  라이선스/의존성/보안/무료 범위를 검증한 뒤 **외부 프레임워크 0개 채택**, 표준 라이브러리 자체 구현
+  (`lab/orchestrator.py`, v0.7.0) + APScheduler 호환 경량 인터페이스(`LightweightScheduler`)로 최소 모듈 통합.
+  실제 배포·PC 실행·STOP 해제·유료 API 호출 없음(0원), 피클 2 `lwm/`·미니앱 파일 무변경.
+  - **직접 재사용**: `lab/queue_server.py`(dedup_key·lease·fencing·ACK·재시도·checkpoint·STOP),
+    `worker/autostart.py`(STOP 검사·백오프 이력·회로 차단·마스킹 로그), `worker/backup.py`(스냅샷·손상 복구).
+  - **통합 기능**: `AdaptiveInterval`(429 시 ×2, 성공 시 회복, 상한 900초), `EventQueue`(dedup_key 멱등),
+    `BudgetGuard`(0원·유료 API `PAID_API_BLOCKED`·일일 호출 상한), `AutoAssigner`(유휴 AI 감지·스킬 매칭·비중복 배정),
+    `KnowledgeIndex`(RESEARCH/KNOWLEDGE 인덱스 스냅샷), 체크포인트 저장/복구(`backup.snapshot`/`recover`).
+  - **AI별 어댑터**: `OfficialAPIScheduledAdapter`(공식 연결·예약), `ManualHandoffAdapter`
+    (ChatGPT·Claude 소비자 웹 세션은 공식 자동 호출 **미지원** 명시, 브라우저/세션/한도 우회는 `BYPASS_FORBIDDEN`,
+    MESSAGES/TASK 수동 인계 행 생성), `MiniAppStateAdapter`(읽기 전용 JSON 계약 `orchestrator-state/1`,
+    추정 진행률·ETA 키는 `validate()`가 거부).
+  - **문서**: `docs/ORCHESTRATOR_043.md` — 엔진 검토표(출처·조회일), 재사용 매핑, 어댑터 계약, 스냅샷 계약,
+    실패 주입 F1~F15, 미실행·0원 명시.
+  - Tests: **388 unittest PASS**(+55 `tests/test_orchestrator.py`), 비밀 스캔 0건.
+
 ## 0.6.6
 - OPS24H 통합 계약 + 자동 시작/복구 모듈 보강 (GPT-DEV-039). 비관리자 Windows 시작·중복 방지·STOP 우선·
   로그·제거/롤백·격리 테스트를 계약으로 고정하고, 038 모듈에서 찾은 결함 3건을 고쳤다. 실제 설치·배포·PC 실행·
