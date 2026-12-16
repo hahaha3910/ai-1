@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.6
+- OPS24H 통합 계약 + 자동 시작/복구 모듈 보강 (GPT-DEV-039). 비관리자 Windows 시작·중복 방지·STOP 우선·
+  로그·제거/롤백·격리 테스트를 계약으로 고정하고, 038 모듈에서 찾은 결함 3건을 고쳤다. 실제 설치·배포·PC 실행·
+  STOP 해제는 하지 않았다(0원). 피클 2 의 `projects/local-worker-mvp/lwm/` 은 건드리지 않았다.
+  - **중복 프로세스 방지(결함 수정)**: `worker/autostart.py::acquire_lock` 이 lock 의 나이만 보고 회수해,
+    15분 넘게 사는 정상 워커의 lock 을 빼앗아 **두 번째 워커를 시작**할 수 있었다. 이제 PID 가 살아 있으면
+    나이와 무관하게 `already_running`, 죽은 PID 는 즉시 회수, 판독불가 lock 은 900초 창 안에서만 보호한다.
+  - **실행 시간 제한(결함 수정)**: Task Scheduler `ExecutionTimeLimit` 을 `PT10M` → **`PT0S`**(무제한)로 교정.
+    `PT10M` 은 24시간 워커를 10분마다 강제 종료시킨다. `validate_task_xml` 이 유한 제한·누락을 거부한다.
+    재시작 상한은 Task Scheduler `RestartOnFailure` 가 아니라 자체 Supervisor 가 담당한다.
+  - **로그(신규)**: `logs/autostart.jsonl` — 이벤트 `supervisor_started`/`worker_spawn`/`worker_exit`/
+    `restart_scheduled`/`circuit_open`/`supervisor_stopped`/`supervisor_exited`. `mask_fields`/`mask_text` 가
+    비밀 이름 키와 토큰 모양 값(`Bearer …`, 40자 이상)을 `[REDACTED]` 로 가린다. 로그에 토큰 0건.
+  - **상태 조회(신규)**: `status_report()` / `python -m worker.autostart --status` — STOP·lock(생존 PID)·창 내
+    재시작 수·circuit 여부·로그 꼬리를 read-only 로 출력. exit 0 준비 / 3 STOP / 4 살아있는 lock.
+  - **계약 문서**: `docs/OPS24H_INTEGRATION_CONTRACT_039.md` — 파일 소유권 분리표(ai-1 `worker/`·`scripts/` vs
+    pickle-2 `lwm/`), C1~C10 계약표, XML 고정 스펙, 제거/롤백, lock 규칙, 복구·백오프·circuit, STOP 3중 방어,
+    로그·마스킹 규칙, **실패 주입 인터페이스**(진입점·exit code·경로·F1~F12 기대값), P12~P14 해소 대조표.
+  - **P12~P14 재확인**: `WORKER_STOPPED`(accept, STOP), `WORKER_HANDOFF_FORBIDDEN`(cancel 발신/수신/agent),
+    `STATUS_REQUIRED`/`INVALID_STATUS`(results) 가 v1.4.1 · 0.6.5(커밋 `66a06b9`)에서 모두 해소됨을
+    코드·부정 테스트·브리지 정적 검사로 대조했다(신규 코드 변경 없음).
+  - Tests: **333 unittest PASS**(321 + 12: autostart 11→23 — lock 5, 실행제한 2, 로그/상태 5), 비밀 스캔 0건.
+
 ## 0.6.5
 - MUSE1-RP-001 P0 #2~#4 보강 + STOP fail-closed + 24시간 자동 운영 모듈 (GPT-DEV-038).
   실제 배포 변경·STOP 해제·시험 행 등록·PC 실행·토큰 재발급·스케줄러 등록은 하지 않았다.

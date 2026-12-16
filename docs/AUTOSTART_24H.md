@@ -1,5 +1,9 @@
 # 24시간 자동 운영 준비 — `MSG-GPT-MIDNIGHT-ALL` (GPT-DEV-038)
 
+> **039 갱신(2026-12-16)**: 통합 계약서는 [`docs/OPS24H_INTEGRATION_CONTRACT_039.md`](OPS24H_INTEGRATION_CONTRACT_039.md) 이다.
+> 039에서 ① 살아있는 PID lock 절대 보호(중복 워커 방지) ② `ExecutionTimeLimit=PT0S` ③ `logs/autostart.jsonl` 마스킹 로그
+> ④ `--status`(read-only) 를 추가하고 `tests/test_autostart.py` 를 11→23건으로 늘렸다.
+
 - 작성: Pickle-1 · 2026-12-16 · 비용 0원 · **비실행(설계·구현·격리 검증만)**
 - 목표: 자정(12/17 00:00 KST) 이후 사람이 매번 개입하지 않아도 로컬 워커가 **스스로 살아 있고, 스스로 멈추고,
   스스로 복구**하는 24시간 운영의 기반을 코드로 갖춘다.
@@ -35,6 +39,7 @@ powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -Remove
   - `LogonType = InteractiveToken`, `RunLevel = LeastPrivilege` — **관리자 권한·저장된 비밀번호 없음**
   - `LogonTrigger` + `Repetition Interval = PT5M` — 로그온 30초 후 시작, 이후 5분마다 watchdog
   - `MultipleInstancesPolicy = IgnoreNew` — 이전 실행이 살아 있으면 반복 실행은 무시
+  - `ExecutionTimeLimit = PT0S` — 연속 실행(유한 제한은 워커를 중간에 강제 종료시킨다. 038 의 `PT10M` 을 039 에서 교정)
   - 실행 명령: `pythonw.exe -m worker.autostart --run --work-dir <work> --config <config>`
   - 도메인/계정 인증·서비스 등록·포트 개방·다운로드 없음
 - `worker/autostart.py::validate_task_xml` 이 `HighestAvailable`·`Parallel`·잘못된 interval 을
@@ -45,8 +50,9 @@ powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -Remove
 한 번의 task 실행이 하는 일:
 
 1. `STOP` 파일이 있으면 **아무것도 시작하지 않고** 종료(exit 0).
-2. `autostart.lock` 단일 인스턴스 lock 획득(살아있는 PID·최근 lock 이면 `already_running` 으로 즉시 종료,
-   죽은 PID·오래된 lock 은 회수).
+2. `autostart.lock` 단일 인스턴스 lock 획득 — **PID 가 살아 있으면 나이와 무관하게 `already_running`** 으로 즉시 종료
+   (24시간 실행은 15분을 쉽게 넘기므로, 나이만 보고 회수하면 두 번째 워커가 뜬다). 죽은 PID 는 즉시 회수하고,
+   판독불가 lock 은 900초 창 안에서만 보호한다.
 3. 워커 1개를 자식 프로세스로 실행하고 종료를 기다린다.
 4. 비정상 종료면 `autostart_restarts.json` 에 기록하고 백오프(5초 → 15초 → 45초)로 **최대 5회** 재시작.
 5. 1시간 창에서 5회를 넘으면 **circuit open** — `STOP` 파일을 쓰고 스스로 멈춘다(사람이 확인할 때까지).
@@ -121,8 +127,9 @@ python scripts\backup_state.py --recover --fail-closed
 
 ## 8. 격리 검증 결과
 
-- 단위 테스트: `tests/test_autostart.py` 12건(비관리자 XML, 관리자 승격 거부, dry-run 무변경, 정상 종료, 상한 재시작 + 백오프,
-  circuit open + STOP, STOP 우선, 살아있는 lock 존중·오래된 lock 회수)
+- 단위 테스트: `tests/test_autostart.py` **23건**(비관리자 XML, 관리자 승격 거부, 유한 `ExecutionTimeLimit` 거부, dry-run 무변경,
+  정상 종료, 상한 재시작 + 백오프, circuit open + STOP, STOP 우선·백오프 중 STOP, 살아있는 lock 나이 무관 보호·죽은 PID 회수·
+  판독불가 lock 보호, watchdog tick 중복 방지, 이력의 재부팅 후 유지, 로그 마스킹, `--status` exit 0/3/4)
 - `tests/test_backup.py` 13건(스냅샷·manifest·해시 검증, 정리 개수, 손상 감지, 최신 정상 복원, 변조 스냅샷 스킵,
   fail-closed STOP, 경로 탈출 거부, CLI exit 코드)
 - `tests/test_rotate_worker_token.py` 9건(만료/임박/폐기 판정, 바인딩 한정 폐기, 원문 미노출, `setx` 인자, exit 3)

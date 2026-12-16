@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -47,6 +48,11 @@ DEFAULT_BACKOFF_SECONDS = (5, 15, 45)
 LOCK_FILENAME = "autostart.lock"
 HISTORY_FILENAME = "autostart_restarts.json"
 STOP_FILENAME = "STOP"
+LOG_FILENAME = os.path.join("logs", "autostart.jsonl")
+# A 24h worker legitimately runs for hours: the task definition must NOT carry a
+# finite execution limit, or Task Scheduler hard-kills the supervisor (and its
+# child) mid-run.  Runaway protection is the Supervisor's own bounded restarts.
+EXECUTION_TIME_LIMIT = "PT0S"
 
 
 class AutostartError(RuntimeError):
@@ -123,7 +129,7 @@ def build_task_xml(
         "    <Hidden>false</Hidden>\n"
         "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
         "    <WakeToRun>false</WakeToRun>\n"
-        "    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\n"
+        f"    <ExecutionTimeLimit>{EXECUTION_TIME_LIMIT}</ExecutionTimeLimit>\n"
         "    <Priority>7</Priority>\n"
         "  </Settings>\n"
         '  <Actions Context="Author">\n'
@@ -165,6 +171,9 @@ def validate_task_xml(xml_text: str) -> dict[str, Any]:
         problems.append("LogonTrigger repetition interval missing or not PT<n>M")
     if text_of(".//t:MultipleInstancesPolicy") != "IgnoreNew":
         problems.append("MultipleInstancesPolicy must be IgnoreNew")
+    execution_limit = text_of(".//t:Settings/t:ExecutionTimeLimit")
+    if execution_limit != EXECUTION_TIME_LIMIT:
+        problems.append("ExecutionTimeLimit must be PT0S (unlimited) for 24h operation; a finite limit kills the worker mid-run")
     command = text_of(".//t:Actions/t:Exec/t:Command")
     arguments = text_of(".//t:Actions/t:Exec/t:Arguments")
     if not command:
@@ -181,6 +190,7 @@ def validate_task_xml(xml_text: str) -> dict[str, Any]:
         "logon_type": logon_type,
         "interval": interval,
         "multiple_instances": "IgnoreNew",
+        "execution_time_limit": execution_limit,
         "command": command,
         "arguments_present": True,
     }
@@ -214,7 +224,15 @@ def acquire_lock(
     stale_seconds: float = 900.0,
     pid_alive: Callable[[int], bool] = _pid_alive,
 ) -> dict[str, Any]:
-    """Take the single-instance lock.  Returns ``{acquired, reason, stale_reclaimed}``."""
+    """Take the single-instance lock.
+
+    Returns ``{acquired, reason, stale_reclaimed}``.
+
+    Rule (GPT-DEV-039): a lock whose owner process is **still alive** always wins,
+    no matter how old it is — a 24h worker run easily exceeds ``stale_seconds``,
+    and reclaiming a live lock would start a second worker.  Only a dead PID is
+    reclaimed at once; an unreadable lock is reclaimed only after ``stale_seconds``.
+    """
     folder = Path(work_dir)
     folder.mkdir(parents=True, exist_ok=True)
     lock_path = folder / LOCK_FILENAME
@@ -228,16 +246,44 @@ def acquire_lock(
             existing = json.loads(lock_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
         try:
             started = float(existing.get("at") or 0)
         except (TypeError, ValueError):
             started = 0.0
-        pid = int(existing.get("pid") or 0) if str(existing.get("pid") or "0").isdigit() else 0
+        raw_pid = existing.get("pid")
+        try:
+            pid = int(raw_pid) if raw_pid is not None and str(raw_pid).strip().isdigit() else 0
+        except (TypeError, ValueError):
+            pid = 0
+        if started <= 0:
+            # no usable timestamp: fall back to the lock file's own mtime
+            try:
+                started = lock_path.stat().st_mtime
+            except OSError:
+                started = epoch
         age = epoch - started
         alive = bool(pid) and pid_alive(pid)
-        if alive and 0 <= age <= stale_seconds:
-            return {"acquired": False, "reason": "already_running", "pid": pid, "stale_reclaimed": False}
-        # stale lock: dead pid or too old -> reclaim
+        if alive:
+            # live owner wins regardless of age: never start a second worker
+            return {
+                "acquired": False,
+                "reason": "already_running",
+                "pid": pid,
+                "age_seconds": round(age, 1),
+                "stale_reclaimed": False,
+            }
+        if not pid and 0 <= age <= stale_seconds:
+            # unreadable (or just-created) lock: do not steal it inside one window
+            return {
+                "acquired": False,
+                "reason": "lock_unreadable",
+                "pid": 0,
+                "age_seconds": round(age, 1),
+                "stale_reclaimed": False,
+            }
+        # dead PID or an old unreadable lock -> reclaim
         try:
             lock_path.unlink()
         except OSError:
@@ -264,6 +310,82 @@ def release_lock(work_dir: str | os.PathLike) -> bool:
         return False
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Structured log: append-only JSONL with secret masking (0 tokens in logs)
+# ---------------------------------------------------------------------------
+REDACTED = "[REDACTED]"
+_SECRET_KEY_RE = re.compile(
+    r"(token|secret|password|passwd|api[_-]?key|authorization|bearer|cookie|credential)", re.I
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-]))"
+)
+
+
+def mask_text(value: Any) -> str:
+    """Redact token-shaped substrings from free text before it reaches a log."""
+    return _SECRET_VALUE_RE.sub(REDACTED, str(value))
+
+
+def mask_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """Redact secret-named keys and token-shaped values (worker tokens never logged)."""
+    clean: dict[str, Any] = {}
+    for key, value in fields.items():
+        if _SECRET_KEY_RE.search(str(key)):
+            clean[str(key)] = REDACTED
+        elif isinstance(value, str):
+            clean[str(key)] = mask_text(value)
+        elif isinstance(value, (int, float, bool)) or value is None:
+            clean[str(key)] = value
+        else:
+            clean[str(key)] = mask_text(json.dumps(value, ensure_ascii=False, default=str))
+    return clean
+
+
+def append_log(
+    work_dir: str | os.PathLike,
+    event: str,
+    *,
+    now: float | None = None,
+    **fields: Any,
+) -> Path:
+    """Append one masked JSON line to ``logs/autostart.jsonl`` (never raises)."""
+    folder = Path(work_dir)
+    path = folder / LOG_FILENAME
+    epoch = float(now if now is not None else time.time())
+    entry: dict[str, Any] = {
+        "ts": epoch,
+        "ts_iso": _iso(epoch),
+        "event": str(event)[:80],
+        "component": "worker.autostart",
+    }
+    entry.update(mask_fields(fields))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+    except OSError:
+        pass
+    return path
+
+
+def tail_log(work_dir: str | os.PathLike, *, limit: int = 20) -> list[dict[str, Any]]:
+    path = Path(work_dir) / LOG_FILENAME
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    items: list[dict[str, Any]] = []
+    for line in lines[-max(0, int(limit)):]:
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            items.append(parsed)
+    return items
 
 
 def _load_history(work_dir: Path) -> list[dict[str, Any]]:
@@ -338,28 +460,43 @@ class Supervisor:
         path.write_text(json.dumps({"at": _iso(self.clock()), "reason": reason}, ensure_ascii=False), encoding="utf-8")
         return path
 
+    def _log(self, event: str, **fields: Any) -> None:
+        append_log(self.work_dir, event, now=self.clock(), **fields)
+
     def run(self) -> dict[str, Any]:
         """Run the supervised loop once (returns a JSON-friendly summary)."""
         if stop_present(self.work_dir):
+            self._log("supervisor_stopped", action="stopped", reason="STOP file present")
             return {"ok": True, "action": "stopped", "starts": 0, "restarts": 0, "reason": "STOP file present"}
         lock = acquire_lock(self.work_dir, now=self.clock(), stale_seconds=self.stale_seconds)
         if not lock.get("acquired"):
+            self._log("supervisor_already_running", reason=lock.get("reason"), owner_pid=lock.get("pid"))
             return {"ok": True, "action": "already_running", "starts": 0, "restarts": 0, "reason": lock.get("reason")}
         starts = 0
         restarts = 0
         exit_code: int | None = None
+        self._log("supervisor_started", action="started", stale_reclaimed=lock.get("stale_reclaimed", False))
         try:
             while True:
                 if stop_present(self.work_dir):
                     break
                 starts += 1
+                self._log("worker_spawn", start=starts)
                 exit_code = int(self._spawn())
+                self._log("worker_exit", start=starts, exit_code=exit_code)
                 if exit_code == 0 or stop_present(self.work_dir):
                     break
                 now = self.clock()
                 history = record_restart(self.work_dir, now=now, reason=f"exit_code={exit_code}", window_seconds=self.window_seconds)
                 if len(history) > self.max_restarts:
                     self._write_stop("autostart circuit open: restart limit reached")
+                    self._log(
+                        "circuit_open",
+                        exit_code=exit_code,
+                        restarts_in_window=len(history),
+                        restart_limit=self.max_restarts,
+                        window_seconds=int(self.window_seconds),
+                    )
                     return {
                         "ok": False,
                         "action": "circuit_open",
@@ -371,7 +508,9 @@ class Supervisor:
                     }
                 restarts += 1
                 delay = self.backoff_seconds[min(restarts - 1, len(self.backoff_seconds) - 1)]
+                self._log("restart_scheduled", restart=restarts, delay_seconds=delay, exit_code=exit_code)
                 self.sleep(delay)
+            self._log("supervisor_exited", starts=starts, restarts=restarts, exit_code=exit_code)
             return {"ok": True, "action": "exited", "starts": starts, "restarts": restarts, "exit_code": exit_code}
         finally:
             release_lock(self.work_dir)
@@ -411,9 +550,71 @@ def plan_dry_run(
     }
 
 
+def status_report(
+    work_dir: str | os.PathLike,
+    *,
+    now: float | None = None,
+    max_restarts: int = DEFAULT_MAX_RESTARTS,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+    pid_alive: Callable[[int], bool] = _pid_alive,
+) -> dict[str, Any]:
+    """Read-only state of the autostart layer (no start, no change).
+
+    Used by the operator pre-check and by the independent failure-injection
+    contract (GPT-DEV-040) to observe STOP / lock / restart history without
+    touching the worker.
+    """
+    folder = Path(work_dir)
+    epoch = float(now if now is not None else time.time())
+    lock_path = folder / LOCK_FILENAME
+    lock: dict[str, Any] = {"present": lock_path.exists(), "pid": 0, "alive": False, "age_seconds": None}
+    if lock["present"]:
+        try:
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, dict):
+            raw_pid = data.get("pid")
+            try:
+                pid = int(raw_pid) if raw_pid is not None and str(raw_pid).strip().isdigit() else 0
+            except (TypeError, ValueError):
+                pid = 0
+            try:
+                started = float(data.get("at") or 0)
+            except (TypeError, ValueError):
+                started = 0.0
+            lock["pid"] = pid
+            lock["alive"] = bool(pid) and pid_alive(pid)
+            lock["age_seconds"] = round(epoch - started, 1) if started else None
+    stop = stop_present(folder)
+    stop_reason = ""
+    if stop:
+        try:
+            raw = json.loads((folder / STOP_FILENAME).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                stop_reason = str(raw.get("reason") or "")
+        except (OSError, json.JSONDecodeError):
+            stop_reason = ""
+    recent = recent_restarts(folder, now=epoch, window_seconds=window_seconds)
+    return {
+        "ok": True,
+        "work_dir": str(folder),
+        "stop_present": stop,
+        "stop_reason": mask_text(stop_reason),
+        "lock": lock,
+        "restarts_in_window": len(recent),
+        "restart_limit": int(max_restarts),
+        "window_seconds": int(window_seconds),
+        "circuit_open": len(recent) > int(max_restarts),
+        "log_path": str(folder / LOG_FILENAME),
+        "log_tail": tail_log(folder, limit=5),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AiLabWorker autostart task XML + safe supervisor (GPT-DEV-038)")
     parser.add_argument("--run", action="store_true", help="run the safe supervisor loop")
+    parser.add_argument("--status", action="store_true", help="print autostart state (STOP/lock/restarts), no changes")
     parser.add_argument("--dry-run", action="store_true", help="print planned actions + validation (no changes)")
     parser.add_argument("--task-xml", action="store_true", help="write the Task Scheduler XML to --xml-out")
     parser.add_argument("--xml-out", default="", help="path to write the generated XML")
@@ -446,6 +647,17 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir, config_path=config_path, task_name=args.task_name,
                 python_exe=args.python_exe, interval_minutes=args.interval_minutes,
             ), ensure_ascii=False, indent=2))
+            return 0
+        if args.status:
+            report = status_report(
+                work_dir, max_restarts=args.max_restarts, window_seconds=args.window_seconds
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            # 0 = ready to run, 3 = STOP active (paused), 4 = another instance holds the lock
+            if report["stop_present"]:
+                return 3
+            if report["lock"]["present"] and report["lock"]["alive"]:
+                return 4
             return 0
         if args.run:
             supervisor = Supervisor(
