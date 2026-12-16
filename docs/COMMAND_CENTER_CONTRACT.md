@@ -1,7 +1,7 @@
 # AI 관제센터 v2 — 데이터 계약 (GPT-DEV-042)
 
 대상: 미니앱 `bb635276-a428-4776-ba06-89cfbf2a6387` · 코드 `work/ai-command-center/{index.html,app.py,tests/}`
-시트: `1p5wPb_7wjhwhu7X5P5yW3zxjPQbLUbLsD52w9O8Q24U`
+시트: 환경변수 `AI_LAB_SHEET_ID`(저장소에 시트 ID를 기록하지 않는다 — GUIDELINES §1)
 
 ## 1. 읽는 탭 (읽기 전용)
 
