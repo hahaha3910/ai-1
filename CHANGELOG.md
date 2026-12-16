@@ -45,7 +45,7 @@
     `test_worker_036_known_gap_agent_id_binding_not_enforced` is updated to
     `test_worker_036_known_gap_agent_id_binding_now_enforced` asserting the rejection); OpenAPI
     0 failures. 0 KRW; no token reissue, no deployment change, STOP unchanged.
-  - Evidence: implementation commit `0678931` (`067893108182be137357fc86d5ee389baeddde36`),
+  - Evidence: implementation commit `0678931`,
     GitHub Actions CI run **49775007075** success (secret scan + 271 unittest),
     https://github.com/hahaha3910/ai-1/actions/runs/49775007075.
 
