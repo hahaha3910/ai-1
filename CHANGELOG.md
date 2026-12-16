@@ -32,6 +32,9 @@
   - Tests: **321 unittest PASS** (271 + 50: backup 11, autostart 11, rotate 8, queue-server P0#3/#4 13,
     worker delta 3, bridge static 4), secret scan 0 findings; Apps Script mock bridge **64/64 PASS**
     (59 + 5); OpenAPI 0 failures. 0 KRW.
+  - Evidence: implementation commit `66a06b9`, GitHub Actions CI run **49779068553** success
+    (secret scan + 321 unittest), https://github.com/hahaha3910/ai-1/actions/runs/49779068553.
+    Rollback target (v0.6.4 / v1.4.0) is `main` `255698f`.
 
 ## 0.6.4
 - Auth-gap fix and security hardening (GPT-DEV-037; follows RP-006 / GPT-DEV-036).

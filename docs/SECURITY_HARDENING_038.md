@@ -113,6 +113,9 @@
 - `work/ai-lab-bridge/tests/test_openapi.py` — **0 failures** (v1.4.1)
 - `bridge/Code.gs` 두 사본 바이트 동일(`cmp` 확인)
 - 비밀 스캔 `tests.test_security` **0건**
+- **구현 커밋**: `66a06b9`, GitHub Actions CI run **49779068553** success (secret scan + 321 unittest)
+  — https://github.com/hahaha3910/ai-1/actions/runs/49779068553
+- 기준선(수정 전): `main` `255698f` (v0.6.4 / v1.4.0) — 롤백 대상
 
 ## 7. 하지 않은 것 (명시)
 

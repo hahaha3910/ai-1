@@ -130,7 +130,7 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59
   토큰 만료 점검(exit 3)·회전(`setx` 로만 원문).
 - 검증: unittest **321/321 PASS**(+50), 브리지 모의 **64/64 PASS**(+5), OpenAPI 0 failures, 비밀 스캔 0건.
 - **미실행**: 실제 배포·시험 행·PC 실행·STOP 해제·토큰 재발급·스케줄러 등록. 비용 0원.
-- 커밋·CI 증거는 시트 `REPORT RP-008` 및 `CHANGELOG 0.6.5` 참조.
+- 증거: 구현 커밋 `66a06b9`, CI run `49779068553` success(secret scan + 321 unittest). 롤백 대상 `main` `255698f`(v0.6.4/v1.4.0).
 
 ## 10. 미해결과 다음 작업
 0. (GPT-DEV-038, 사용자 별도 승인) `docs/SECURITY_HARDENING_038.md` §4 순서로 키 준비(`LAB_API_KEY_CHATGPT`/
