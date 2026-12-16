@@ -11,8 +11,11 @@ from typing import Any
 
 from .agents import agent_aliases, classify_dispatch, normalize_alias, resolve_agent, validate_new_agent
 from .approvals import ApprovalItem, ApprovalQueue
+from .checkpoints import CheckpointManager
 from .config import LabConfig, VERSION
+from .dedup import DedupLedger, normalize_dedup_key
 from .errors import AtomicWriteError, ConflictError, LabError, NotFoundError, ValidationError
+from .gates import evaluate_task_gate
 from .models import (
     Agent,
     DISPATCH_LABELS,
@@ -75,6 +78,8 @@ class LabStore:
         self.approvals = approval_queue if approval_queue is not None else ApprovalQueue(
             Path(config.state_dir) / "approvals.json"
         )
+        self.dedup = DedupLedger(Path(config.state_dir) / "dedup.json")
+        self.checkpoints = CheckpointManager(config.state_dir)
         self.snapshot: Snapshot | None = None
         self._loaded = False
         self.events: list[Event] = []
@@ -263,6 +268,18 @@ class LabStore:
                 return message
         return None
 
+    def _ledger_duplicate(self, dedup_key: str) -> dict | None:
+        """Fallback duplicate record from the persistent local ledger."""
+        entry = self.dedup.get(dedup_key)
+        if entry is None:
+            return None
+        extra = entry.get("extra") or {}
+        record = {"msg_id": entry.get("ref_id", ""), "dedup_key": dedup_key, "ledger_only": True}
+        if entry.get("kind") == "TASK":
+            record["task_id"] = entry.get("ref_id", "")
+            record["msg_id"] = extra.get("msg_id", "")
+        return record
+
     def _max_round(self, research_id: str) -> int:
         rid = (research_id or "").strip().lower()
         highest = 0
@@ -335,12 +352,15 @@ class LabStore:
             if len(content) > 4000:
                 raise ValidationError("content is too long (max 4000 characters)")
 
-            dedup_key = clean(payload.get("dedup_key")) or self._auto_dedup(
+            dedup_key = normalize_dedup_key(clean(payload.get("dedup_key"))) or self._auto_dedup(
                 sender, target, research_id, msg_type, content
             )
             existing = self._find_by_dedup(dedup_key)
             if existing is not None:
                 return {"status": "DUPLICATE", "duplicate": True, "message": existing.to_dict()}
+            ledger_hit = self._ledger_duplicate(dedup_key)
+            if ledger_hit is not None:
+                return {"status": "DUPLICATE", "duplicate": True, "message": ledger_hit}
 
             max_round = self._max_round(research_id)
             raw_round = payload.get("round_count")
@@ -413,6 +433,12 @@ class LabStore:
             self.backend.append_row(MESSAGES_RANGE, message.to_row())
             if blocked and approved_item_id:
                 self.approvals.consume(approved_item_id)
+            self.dedup.record(
+                dedup_key,
+                kind="MESSAGE",
+                ref_id=message.msg_id,
+                extra={"research_id": research_id, "msg_type": msg_type},
+            )
             self.snapshot.messages.append(message)
             self._record_event("NEW_MESSAGE", {
                 "msg_id": message.msg_id,
@@ -432,7 +458,7 @@ class LabStore:
     # ------------------------------------------------------------------
     # Task dispatch: atomic TASK + MESSAGES registration
     # ------------------------------------------------------------------
-    def dispatch_task(self, payload: Any) -> dict:
+    def dispatch_task(self, payload: Any, approved_item_id: str | None = None) -> dict:
         if not isinstance(payload, dict):
             raise ValidationError("JSON object required")
         with self._lock:
@@ -457,12 +483,55 @@ class LabStore:
             if priority not in PRIORITIES:
                 raise ValidationError("priority must be HIGH, MEDIUM or LOW")
 
-            dedup_key = clean(payload.get("dedup_key")) or "task-" + hashlib.sha256(
+            dedup_key = normalize_dedup_key(clean(payload.get("dedup_key"))) or "task-" + hashlib.sha256(
                 "|".join([from_ai, to_ai, research_id, task_type, instruction]).encode("utf-8")
             ).hexdigest()[:16]
             existing = self._find_by_dedup(dedup_key)
             if existing is not None:
                 return {"status": "DUPLICATE", "duplicate": True, "message": existing.to_dict()}
+            ledger_hit = self._ledger_duplicate(dedup_key)
+            if ledger_hit is not None:
+                return {"status": "DUPLICATE", "duplicate": True, "message": ledger_hit}
+
+            # Approval gate (v0.5): installs, payments, publishing, deletes, pushes.
+            gate_reasons = evaluate_task_gate(payload)
+            gate_override = False
+            if gate_reasons:
+                if not approved_item_id:
+                    pending = self.approvals.find_pending_by_dedup(dedup_key)
+                    if pending is None:
+                        pending = self.approvals.add(
+                            kind="TASK_APPROVAL_GATE",
+                            summary=(
+                                f"작업 승인 필요: {task_type} — {', '.join(gate_reasons)}"
+                            ),
+                            research_id=research_id,
+                            payload={
+                                "dedup_key": dedup_key,
+                                "from_ai": from_ai,
+                                "to_ai": to_ai,
+                                "research_id": research_id,
+                                "task_type": task_type,
+                                "instruction": instruction,
+                                "priority": priority,
+                                "reasons": gate_reasons,
+                            },
+                        )
+                    return {
+                        "status": "PENDING_APPROVAL",
+                        "approval": pending.to_dict(),
+                        "gate_reasons": gate_reasons,
+                    }
+                item = self.approvals.get(approved_item_id)
+                if item.kind != "TASK_APPROVAL_GATE":
+                    raise ConflictError("approval item is not a task-gate approval")
+                if (item.payload or {}).get("dedup_key") != dedup_key:
+                    raise ConflictError("approval item does not match this task (dedup_key)")
+                if item.status != "APPROVED":
+                    raise ConflictError(f"approval item is {item.status}, not APPROVED")
+                if item.consumed_at:
+                    raise ConflictError("approval item was already used")
+                gate_override = True
 
             now = now_str()
             task_id = self._next_task_id()
@@ -508,6 +577,14 @@ class LabStore:
                     updated_range=appended.updated_range,
                 ) from exc
 
+            if gate_override:
+                self.approvals.consume(approved_item_id)
+            self.dedup.record(
+                dedup_key,
+                kind="TASK",
+                ref_id=task.task_id,
+                extra={"msg_id": message.msg_id, "research_id": research_id},
+            )
             self.snapshot.tasks.append(task)
             self.snapshot.messages.append(message)
             self._record_event("NEW_TASK", {
@@ -533,6 +610,9 @@ class LabStore:
                 "target_dispatch_mode": mode.value,
                 "target_dispatch_label": DISPATCH_LABELS[mode],
                 "auto_invocable": mode is DispatchMode.AUTO,
+                "approved_override": gate_override,
+                "gate_reasons": gate_reasons if gate_override else [],
+                "dedup_key": dedup_key,
             }
 
     def _rollback_task_append(self, appended: AppendResult) -> tuple[bool, str | None]:
@@ -592,6 +672,62 @@ class LabStore:
     def decide_approval(self, item_id: str, decision: Any, note: Any = "") -> ApprovalItem:
         with self._lock:
             return self.approvals.decide(item_id, decision, clean(note))
+
+    # ------------------------------------------------------------------
+    # Safe checkpoints / rollback (v0.5, GPT-DEV-012)
+    # ------------------------------------------------------------------
+    def _checkpoint_payload(self) -> dict:
+        return {
+            "agents": [{**agent.to_dict(), "sheet_row": agent.sheet_row} for agent in self.snapshot.agents],
+            "tasks": [{**task.to_dict(), "sheet_row": task.sheet_row} for task in self.snapshot.tasks],
+            "messages": [{**message.to_dict(), "sheet_row": message.sheet_row} for message in self.snapshot.messages],
+            "dedup": self.dedup.snapshot(),
+        }
+
+    def create_checkpoint(self, label: str = "manual") -> dict:
+        with self._lock:
+            self.ensure_loaded()
+            checkpoint = self.checkpoints.create(label, self._checkpoint_payload())
+            self._record_event("CHECKPOINT_CREATED", {"checkpoint_id": checkpoint.id, "label": checkpoint.label})
+            return {"status": "CREATED", "checkpoint": checkpoint.metadata()}
+
+    def list_checkpoints(self) -> list[dict]:
+        return self.checkpoints.list()
+
+    def restore_checkpoint(self, checkpoint_id: str) -> dict:
+        """Restore the local in-memory snapshot + dedup ledger from a checkpoint.
+
+        The shared spreadsheet is never modified by a restore; this only rolls
+        back local state and keeps a pre-restore checkpoint for safety.
+        """
+        with self._lock:
+            self.ensure_loaded()
+            restored = self.checkpoints.restore(checkpoint_id, current=self._checkpoint_payload())
+            payload = restored["payload"]
+            self.snapshot.agents = [
+                Agent.from_dict({**row, "_row": row.get("sheet_row", 0)})
+                for row in payload.get("agents", []) if isinstance(row, dict)
+            ]
+            self.snapshot.tasks = [
+                Task.from_dict({**row, "_row": row.get("sheet_row", 0)})
+                for row in payload.get("tasks", []) if isinstance(row, dict)
+            ]
+            self.snapshot.messages = [
+                Message.from_dict({**row, "_row": row.get("sheet_row", 0)})
+                for row in payload.get("messages", []) if isinstance(row, dict)
+            ]
+            self.dedup.restore(payload.get("dedup", {}))
+            self._record_event("CHECKPOINT_RESTORED", {"checkpoint_id": checkpoint_id})
+            return {
+                "status": "RESTORED",
+                "checkpoint_id": checkpoint_id,
+                "counts": {
+                    "agents": len(self.snapshot.agents),
+                    "tasks": len(self.snapshot.tasks),
+                    "messages": len(self.snapshot.messages),
+                },
+                "note": "로컬 메모리 스냅샷과 중복 원장만 복원 — 공유 시트 원본은 변경하지 않음",
+            }
 
 
 # --------------------------------------------------------------------------

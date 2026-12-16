@@ -1,4 +1,4 @@
-"""Local HTTP server (loopback by default) for the v0.4 AI R&D Lab command center."""
+"""Local HTTP server (loopback by default) for the v0.5 AI R&D Lab command center."""
 from __future__ import annotations
 
 import hmac
@@ -27,6 +27,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 1_000_000
 TASK_STATUS_RE = re.compile(r"^/api/tasks/([^/]+)/status$")
 APPROVAL_DECISION_RE = re.compile(r"^/api/approvals/([^/]+)/decision$")
+CHECKPOINT_RESTORE_RE = re.compile(r"^/api/checkpoints/([^/]+)/restore$")
 
 
 def build_store(config: LabConfig, *, demo: bool = False, clock=None) -> LabStore:
@@ -158,7 +159,7 @@ class LabRequestHandler(BaseHTTPRequestHandler):
             body = index_path.read_bytes()
             self._send_bytes(200, body, "text/html; charset=utf-8")
         else:
-            self._send_bytes(200, b"<!doctype html><meta charset='utf-8'><h1>AI R&amp;D Lab v0.4</h1>",
+            self._send_bytes(200, b"<!doctype html><meta charset='utf-8'><h1>AI R&amp;D Lab v0.5</h1>",
                              "text/html; charset=utf-8")
 
     # ------------------------------------------------------------------
@@ -196,6 +197,8 @@ class LabRequestHandler(BaseHTTPRequestHandler):
                 status = (query.get("status") or [None])[0]
                 items = self.store.approvals.list(status)
                 return self._json(200, {"ok": True, "items": [item.to_dict() for item in items]})
+            if path == "/api/checkpoints":
+                return self._json(200, {"ok": True, "checkpoints": self.store.list_checkpoints()})
             return self._json(404, {"ok": False, "error": "not_found"})
         except Exception as exc:  # noqa: BLE001 - mapped to structured errors
             return self._error_response(exc)
@@ -228,9 +231,22 @@ class LabRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/tasks":
                 body = self._read_json()
-                result = self.store.dispatch_task(body)
-                code = 200 if result.get("status") == "DUPLICATE" else 201
+                approved = body.get("approved_item_id") or body.get("approval_id")
+                result = self.store.dispatch_task(body, approved_item_id=approved)
+                state = result.get("status")
+                code = 202 if state == "PENDING_APPROVAL" else (200 if state == "DUPLICATE" else 201)
                 return self._json(code, {"ok": True, **result})
+
+            if path == "/api/checkpoints":
+                body = self._read_json()
+                result = self.store.create_checkpoint(body.get("label") or "manual")
+                return self._json(201, {"ok": True, **result})
+
+            checkpoint_restore_match = CHECKPOINT_RESTORE_RE.match(path)
+            if checkpoint_restore_match:
+                self._drain_body()
+                result = self.store.restore_checkpoint(unquote(checkpoint_restore_match.group(1)))
+                return self._json(200, {"ok": True, **result})
 
             task_match = TASK_STATUS_RE.match(path)
             if task_match:

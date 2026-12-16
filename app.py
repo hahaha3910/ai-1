@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI R&D Lab v0.4 local command center.
+"""AI R&D Lab v0.5 local command center.
 
 Usage:
     python app.py            # loads .env, binds 127.0.0.1:8787 by default
@@ -17,7 +17,7 @@ from lab.server import build_store, create_server, shutdown_server
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AI R&D Lab v0.4 local command center")
+    parser = argparse.ArgumentParser(description="AI R&D Lab v0.5 local command center")
     parser.add_argument("--host", help="bind address (default: AI_LAB_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, help="bind port (default: AI_LAB_PORT or 8787)")
     parser.add_argument("--refresh-seconds", type=float, help="refresh interval (default: 30)")
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     host, port = server.server_address[:2]
-    print(f"AI R&D Lab v0.4 listening on http://{host}:{port} (agent={config.agent_id})")
+    print(f"AI R&D Lab v0.5 listening on http://{host}:{port} (agent={config.agent_id})")
     if args.demo:
         print("demo mode: in-memory sample data, nothing is written to Google Sheets")
     try:

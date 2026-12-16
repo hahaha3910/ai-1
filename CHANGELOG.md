@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+- GitHub Actions CI (`.github/workflows/ci.yml` + `ci/github-actions-ci.yml` template): secret scan + full unittest on push/PR.
+- Safe checkpoints (`lab/checkpoints.py`, atomic JSON + SHA-256, pre-restore copy,
+  own-files-only retention) and persistent `dedup_key` ledger (`lab/dedup.py`).
+- Approval gate for tasks (`lab/gates.py`): install/payment/publish/delete/push or
+  explicit `requires_approval` → `PENDING_APPROVAL` (HTTP 202) until approved once.
+- Resource optimization (`lab/optimization.py`): TTL cache with source/version,
+  daily call budget with user headroom, delta context, role-minimal calls, early
+  debate stop, bounded retries, deterministic before/after benchmark.
+- Windows local worker MVP (`worker/`): resource guard (40 GB disk floor, download
+  preflight, single job/GPU slot, RAM ceiling), outbound authenticated queue
+  client, heartbeat, whitelist (`status_check`, `sandbox_test_file`, `safe_compute`),
+  STOP file, daily budget, TTL cache, delta-only result delivery.
+- Pickle-1 ↔ Pickle-2 checkpoint handoff (`worker/handoff.py`): atomic lease with
+  fencing token, checksummed checkpoint, handoff/accept/resume/complete, and
+  wait + report when both owners are unavailable.
+- Docs: `docs/REALTIME_FEASIBILITY.md`, `docs/LOCAL_WORKER.md`,
+  `docs/RESOURCE_OPTIMIZATION.md`, `README_WINDOWS.md`,
+  `scripts/install_worker.ps1` (non-admin), `scripts/benchmark_v05.py`.
+
 ## 0.4.0
 - 30-second auto-refresh poller with 429-aware exponential backoff and a SHA-256
   fingerprint (ETag-style) per-tab cache.

@@ -56,7 +56,7 @@ class ApiTests(ServerTestCase):
         status, body = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["version"], "0.4.0")
+        self.assertEqual(body["version"], "0.5.0")
 
         status, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import ConfigError
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_REFRESH_SECONDS = 30.0

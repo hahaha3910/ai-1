@@ -10,7 +10,7 @@ class StateTests(LabTestCase):
     def test_initial_state(self):
         state = self.store.state()
         self.assertTrue(state["loaded"])
-        self.assertEqual(state["version"], "0.4.0")
+        self.assertEqual(state["version"], "0.5.0")
         self.assertEqual(state["summary"]["agents"], 5)
         self.assertEqual(state["summary"]["tasks"], 2)
         self.assertEqual(state["summary"]["messages"], 1)
