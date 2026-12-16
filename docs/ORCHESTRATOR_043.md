@@ -236,5 +236,5 @@ CLI에는 **실제 폴링 루프 실행 명령이 없다**(조사·상태 확인
 | --- | --- |
 | 구현 | `lab/orchestrator.py` v0.7.0 신규 — BudgetGuard·AdaptiveInterval·EventQueue·KnowledgeIndex·AutoAssigner·OfficialAPIScheduledAdapter·ManualHandoffAdapter·MiniAppStateAdapter·LightweightScheduler·Orchestrator·CLI. 기존 `lab/queue_server.py`·`worker/autostart.py`·`worker/backup.py` 무변경 재사용 |
 | 테스트 | `tests/test_orchestrator.py` 신규(§6 F1~F15 + 보조 확인) |
-| 검증 | `python3 -m unittest discover -s tests` 전체 PASS, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) — 커밋·CI run 번호는 시트 TASK 63행 `output_ref`와 MESSAGES 보고에 기록 |
-| 커밋·CI | 시트 `GPT-DEV-043` 행 및 `REPORT`/`MESSAGES` 참조 |
+| 검증 | `python3 -m unittest discover -s tests` **388/388 PASS**(+55), `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
+| 커밋·CI | 구현·문서 커밋 `eba08dd` → CI run **49788625413 success**(secret scan + 388 unittest). 이후 커밋은 이 표·링크의 증거 문구만 갱신하는 문서 전용 커밋이다(기능 변경 없음). |
