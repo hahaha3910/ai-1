@@ -62,6 +62,23 @@ python3 -m lab.queue_server --state-dir state/queue --enqueue <tasks.json>
 python3 -m lab.queue_server --state-dir state/queue --stop
 ```
 
+## 5-1. 원격 단일 시험 준비 규칙 (GPT-DEV-036)
+- `bridge/Code.gs` v1.3.0 의 워커 큐는 시트 탭(`WORKER_QUEUE`/`WORKER_RESULTS`/`WORKER_HANDOFFS`)이 아니라
+  **TASK 시트 행 + 스크립트 속성**(`LAB_WORKER_LEASES`, `LAB_WORKER_ATTEMPTS`, `LAB_WORKER_DONE`,
+  `LAB_WORKER_HANDOFFS`, `LAB_WORKER_CHECKPOINTS`, `LAB_WORKER_FENCE`, `LAB_WORKER_STOP`)이다.
+  `setupLab()` 은 10개 기본 탭만 만든다.
+- 워커가 집어가는 행: `status=OPEN` + `to_ai == agent_id`(소문자) + `task_type ∈ {status_check, sandbox_test_file, safe_compute}`.
+  TASK 에 `worker_id`/`target_worker_id` 컬럼은 없다. `workerLeaseTasks_` 는 활성 lease 가 다른 `worker_id` 면 건너뛴다.
+- 주의(갭): `workerPoll_` 은 `agent_id = params.agent_id || auth.agent_id` 라 요청 `agent_id` 가 토큰 바인딩보다
+  우선한다. 또한 토큰에 `worker_id` 가 없으면 임의의 worker 를 주장할 수 있다. 단일 시험 전에는
+  `workerQueueStatus()` 로 활성 토큰이 `win-pc-01`/`pickle-1` 하나뿐인지 확인하고, STOP 은 `--once` 직전에만 짧게 해제한다.
+- `safe_compute` 입력 키: `op`, 그리고 숫자 배열은 **`numbers`** (`values` 아님). `mean` `[1,2,6]` → `result: 3.0`, `count: 3`.
+  `values` 를 보내면 `REJECTED` 되고 브리지는 TASK 를 OPEN(attempt 2)으로 되돌린다.
+- 브리지에는 `max_attempts`/`lease_ttl_s` 필드가 없다(상수 `MAX_ATTEMPTS=2`, `LEASE_TTL_SECONDS=600`).
+  `dedup_key` 는 `'task-' + sha256(task_id|low(task_type)|instruction)[:16]` 으로 서버가 계산한다.
+  결과는 `WORKER_RESULTS` 탭이 아니라 TASK `status=DONE`·`output_ref` 요약(JS 숫자 `3.0` 은 `3` 으로 표기)과 `LAB_WORKER_DONE` 에 남는다.
+- `stop:true` 를 받은 워커는 작업을 실행하지 않고 로컬 `STOP` 파일을 만든다 → 재정지 확인은 `setWorkerStop(true)` 후 `--once` 1회.
+
 ## 5. Apps Script 연동 규칙 (GPT-DEV-035)
 - Apps Script 웹앱은 **배포 주소 `/exec` 한 곳**만 서비스한다. `queue_url` 뒤에 `/tasks` 같은 경로를
   붙이면(`/exec/tasks`) Google 액세스 계층이 먼저 응답해 **HTTP 401 + HTML** 이 오고 `doPost` 는

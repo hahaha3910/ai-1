@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.3
+- Remote single-trial preparation for `safe_compute mean [1,2,6] = 3.0` (GPT-DEV-036):
+  - `docs/REMOTE_TEST_PLAN_036.md`: actual queue conflict check against the 2026-12-16 19:00 KST
+    snapshot (10 tabs — no `WORKER_QUEUE`/`WORKER_RESULTS`/`WORKER_HANDOFFS` tab exists; the bridge
+    queue is TASK rows + `LAB_WORKER_*` script properties), exact TASK row and poll/result schema,
+    target restriction review, 5-step verification plan, minimal user procedure, and what was not run.
+  - Corrections found from code: `safe_compute` reads `payload["numbers"]`, not `values`
+    (`{"op":"mean","values":[1,2,6]}` → `REJECTED`); the bridge has no `max_attempts=1` /
+    `lease_ttl_s` field (fixed `MAX_ATTEMPTS=2`, `LEASE_TTL_SECONDS=600`); `dedup_key` is derived
+    server-side; results are recorded on the TASK row (`DONE` + `output_ref`) and `LAB_WORKER_DONE`
+    because there is no `WORKER_RESULTS` tab.
+  - Target restriction gap documented (not patched): TASK has no `worker_id`/`target_worker_id`
+    column, and `workerPoll_` lets request `agent_id` override the token-bound `agent_id`. Isolation
+    for the single trial relies on `workerQueueStatus()` showing only the win-pc-01/pickle-1 active
+    token and keeping `LAB_WORKER_STOP=TRUE` except during the one approved `--once`.
+  - Tests: 256 unit tests (251 + 5 `RemoteTrial036Tests` in `tests/test_worker.py`), secret scan
+    0 findings; Apps Script mock bridge 54/54 (52 + 2 GPT-DEV-036 tests, including the pinned
+    agent_id-binding gap). No queue row created, STOP unchanged, no remote execution, 0 KRW.
+
 ## 0.6.2
 - Apps Script `/exec` compatibility mode (GPT-DEV-035), fixing the real Windows `--once`
   `HTTP 401`:

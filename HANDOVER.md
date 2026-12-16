@@ -1,6 +1,6 @@
 # HANDOVER — AI R&D Lab (hahaha3910/ai-1)
 
-버전: v0.6.1 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031, 032, 034 반영)
+버전: v0.6.3 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031, 032, 034~036 반영)
 비용: 투자금 0원 · 유료 API 0원 · 비밀키/시트 ID/개인정보 없음
 
 ## 1. 목표와 범위
@@ -78,7 +78,24 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.3 모의 실행 52
   poll `agent_id`·results `lease_id`/`fencing_token` 반환. 기존 로컬 큐(header/body) 호환 유지.
 - 테스트 251/251 PASS(+15), 비밀 스캔 0건. 실제 `/exec` 원격 실행은 여전히 **미실행**(별도 승인).
 
+## 9-2. v0.6.3 — 원격 단일 시험 준비 (GPT-DEV-036, 비실행)
+- `docs/REMOTE_TEST_PLAN_036.md`: `win-pc-01`/`pickle-1` 대상 `safe_compute mean [1,2,6]=3.0` 단일 시험의
+  비실행 계획서(실제 큐 등록·실행 없음, `LAB_WORKER_STOP=TRUE`·로컬 STOP 유지).
+- 실제 큐 점검(스냅샷 2026-12-16 19:00 KST): 시트에 `WORKER_QUEUE`/`WORKER_RESULTS`/`WORKER_HANDOFFS` 탭 없음,
+  워커 큐는 TASK 행 + `LAB_WORKER_*` 스크립트 속성. OPEN 7건·IN_PROGRESS 4건 중 워커 허용 task_type 0건,
+  `pickle-1`/`pickle-2` 대상 워커 대기 작업 0건 → 충돌 0건.
+- 정정: payload 키는 `values` 가 아니라 `numbers` (`{"op":"mean","numbers":[1,2,6]}`). 브리지에
+  `max_attempts=1`·`lease_ttl_s` 필드는 없다(상수 2·600초, `dedup_key` 는 서버 계산 `task-e4dd51d6a2ccf701`).
+  `WORKER_RESULTS` 탭이 없어 결과는 TASK `DONE`+`output_ref` 와 `LAB_WORKER_DONE` 에 남는다.
+- 대상 제한 갭: TASK 에 `worker_id`/`target_worker_id` 컬럼이 없고 `workerPoll_` 은 요청 `agent_id` 가
+  토큰 바인딩보다 우선한다. 완화: 승인 직전 `workerQueueStatus()` 로 활성 토큰이 win-pc-01/pickle-1 하나인지
+  확인하고, `--once` 1회 동안만 STOP 을 해제한다. 보강(토큰 agent_id 강제 등)은 다음 작업 제안.
+- 검증: unittest 256/256 PASS(신규 `RemoteTrial036Tests` 5), 비밀 스캔 0건, 브리지 모의 54/54 PASS(신규 2).
+  피클 2(`MSG-GPT-036-PKL2`)와 협업 조율 진행 중(피클 2 독립 검증 회신 대기).
+
 ## 10. 미해결과 다음 작업
+0. (GPT-DEV-036) 사용자 별도 승인 후 `docs/REMOTE_TEST_PLAN_036.md` §7 최소 절차로 `safe_compute` 단일 시험 1회.
+   승인 전 금지: 시험 행 등록·STOP 해제·`--once` 실행. 브리지 토큰 `agent_id` 바인딩 보강은 선택 제안.
 1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.3 붙여넣기 → 스크립트 속성
    `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 설정 → 웹앱 배포 → 토큰 발급(`scripts/issue_worker_token.py`) →
    `config.json`의 `queue_url` 에 본인 `/exec` URL, `auth_mode: "body"` 입력 → `run_worker.cmd --status` 확인.

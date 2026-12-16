@@ -555,5 +555,93 @@ class QueueTransportTests(WorkerTestBase):
             self.assertNotIn(".listen(", text, path.name)
 
 
+class RemoteTrial036Tests(WorkerTestBase):
+    """GPT-DEV-036: single safe_compute trial (mean [1,2,6] = 3.0) with the bridge task shape."""
+
+    def _trial_task(self, **overrides):
+        task = {
+            "task_id": "T-036-TRIAL-01",
+            "task_type": "safe_compute",
+            "payload": {"op": "mean", "numbers": [1, 2, 6]},
+            "dedup_key": "task-0000000000000360",
+            "attempt": 1,
+            "lease_id": "wl_trial00000000000001",
+            "fencing_token": 7,
+            "lease_expires_at": "2026-12-16 19:30",
+        }
+        task.update(overrides)
+        return task
+
+    def test_bridge_safe_compute_mean_1_2_6_returns_3_0_with_lease_and_fencing(self):
+        self.transport.push(self._trial_task())
+        outcome = self.worker.poll_once()
+        self.assertTrue(outcome["ok"])
+        self.assertFalse(outcome["stopped"])
+        self.assertEqual(len(outcome["results"]), 1)
+        item = outcome["results"][0]
+        self.assertEqual(item["result"]["status"], "OK")
+        self.assertEqual(item["result"]["result"], {"op": "mean", "result": 3.0, "count": 3})
+        self.assertEqual(item["result"]["attempt"], 1)
+        self.assertTrue(item["submit"]["ok"])
+        sent = self.transport.results[-1]
+        self.assertEqual(sent["task_id"], "T-036-TRIAL-01")
+        self.assertEqual(sent["worker_id"], "win-pc-01")
+        self.assertEqual(sent["lease_id"], "wl_trial00000000000001")
+        self.assertEqual(sent["fencing_token"], 7)
+        self.assertEqual(sent["attempt"], 1)
+        self.assertEqual(sent["status"], "OK")
+        self.assertEqual(sent["result"]["result"], 3.0)
+
+    def test_same_dedup_key_is_served_from_cache_without_recompute(self):
+        self.transport.push(self._trial_task())
+        first = self.worker.poll_once()
+        self.assertEqual(first["results"][0]["result"]["status"], "OK")
+        self.transport.push(self._trial_task())
+        second = self.worker.poll_once()
+        cached = second["results"][0]["result"]
+        self.assertEqual(cached["status"], "CACHED")
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["result"]["result"], 3.0)
+        self.assertEqual(self.worker.metrics["tasks_processed"], 1)
+        self.assertEqual(self.worker.metrics["cache_hits"], 1)
+
+    def test_safe_compute_requires_numbers_key_not_values(self):
+        # brief 의 {"values": [...]} 표기는 실제 핸들러 키가 아니다: 반드시 numbers 를 쓴다.
+        self.transport.push(self._trial_task(task_id="T-036-WRONG",
+                                           payload={"op": "mean", "values": [1, 2, 6]}))
+        outcome = self.worker.poll_once()
+        result = outcome["results"][0]["result"]
+        self.assertEqual(result["status"], "REJECTED")
+        self.assertIn("numbers", result["error"])
+        self.assertEqual(result["result"], {})
+
+    def test_server_stop_blocks_trial_execution_and_creates_stop_file(self):
+        self.transport.push(self._trial_task())
+        self.transport.server_stop = True
+        outcome = self.worker.poll_once()
+        self.assertEqual(outcome, {"ok": True, "stopped": True, "server_stop": True, "results": []})
+        self.assertTrue((self.work_dir / "STOP").exists())
+        self.assertEqual(self.transport.results, [])
+        self.assertEqual(self.worker.metrics["tasks_processed"], 0)
+        # 로컬 STOP 파일이 생기면 서버 stop 이 풀려도 다시 폴링하지 않는다
+        self.transport.server_stop = False
+        again = self.worker.poll_once()
+        self.assertEqual(again, {"ok": True, "stopped": True, "results": []})
+
+    def test_poll_sends_worker_id_and_agent_id_target(self):
+        seen = {}
+
+        class RecordingTransport(InMemoryQueueTransport):
+            def poll(self, worker_id, *, limit=1, agent_id=""):
+                seen.update(worker_id=worker_id, agent_id=agent_id, limit=limit)
+                return []
+
+        worker = LocalWorker(self.config, RecordingTransport(), probe=self.probe,
+                             clock=lambda: self.clock[0], sleep=lambda _seconds: None)
+        outcome = worker.poll_once()
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(seen, {"worker_id": "win-pc-01", "agent_id": "pickle-1", "limit": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
