@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI R&amp;D Lab v0.4 — 관제센터</title>
+<style>
+  :root { color-scheme: light dark; --ok:#1a7f37; --warn:#9a6700; --off:#6e7781; --bad:#cf222e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height:1.45; padding:16px; max-width: 1100px; margin-inline:auto; }
+  header { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:baseline; border-bottom:1px solid #8884; padding-bottom:10px; margin-bottom:14px; }
+  h1 { font-size: 1.25rem; margin:0; }
+  h2 { font-size: 1rem; margin: 22px 0 8px; }
+  .muted { opacity:.7; font-size:.85rem; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom: 12px; }
+  .chip { border:1px solid #8886; border-radius:999px; padding:3px 10px; font-size:.82rem; }
+  .pill { border-radius:999px; padding:2px 9px; font-size:.78rem; border:1px solid currentColor; white-space:nowrap; }
+  .pill.auto { color: var(--ok); }
+  .pill.queue { color: var(--warn); }
+  .pill.off { color: var(--off); }
+  .pill.bad { color: var(--bad); }
+  .card { border:1px solid #8885; border-radius:10px; padding:10px 12px; margin-bottom:8px; }
+  .row { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
+  .msg .meta { font-size:.8rem; opacity:.75; }
+  .msg .content { white-space:pre-wrap; word-break:break-word; margin-top:4px; }
+  table { width:100%; border-collapse:collapse; font-size:.84rem; }
+  th, td { text-align:left; border-bottom:1px solid #8883; padding:6px 6px; vertical-align:top; }
+  .status-DONE { color: var(--ok); font-weight:600; }
+  .status-OPEN, .status-IN_PROGRESS { color: var(--warn); }
+  .status-BLOCKED, .status-CANCELLED { color: var(--bad); }
+  button { border:1px solid #8886; background:transparent; border-radius:8px; padding:5px 11px; cursor:pointer; font-size:.85rem; }
+  .banner { border:1px solid var(--bad); color: var(--bad); border-radius:10px; padding:8px 12px; margin-bottom:12px; display:none; }
+  .empty { opacity:.65; font-size:.85rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI R&amp;D Lab v0.4 — 관제센터</h1>
+  <span class="muted" id="meta">불러오는 중…</span>
+  <span style="flex:1"></span>
+  <button id="refreshBtn" type="button">지금 새로고침</button>
+</header>
+
+<div class="banner" id="banner"></div>
+<div class="chips" id="chips"></div>
+<div class="muted" id="pollerLine">30초마다 시트를 자동 새로고침합니다.</div>
+
+<h2>AI 요원 <span class="muted">(자동 호출 가능 vs 큐 등록만 구분)</span></h2>
+<div id="agents" class="empty">불러오는 중…</div>
+
+<h2>승인 대기</h2>
+<div id="approvals" class="empty">불러오는 중…</div>
+
+<h2>업무 (TASK)</h2>
+<div id="tasks" class="empty">불러오는 중…</div>
+
+<h2>응답 타임라인 (MESSAGES)</h2>
+<div id="timeline" class="empty">불러오는 중…</div>
+
+<script>
+const REFRESH_MS = 30000;
+let timer = null;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function fmtEpoch(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? String(value) : d.toLocaleTimeString('ko-KR', {hour12:false});
+}
+
+function dispatchClass(mode) {
+  if (mode === 'AUTO') return 'pill auto';
+  if (mode === 'QUEUE_ONLY') return 'pill queue';
+  return 'pill off';
+}
+
+function render(data) {
+  const loaded = !!data.loaded;
+  document.getElementById('meta').textContent =
+    `agent=${data.agent_id} · v${data.version} · 기준시각 ${data.generated_at || ''}`;
+
+  const chips = document.getElementById('chips');
+  chips.replaceChildren();
+  const s = data.summary || {};
+  [['AI', s.agents], ['업무(완료/전체)', `${s.tasks_done ?? 0}/${s.tasks ?? 0}`],
+   ['메시지', s.messages], ['승인 대기', s.pending_approvals]].forEach(([label, value]) => {
+    chips.appendChild(el('span', 'chip', `${label} ${value ?? 0}`));
+  });
+
+  const banner = document.getElementById('banner');
+  const poller = data.poller || {};
+  if (!loaded) {
+    banner.style.display = 'block';
+    banner.textContent = '시트를 아직 불러오지 못했습니다. ' + (poller.last_error || '잠시 후 다시 시도합니다.');
+  } else if (poller.last_error) {
+    banner.style.display = 'block';
+    banner.textContent = '마지막 새로고침 오류: ' + poller.last_error + (poller.backoff_active ? ' (백오프 대기 중)' : '');
+  } else {
+    banner.style.display = 'none';
+  }
+  document.getElementById('pollerLine').textContent =
+    `마지막 성공 ${fmtEpoch(poller.last_success_at)} · 다음 자동 새로고침 ${fmtEpoch(poller.next_refresh_at)} · ` +
+    `주기 ${poller.interval_seconds ?? 30}s` + (poller.backoff_active ? ' · 429 백오프 적용 중' : '');
+
+  // Agents
+  const agentsBox = document.getElementById('agents');
+  agentsBox.replaceChildren();
+  (data.agents || []).forEach(agent => {
+    const card = el('div', 'card');
+    const row = el('div', 'row');
+    row.appendChild(el('strong', null, agent.display_name || agent.agent_id));
+    row.appendChild(el('span', 'muted', agent.agent_id));
+    row.appendChild(el('span', dispatchClass(agent.dispatch_mode), agent.dispatch_label || agent.dispatch_mode));
+    row.appendChild(el('span', 'muted', `연결: ${agent.connection_type || '—'} · 검증 ${agent.last_verified_at || '—'}`));
+    card.appendChild(row);
+    if (agent.role) card.appendChild(el('div', 'muted', agent.role));
+    if (agent.capabilities) card.appendChild(el('div', 'muted', `기능: ${agent.capabilities}`));
+    if (agent.notes) card.appendChild(el('div', 'muted', `비고: ${agent.notes}`));
+    agentsBox.appendChild(card);
+  });
+  if (!(data.agents || []).length) agentsBox.appendChild(el('div', 'empty', '등록된 AI가 없습니다.'));
+
+  // Approvals
+  const approvalsBox = document.getElementById('approvals');
+  approvalsBox.replaceChildren();
+  (data.pending_approvals || []).forEach(item => {
+    const card = el('div', 'card');
+    const row = el('div', 'row');
+    row.appendChild(el('strong', null, item.id));
+    row.appendChild(el('span', 'pill queue', item.kind));
+    row.appendChild(el('span', 'muted', `${item.created_at} · research=${item.research_id}`));
+    card.appendChild(row);
+    card.appendChild(el('div', null, item.summary));
+    approvalsBox.appendChild(card);
+  });
+  if (!(data.pending_approvals || []).length) approvalsBox.appendChild(el('div', 'empty', '승인 대기 항목이 없습니다.'));
+
+  // Tasks
+  const tasksBox = document.getElementById('tasks');
+  tasksBox.replaceChildren();
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const hrow = document.createElement('tr');
+  ['ID', '상태', '보낸이 → 대상', '도달 방식', '우선순위', '내용'].forEach(h => hrow.appendChild(el('th', null, h)));
+  thead.appendChild(hrow); table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  [...(data.tasks || [])].reverse().forEach(task => {
+    const tr = document.createElement('tr');
+    tr.appendChild(el('td', null, task.task_id));
+    tr.appendChild(el('td', 'status-' + String(task.status || '').toUpperCase(), task.status));
+    tr.appendChild(el('td', null, `${task.from_ai} → ${task.to_ai}`));
+    const tdMode = el('td');
+    tdMode.appendChild(el('span', dispatchClass(task.target_dispatch_mode), task.target_dispatch_label || '—'));
+    tr.appendChild(tdMode);
+    tr.appendChild(el('td', null, task.priority));
+    tr.appendChild(el('td', null, task.instruction));
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  tasksBox.appendChild(table);
+
+  // Timeline
+  const timelineBox = document.getElementById('timeline');
+  timelineBox.replaceChildren();
+  [...(data.messages || [])].reverse().forEach(message => {
+    const card = el('div', 'card msg');
+    const row = el('div', 'row meta');
+    row.appendChild(el('strong', null, `${message.sender_id} → ${message.target_id}`));
+    row.appendChild(el('span', null, message.msg_type));
+    if (message.round_count > 0) row.appendChild(el('span', 'pill queue', `round ${message.round_count}/3`));
+    row.appendChild(el('span', null, `${message.created_at} · ${message.research_id} · ${message.msg_id}`));
+    card.appendChild(row);
+    card.appendChild(el('div', 'content', message.content));
+    timelineBox.appendChild(card);
+  });
+  if (!(data.messages || []).length) timelineBox.appendChild(el('div', 'empty', '메시지가 없습니다.'));
+}
+
+async function load() {
+  if (timer) clearTimeout(timer);
+  try {
+    const response = await fetch('/api/state', {cache: 'no-store'});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    render(await response.json());
+  } catch (error) {
+    const banner = document.getElementById('banner');
+    banner.style.display = 'block';
+    banner.textContent = '상태를 불러오지 못했습니다: ' + error.message;
+  } finally {
+    timer = setTimeout(load, REFRESH_MS);
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', async () => {
+  try { await fetch('/api/refresh', {method: 'POST'}); } catch (e) {}
+  load();
+});
+
+load();
+</script>
+</body>
+</html>
