@@ -227,11 +227,16 @@ README_WINDOWS.md      Windows 설치·운영 안내
 
 ### 8.6 사용자 최소 업데이트
 
+**주의 — `git pull` 만으로는 설치된 워커가 바뀌지 않는다.** `run_worker.cmd` 는
+`%LOCALAPPDATA%\AiLabWorker` 안에 복사된 `worker/`·`lab/` 패키지를 실행하므로, 설치 스크립트를
+한 번 더 실행해 코드를 갱신해야 한다(설치 스크립트는 기존 `config.json` 을 덮어쓰지 않는다).
+
 ```powershell
 cd <저장소 폴더>
-git pull                     # 이 수정(커밋 해시는 REPORT 참고)
+git pull                                                       # 이 수정(커밋 해시는 REPORT 참고)
+powershell -ExecutionPolicy Bypass -File scripts\install_worker.ps1   # worker/·lab/ 갱신, config.json 유지
 cd $env:LOCALAPPDATA\AiLabWorker
-.\run_worker.cmd --status    # 네트워크 없음. "api_style_resolved": "exec" 확인
+.\run_worker.cmd --status                                      # 네트워크 없음. "api_style_resolved": "exec" 확인
 ```
 
 `config.json` 은 그대로 둔다(`queue_url` = `/exec` URL, `auth_mode: "body"`).

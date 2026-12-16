@@ -47,6 +47,20 @@ cd $env:LOCALAPPDATA\AiLabWorker
 .\run_worker.cmd            # 상시 실행 (30초 주기 outbound 폴링)
 ```
 
+## 코드 업데이트 (수정 반영)
+
+`run_worker.cmd` 는 `%LOCALAPPDATA%\AiLabWorker` 로 **복사된** `worker/`·`lab/` 를 실행한다.
+저장소에서 `git pull` 만 하면 설치본은 그대로이므로, 설치 스크립트를 한 번 더 실행해 갱신한다
+(기존 `config.json` 은 보존된다).
+
+```powershell
+cd <저장소 폴더>
+git pull
+powershell -ExecutionPolicy Bypass -File scripts\install_worker.ps1
+cd $env:LOCALAPPDATA\AiLabWorker
+.\run_worker.cmd --status
+```
+
 ## 운영·긴급 정지
 
 - **긴급 정지**: `%LOCALAPPDATA%\AiLabWorker\STOP` 파일을 만들거나 `.\run_worker.cmd --stop`.
