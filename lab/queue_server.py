@@ -17,7 +17,11 @@ security properties the guidelines require:
   work that is already running,
 * checkpoint / handoff routes (``/checkpoint``, ``/handoff``,
   ``/handoff/accept``, ``/handoff/cancel``) are shared with the Apps Script
-  bridge v1.2 and Pickle-2's worker.
+  worker bridge v1.3 and Pickle-2's worker.
+* tokens are accepted only from an ``Authorization: Bearer`` header or a POST
+  JSON body ``worker_token``; a URL query ``worker_token`` is rejected, and
+  ``POST /tasks`` works like ``GET /tasks`` for clients (``auth_mode="body"``)
+  that cannot send headers (GPT-DEV-034).
 
 Binding is loopback only. The real 0-cost HTTPS endpoint is the user's own
 deployed Apps Script web app (or another separately approved free server);
@@ -292,7 +296,11 @@ class TokenRegistry:
             raise ValueError(f"unknown required scope: {required_scope}")
         token = (presented or "").strip()
         if not token:
-            raise AuthError("TOKEN_MISSING", "작업자 토큰이 없습니다 (Authorization: Bearer <token>)", 401)
+            raise AuthError(
+                "TOKEN_MISSING",
+                "작업자 토큰이 없습니다 (Authorization: Bearer <token> 또는 POST JSON 본문의 worker_token)",
+                401,
+            )
         if len(token) < 24:
             raise AuthError("TOKEN_INVALID", "작업자 토큰 형식이 올바르지 않습니다", 401)
         digest = sha256_hex(token)
@@ -1025,8 +1033,9 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def _authorize(self, scope: str, worker_id: str = "", presented: str = "") -> TokenRecord:
-        """Bearer header first; a body/query ``worker_token`` is accepted for the Apps Script
-        bridge, which cannot read request headers (same short-lived token, hash-verified)."""
+        """Bearer header first; a POST JSON body ``worker_token`` is also accepted (the Apps
+        Script bridge cannot read request headers — same short-lived token, hash-verified).
+        URL query tokens are never accepted: callers must not pass a query value here."""
         token = (presented or "").strip()
         if not token:
             header = self.headers.get("Authorization") or ""
@@ -1035,7 +1044,7 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         if not token:
             raise AuthError(
                 "TOKEN_MISSING",
-                "Authorization: Bearer <token> 헤더 또는 본문 worker_token 이 필요합니다",
+                "Authorization: Bearer <token> 헤더 또는 POST JSON 본문의 worker_token 이 필요합니다 (URL 쿼리 토큰 불허)",
                 401,
             )
         return self.registry.verify(token, scope, worker_id=worker_id)
@@ -1058,10 +1067,15 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "service": SERVICE, "version": SERVER_VERSION})
         if path == "/tasks":
             def run() -> dict:
+                if "worker_token" in query:
+                    # v1.3 (GPT-DEV-034): 토큰을 URL 쿼리로 받지 않는다 (로그·Referer 로 새는 것 방지).
+                    raise AuthError(
+                        "TOKEN_MISSING",
+                        "URL 쿼리의 worker_token 은 허용되지 않습니다 — Authorization: Bearer 헤더 또는 POST /tasks 본문(JSON)의 worker_token 을 사용하세요",
+                        401,
+                    )
                 worker_id = (query.get("worker_id") or [""])[0]
-                token = self._authorize(
-                    SCOPE_POLL, worker_id=worker_id, presented=(query.get("worker_token") or [""])[0]
-                )
+                token = self._authorize(SCOPE_POLL, worker_id=worker_id)
                 limit = (query.get("limit") or ["1"])[0]
                 agent_id = (query.get("agent_id") or [token.agent_id])[0]
                 return self.store.lease_tasks(worker_id, limit=limit, agent_id=agent_id)
@@ -1077,6 +1091,7 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         routes = {
+            "/tasks": SCOPE_POLL,
             "/lease": SCOPE_POLL,
             "/heartbeat": SCOPE_POLL,
             "/checkpoint": SCOPE_POLL,
@@ -1093,12 +1108,14 @@ class QueueRequestHandler(BaseHTTPRequestHandler):
         def run() -> dict:
             body = self._body()
             worker_id = _text(body.get("worker_id"), "worker_id", max_len=32)
-            self._authorize(scope, worker_id=worker_id, presented=str(body.get("worker_token") or ""))
-            if path == "/lease":
+            # v1.3: POST 본문의 worker_token 만 받는다 (쿼리 토큰은 보지 않는다).
+            token = self._authorize(scope, worker_id=worker_id, presented=str(body.get("worker_token") or ""))
+            if path in ("/tasks", "/lease"):
+                agent_id = _text(body.get("agent_id"), "agent_id", max_len=32) or token.agent_id
                 return self.store.lease_tasks(
                     worker_id,
                     limit=body.get("limit", 1),
-                    agent_id=_text(body.get("agent_id"), "agent_id", max_len=32),
+                    agent_id=agent_id,
                 )
             if path == "/heartbeat":
                 return self.store.heartbeat(body)

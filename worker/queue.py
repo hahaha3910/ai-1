@@ -61,9 +61,14 @@ class HttpQueueTransport:
     """Outbound-only client for an authenticated queue endpoint.
 
     Endpoints (base_url + suffix):
-      GET  /tasks?worker_id=<id>&limit=<n>   → {"tasks": [...]}
-      POST /heartbeat                         → {"ok": true}
-      POST /results                           → {"ok": true}
+      auth_mode="header": GET  /tasks?worker_id=<id>&limit=<n>  + Authorization: Bearer <token>
+      auth_mode="body":   POST /tasks  {"worker_id": <id>, "limit": <n>, "worker_token": <token>}
+      POST /heartbeat   → {"ok": true}
+      POST /results     → {"ok": true}
+
+    In body mode the token travels only in the JSON body (never in the URL query and never
+    in the Authorization header). The Apps Script web app cannot read request headers, and
+    putting a token in a URL would leak it into logs.
     """
 
     AUTH_MODES = ("header", "body")
@@ -99,7 +104,8 @@ class HttpQueueTransport:
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         body = None if payload is None else dict(payload)
         if self.auth_mode == "body":
-            # Apps Script(웹앱)는 요청 헤더를 읽을 수 없어 토큰을 본문/쿼리로 보낸다.
+            # Apps Script(웹앱)는 요청 헤더를 읽을 수 없어 토큰을 JSON 본문으로만 보낸다.
+            # (URL 쿼리에는 절대 넣지 않는다 — 2026-12-16 GPT-DEV-034)
             if body is None:
                 body = {"worker_token": self.__token}
             else:
@@ -131,11 +137,13 @@ class HttpQueueTransport:
         return parsed
 
     def poll(self, worker_id: str, *, limit: int = 1) -> list[dict]:
-        params = {"worker_id": worker_id, "limit": max(1, int(limit))}
+        count = max(1, int(limit))
         if self.auth_mode == "body":
-            params["worker_token"] = self.__token
-        query = urllib.parse.urlencode(params)
-        response = self._request("GET", f"/tasks?{query}")
+            # POST /tasks — 토큰은 JSON 본문에만 (URL 쿼리·헤더 없음).
+            response = self._request("POST", "/tasks", {"worker_id": worker_id, "limit": count})
+        else:
+            query = urllib.parse.urlencode({"worker_id": worker_id, "limit": count})
+            response = self._request("GET", f"/tasks?{query}")
         tasks = response.get("tasks")
         if not isinstance(tasks, list):
             raise QueueError("queue response missing tasks list")

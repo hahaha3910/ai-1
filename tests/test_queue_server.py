@@ -188,8 +188,8 @@ class HealthAndAuthTests(QueueServerTestCase):
             registry.verify(raw, SCOPE_POLL)
         self.assertEqual(getattr(ctx.exception, "code", ""), "TOKEN_REVOKED")
 
-    def test_body_worker_token_accepted(self):
-        """Apps Script 브리지처럼 헤더를 못 쓰는 클라이언트는 본문/쿼리 토큰을 쓴다."""
+    def test_body_worker_token_accepted_on_post_only(self):
+        """Apps Script 브리지처럼 헤더를 못 쓰는 클라이언트는 POST JSON 본문 worker_token 만 쓴다."""
         self.store.enqueue(_task())
         status, payload = self.call(
             "POST", "/results",
@@ -197,10 +197,31 @@ class HealthAndAuthTests(QueueServerTestCase):
         )
         self.assertEqual(payload["code"], "LEASE_NOT_FOUND")  # 인증은 통과, lease 만 없음
         status, payload = self.call(
-            "GET", f"/tasks?worker_id=win-pc-01&limit=1&worker_token={self.poll_token}"
+            "POST", "/tasks",
+            {"worker_token": self.poll_token, "worker_id": "win-pc-01", "limit": 1},
         )
         self.assertEqual(status, 200)
         self.assertEqual(len(payload["tasks"]), 1)
+        self.assertEqual(payload["tasks"][0]["task_id"], "T-900")
+        self.assertNotIn(self.poll_token, json.dumps(payload))
+
+    def test_query_worker_token_rejected(self):
+        """v1.3: URL 쿼리 worker_token 은 수용하지 않는다 (TOKEN_MISSING 401)."""
+        self.store.enqueue(_task())
+        status, payload = self.call(
+            "GET", f"/tasks?worker_id=win-pc-01&limit=1&worker_token={self.poll_token}"
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["code"], "TOKEN_MISSING")
+        # Bearer 헤더가 함께 있어도 쿼리 토큰이 섞이면 거부 (토큰을 URL 에 두지 않는다)
+        status, payload = self.call(
+            "GET", f"/tasks?worker_id=win-pc-01&limit=1&worker_token={self.poll_token}", token=self.poll_token
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["code"], "TOKEN_MISSING")
+        # 아무 작업도 lease 되지 않았다
+        self.assertEqual(self.store.status()["counts"].get("queued"), 1)
+        self.assertEqual(self.store.status()["leases"], 0)
 
     def test_scope_denied_on_results(self):
         self.store.enqueue(_task())
@@ -699,6 +720,114 @@ class BodyAuthClientTests(QueueServerTestCase):
         outcome = worker.poll_once()
         self.assertTrue(outcome["ok"], outcome)
         self.assertEqual(self.store.task("T-900")["task"]["status"], "done")
+
+
+class BodyAuthScopeBindingTests(unittest.TestCase):
+    """v1.3 (GPT-DEV-034): 모든 작업자 경로에서 POST body 토큰 + scope + 만료 + worker_id 바인딩 검증."""
+
+    ROUTES = {
+        "/tasks": SCOPE_POLL,
+        "/lease": SCOPE_POLL,
+        "/heartbeat": SCOPE_POLL,
+        "/checkpoint": SCOPE_POLL,
+        "/results": SCOPE_REPORT,
+        "/handoff": SCOPE_REPORT,
+        "/handoff/accept": SCOPE_POLL,
+        "/handoff/cancel": SCOPE_REPORT,
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name)
+        self.clock = FakeClock()
+        self.store = QueueStore(self.state_dir, clock=self.clock)
+        self.poll_only = _raw_token()
+        self.report_only = _raw_token()
+        self.bound = _raw_token()
+        self.expired = _raw_token()
+        registry = TokenRegistry.from_data({"tokens": [
+            _entry(self.poll_only, scopes=(SCOPE_POLL,), token_id="wt-poll-only"),
+            _entry(self.report_only, scopes=(SCOPE_REPORT,), token_id="wt-report-only"),
+            _entry(self.bound, scopes=(SCOPE_POLL, SCOPE_REPORT), worker_id="win-pc-01", token_id="wt-bound"),
+            _entry(self.expired, scopes=(SCOPE_POLL, SCOPE_REPORT), ttl=-5, token_id="wt-expired"),
+        ]})
+        self.server = create_server(self.store, registry, port=0)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tmp.cleanup()
+
+    def post(self, path: str, body: dict, *, token: str | None = None, query: str = ""):
+        url = f"http://127.0.0.1:{self.port}{path}{query}"
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        if token is not None:
+            request.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                raw = response.read().decode("utf-8")
+                return response.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8")
+            return exc.code, (json.loads(raw) if raw else {})
+
+    def _payload(self, token: str, **extra):
+        body = {"worker_token": token, "worker_id": "win-pc-01", "task_id": "T-900",
+                "lease_id": "ls_missing", "handoff_id": "ho_missing"}
+        body.update(extra)
+        return body
+
+    def test_every_route_enforces_scope_on_body_token(self):
+        for path, scope in self.ROUTES.items():
+            wrong = self.report_only if scope == SCOPE_POLL else self.poll_only
+            status, payload = self.post(path, self._payload(wrong))
+            self.assertEqual(status, 403, (path, payload))
+            self.assertEqual(payload["code"], "SCOPE_DENIED", (path, payload))
+            # 맞는 scope 토큰이면 인증을 통과한다 (이후 검증 오류 또는 성공)
+            right = self.poll_only if scope == SCOPE_POLL else self.report_only
+            status, payload = self.post(path, self._payload(right))
+            self.assertNotIn(payload.get("code"), ("SCOPE_DENIED", "TOKEN_MISSING", "TOKEN_UNKNOWN", "TOKEN_EXPIRED"), (path, payload))
+
+    def test_every_route_enforces_worker_id_binding_and_expiry(self):
+        for path in self.ROUTES:
+            status, payload = self.post(path, self._payload(self.bound, worker_id="win-pc-99"))
+            self.assertEqual(status, 403, (path, payload))
+            self.assertEqual(payload["code"], "WORKER_ID_MISMATCH", (path, payload))
+            status, payload = self.post(path, self._payload(self.expired))
+            self.assertEqual(status, 401, (path, payload))
+            self.assertEqual(payload["code"], "TOKEN_EXPIRED", (path, payload))
+
+    def test_post_tasks_body_token_full_cycle(self):
+        self.store.enqueue(_task("T-900"))
+        status, payload = self.post("/tasks", {"worker_token": self.bound, "worker_id": "win-pc-01", "limit": 1})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(payload["tasks"]), 1)
+        task = payload["tasks"][0]
+        self.assertEqual(task["task_id"], "T-900")
+        status, done = self.post("/results", {
+            "worker_token": self.bound, "worker_id": "win-pc-01", "task_id": task["task_id"],
+            "lease_id": task["lease_id"], "fencing_token": task["fencing_token"], "attempt": 1, "status": "OK",
+            "result": {"mean": 2.0},
+        })
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["status"], "DONE")
+        self.assertNotIn(self.bound, json.dumps(payload) + json.dumps(done))
+
+    def test_query_token_is_ignored_on_post(self):
+        self.store.enqueue(_task())
+        status, payload = self.post(
+            "/tasks", {"worker_id": "win-pc-01", "limit": 1}, query=f"?worker_token={self.poll_only}"
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["code"], "TOKEN_MISSING")
+        self.assertEqual(self.store.status()["leases"], 0)
 
 
 class BindingAndBindingTests(unittest.TestCase):

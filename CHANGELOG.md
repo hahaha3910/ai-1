@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.1
+- POST-body-only authentication (GPT-DEV-034):
+  - `bridge/Code.gs` (v1.3.0, public-safe copy) + `bridge/README.md` deployment procedure:
+    `doGet` returns only `{"ok":true,"service":"ai-lab-worker-bridge","note":"use POST body"}`
+    (no auth, no data); all worker routes (`tasks`, `lease`, `heartbeat`, `checkpoint`,
+    `results`, `handoff`, `handoff/accept`, `handoff/cancel`) accept `POST` + JSON body
+    `worker_token` only (query `worker_token` → `WORKER_TOKEN_IN_QUERY`), validating
+    `expires_at`, scope and `worker_id` binding on every path; the hardcoded spreadsheet id
+    was removed (property `LAB_SPREADSHEET_ID` only, fail-closed).
+  - `worker/queue.py`: `auth_mode="body"` now polls with `POST /tasks` and sends the token
+    only in the JSON body — never in the URL query or headers (`header` mode keeps
+    `GET /tasks` + `Authorization: Bearer`).
+  - `lab/queue_server.py`: URL query `worker_token` is rejected (`TOKEN_MISSING` 401),
+    `POST /tasks` is supported like `GET /tasks`, and only the header or POST JSON body
+    token is verified.
+  - Tests: 236 unit tests (57 queue server incl. body-token scope/binding/expiry per route,
+    31 worker, 6 bridge static checks), `tests.test_security` 0 findings; Apps Script mock
+    bridge tests 52/52, OpenAPI 0 failures.
+
 ## 0.6.0
 - Authenticated worker queue server (`lab/queue_server.py`): SHA-256 hashed bearer
   tokens with `expires_at` + least-privilege scopes (`worker:poll`, `worker:report`),

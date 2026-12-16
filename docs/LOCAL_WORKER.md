@@ -100,9 +100,10 @@
 워커가 실제로 작업을 받는 경로는 두 가지이고, 프로토콜·토큰 규칙은 하나다.
 자세한 스키마·상태·재시도 규칙은 `docs/WORKER_QUEUE.md` 참고.
 
-1. **무료 HTTPS (PC 밖에서도 닿음)** — 사용자가 직접 배포한 Apps Script 웹앱 v1.2(`work/ai-lab-bridge/Code.gs`)의
-   `/exec` URL 을 `config.json` 의 `queue_url` 에 넣는다. Apps Script 는 헤더를 읽을 수 없으므로 토큰은
-   본문(`worker_token`)으로 전달되고, 서버는 해시·만료·scope 만 갖는다.
+1. **무료 HTTPS (PC 밖에서도 닿음)** — 사용자가 직접 배포한 Apps Script 웹앱 v1.3(`bridge/Code.gs`)의
+   `/exec` URL 을 `config.json` 의 `queue_url` 에 넣는다(`auth_mode: "body"`). Apps Script 는 헤더를 읽을 수 없으므로
+   토큰은 **POST JSON 본문(`worker_token`)으로만** 보내고 URL 쿼리에는 넣지 않는다(브리지·큐 서버 모두 쿼리 토큰을 거부).
+   서버는 해시·만료·scope 만 갖는다. GET 은 비비밀 상태만 반환한다.
 2. **로컬 검증 (loopback 전용)** — `python -m lab.queue_server --tokens-file <레지스트리>` 로 127.0.0.1 에만 띄운다.
    공개 포트는 열지 않으며, `0.0.0.0` 바인딩은 코드가 거부한다.
 

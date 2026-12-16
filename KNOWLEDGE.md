@@ -4,7 +4,7 @@
 
 ## 1. 재현 테스트 (신규 AI 온보딩용, 약 6초)
 ```bash
-python3 -m unittest discover -s tests          # 225 tests OK
+python3 -m unittest discover -s tests          # 236 tests OK
 python3 -m unittest tests.test_security -v     # 비밀 스캔 0건
 python3 scripts/benchmark_v05.py               # 최적화 전후 JSON 출력
 ```
@@ -33,6 +33,10 @@ python3 scripts/benchmark_v05.py               # 최적화 전후 JSON 출력
   - 동일 `dedup_key` 완료 후 재전송은 상태를 바꾸지 않고 이전 결과를 `DUPLICATE` 로 반환.
   - Apps Script 는 요청 헤더를 읽을 수 없어 토큰을 본문(`worker_token`)으로 받고,
     `Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token, Utilities.Charset.UTF_8)` 로 서버측 해시 검증.
+  - v0.6.1 (GPT-DEV-034): 토큰을 URL 쿼리로 보내지 않는다. `auth_mode="body"` 클라이언트는 `POST /tasks` JSON 본문에만
+    토큰을 넣고, 큐 서버는 쿼리 `worker_token` 을 401 `TOKEN_MISSING` 으로 거부하며 `POST /tasks` 를 지원한다.
+    `bridge/Code.gs` v1.3 은 `doGet` 에서 비비밀 상태만 반환하고 하드코딩 시트 ID 를 제거해
+    `LAB_SPREADSHEET_ID` 스크립트 속성만 읽는다(없으면 fail-closed).
   - 스크립트 속성 값은 9KB 한도 → lease/완료/인계 맵을 각각 상한(완료 60·인계 20·체크포인트 20)으로 정리.
   - 토큰 발급 스크립트는 원문을 출력하지 않고 Windows `setx` 로만 환경변수에 넣으며, 레지스트리(해시)는
     저장소 밖 경로에 0600 으로 쓴다(저장소 안 경로는 거부).

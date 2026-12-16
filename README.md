@@ -116,10 +116,11 @@ lab/
 worker/                Windows local worker MVP (guard, queue, local_worker, handoff, config.example.json)
   handoff.py           Pickle-1 ↔ Pickle-2 lease/checkpoint handoff
 scripts/               install_worker.ps1 (non-admin), benchmark_v05.py
-docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMIZATION.md
+docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMIZATION.md, WORKER_QUEUE.md
+bridge/                Apps Script Worker Bridge v1.3.0 (Code.gs, README.md) — secrets only in Script Properties
 .github/workflows/ci.yml  GitHub Actions CI (secret scan + unittest)
 README_WINDOWS.md      minimum one-time Windows install steps
-tests/                 unittest suite (225 tests in v0.6)
+tests/                 unittest suite (236 tests in v0.6.1)
 ```
 
 ## Security notes

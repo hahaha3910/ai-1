@@ -5,15 +5,15 @@
 
 | 서버 | 실제 주소 | 언제 쓰나 | 인증 전달 |
 | --- | --- | --- | --- |
-| Apps Script 브리지 v1.2 (`work/ai-lab-bridge/Code.gs`) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 JSON 본문의 `worker_token` 필드로 보낸다 |
-| 로컬 큐 서버 (`lab/queue_server.py`) | `127.0.0.1` 의 loopback 포트(실행 시 출력) | PC 안에서 프로토콜·lease·fencing·STOP 을 그대로 검증할 때 | `Authorization: Bearer <token>` |
+| Apps Script 브리지 v1.3 ([`bridge/Code.gs`](../bridge/Code.gs)) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 **POST JSON 본문의 `worker_token` 필드로만** 받는다. GET 은 비비밀 상태만 반환 |
+| 로컬 큐 서버 (`lab/queue_server.py`) | `127.0.0.1` 의 loopback 포트(실행 시 출력) | PC 안에서 프로토콜·lease·fencing·STOP 을 그대로 검증할 때 | `Authorization: Bearer <token>` 또는 POST JSON 본문 `worker_token` (쿼리 토큰 불허) |
 
 ### 클라이언트 설정 (`worker/config.example.json`)
 
 | 서버 | `auth_mode` | 토큰 전달 |
 | --- | --- | --- |
-| 로컬 큐 서버 | `"header"` (기본) | `Authorization: Bearer <token>` |
-| Apps Script `/exec` | `"body"` | 본문/쿼리의 `worker_token` (헤더를 읽을 수 없음) |
+| 로컬 큐 서버 | `"header"` (기본) | `GET /tasks` + `Authorization: Bearer <token>` |
+| Apps Script `/exec` | `"body"` | `POST /tasks`(그리고 모든 POST 경로) **JSON 본문의 `worker_token`만** — URL 쿼리·Authorization 헤더에 토큰을 넣지 않는다 |
 
 - `queue_url` 은 비워 두고, 사용자가 배포한 주소를 직접 넣는다(예시 도메인 없음).
 - `auth_mode` 는 환경변수 `AI_LAB_WORKER_AUTH_MODE` 로도 덮어쓸 수 있다.
@@ -69,15 +69,23 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 | 메서드·경로 | scope | 요청 | 응답 |
 | --- | --- | --- | --- |
 | `GET /health` | 없음 | — | `{ok, service, version}` (데이터 없음) |
-| `GET /tasks?worker_id=&limit=` | poll | — | `{ok, stop, tasks:[...], leases:[...]}` (`tasks`·`leases` 는 같은 내용) |
-| `POST /lease` | poll | `{worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 |
+| `GET /tasks?worker_id=&limit=` | poll | — (Bearer 헤더만) | `{ok, stop, tasks:[...], leases:[...]}` — 쿼리 `worker_token` 이 있으면 401 `TOKEN_MISSING` |
+| `POST /tasks` | poll | `{worker_token, worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 (`auth_mode="body"` 클라이언트가 쓴다) |
+| `POST /lease` | poll | `{worker_token, worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 |
 | `POST /heartbeat` | poll | `{worker_id, lease_id 또는 task_id, fencing_token?}` | `{ok, stop, lease_expires_at}` |
 | `POST /checkpoint` | poll | `{worker_id, lease_id, checkpoint:{progress, remaining, files, test_status}}` | `{ok, checkpoint_seq}` |
 | `POST /results` | report | `{worker_id, task_id, lease_id?, fencing_token?, attempt, status, result, error?, phase?, seq?, release?, defer_seconds?, dedup_key?}` | `{ok, status, task_status, attempt}` |
 | `POST /handoff` | report | `{worker_id, lease_id 또는 task_id, to_worker_id?, reason?, checkpoint}` | `{ok, handoff_id, task_status:"handoff_pending"}` |
 | `POST /handoff/accept` | poll | `{worker_id, handoff_id}` | `{ok, lease_id, fencing_token, task}` |
 | `POST /handoff/cancel` | report | `{worker_id, handoff_id}` | `{ok, task_status:"queued"}` |
-| `GET /status` | report | — | `{ok, stop, counts, leases, tokens:[메타데이터]}` |
+| `GET /status` | report | — (Bearer 헤더만) | `{ok, stop, counts, leases, tokens:[메타데이터]}` |
+
+- **인증 규칙(v1.3, GPT-DEV-034)**: 큐 서버는 `Authorization: Bearer` 헤더 또는 POST JSON 본문의
+  `worker_token` 만 검증한다. **URL 쿼리 `?worker_token=` 은 거부**한다. 모든 경로에서 토큰의
+  `expires_at`·scope·`worker_id` 바인딩을 검증한다.
+- **Apps Script 브리지(v1.3)**: `doGet` 은 어떤 인증도 받지 않고 비비밀 상태
+  `{"ok":true,"service":"ai-lab-worker-bridge","note":"use POST body"}` 만 반환한다. 모든 작업자 경로는
+  `POST` + JSON 본문 `worker_token` 전용이고 쿼리 `worker_token` 은 `WORKER_TOKEN_IN_QUERY` 로 거부한다.
 
 작업 항목(`task`)은 `task_id`, `task_type`, `payload`, `dedup_key`, `attempt`, `lease_id`,
 `fencing_token`, `lease_expires_at` 를 담는다. `payload` 는 화이트리스트 작업
@@ -112,8 +120,9 @@ python scripts\issue_worker_token.py --scope worker:poll --scope worker:report -
 ## 5. 검증 (실제 연결 전)
 
 ```
-python3 -m unittest tests.test_queue_server -v      # 52 tests
+python3 -m unittest tests.test_queue_server -v      # 57 tests
 python3 -m unittest tests.test_issue_worker_token -v
+python3 -m unittest tests.test_bridge_repo -v       # bridge/Code.gs 정적 검사 6 tests
 ```
 
 로컬 큐 서버를 사람 손으로 확인할 때:

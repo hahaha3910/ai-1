@@ -1,6 +1,6 @@
 # HANDOVER — AI R&D Lab (hahaha3910/ai-1)
 
-버전: v0.6.0 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031 반영, 032)
+버전: v0.6.1 · 최종 갱신: 2026-12-16 · 작성: Pickle-1 (GPT-DEV-011~028, 031, 032, 034 반영)
 비용: 투자금 0원 · 유료 API 0원 · 비밀키/시트 ID/개인정보 없음
 
 ## 1. 목표와 범위
@@ -9,7 +9,9 @@
 - v0.5: GitHub Actions CI(템플릿 포함), 체크포인트/롤백, 영속 dedup 원장, 작업 승인 게이트,
   리소스 최적화 벤치마크, 실시간 이벤트 호출 검토, Windows 로컬 워커 MVP, 피클 1↔2 체크포인트 인계.
 - v0.6: 인증 큐 서버(해시 단기 토큰·lease·fencing·dedup·attempt·STOP), 토큰 발급 스크립트,
-  오류 대응 상시 지침(GPT-DEV-031), Apps Script 브리지 v1.2 작업자 라우트.
+  오류 대응 상시 지침(GPT-DEV-031), Apps Script 브리지 작업자 라우트.
+- v0.6.1(GPT-DEV-034): POST body 전용 인증 — Apps Script 브리지 v1.3을 `bridge/Code.gs`(비밀 제외)로
+  저장소에 반영, GET 비비밀 상태만·쿼리 토큰 거부·`POST /tasks`·`LAB_SPREADSHEET_ID` 속성 전용.
 
 ## 2. 역할
 - Pickle-1: 코드 개발·격리 테스트·문서·시트 기록.
@@ -18,12 +20,12 @@
 
 ## 3. 환경과 실행법
 ```bash
-python3 -m unittest discover -s tests         # 225 tests PASS
+python3 -m unittest discover -s tests         # 236 tests PASS
 python3 app.py --demo                          # 로컬 데모 서버(127.0.0.1:8787)
 python3 scripts/benchmark_v05.py               # 전후 최적화 지표 JSON
 python3 -m worker.local_worker --help          # Windows 로컬 워커 CLI
 python3 -m lab.queue_server --help             # 인증 큐 서버(loopback 전용)
-python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.2 모의 실행 46 tests
+python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.3 모의 실행 52 tests
 ```
 - Windows 설치: `README_WINDOWS.md` (비관리자, 외부 다운로드 0).
 - CI: `ci/github-actions-ci.yml` 템플릿을 `.github/workflows/ci.yml`로 복사해 활성화.
@@ -53,9 +55,9 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.2 모의 실행 46
 
 ## 8. 테스트 증거
 - `work/ai-1-v0.5-test-results.txt`: 156/156 PASS (기존 85 + 신규 71), 비밀 스캔 0건.
-- v0.6: `python3 -m unittest discover -s tests` 225/225 PASS (156 + `tests/test_queue_server.py` 52 +
-  `tests/test_issue_worker_token.py` 15), `tests/test_security.py` 비밀 스캔 0건.
-  브리지: `test_bridge.py` 46/46 PASS(기존 37 + 작업자 큐 9), `test_openapi.py` 0 failures.
+- v0.6: `python3 -m unittest discover -s tests` 236/236 PASS (156 + `tests/test_queue_server.py` 57 +
+  `tests/test_issue_worker_token.py` 15 + `tests/test_bridge_repo.py` 6 + 기타), `tests/test_security.py` 비밀 스캔 0건.
+  브리지: `test_bridge.py` 52/52 PASS(작업자 큐 15 포함), `test_openapi.py` 0 failures.
 - CI: run 49747828898 (headSha 6ed3c9a) success — secret scan + unittest, GitHub Actions 실측.
 - `work/ai-1-v0.5-metrics.json`: 최적화 전후 지표(호출 36→3, 토큰 추정 29,639→184, 품질 동일 1.0, 비용 0원).
 
@@ -66,8 +68,10 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.2 모의 실행 46
 - 전달 번들/패치: `work/ai-1-v0.5.bundle`, `work/ai-1-v0.5.patch`
 
 ## 10. 미해결과 다음 작업
-1. 사용자 최소 1회: Apps Script v1.2 배포 → 토큰 발급(`scripts/issue_worker_token.py`) → `config.json`의
-   `queue_url` 에 본인 `/exec` URL 입력 → `run_worker.cmd --status` 확인. 실제 연결 전 `--once` 금지.
+1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.3 붙여넣기 → 스크립트 속성
+   `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 설정 → 웹앱 배포 → 토큰 발급(`scripts/issue_worker_token.py`) →
+   `config.json`의 `queue_url` 에 본인 `/exec` URL, `auth_mode: "body"` 입력 → `run_worker.cmd --status` 확인.
+   실제 연결 전 `--once` 금지.
 2. `.github/workflows/ci.yml` 활성화 — 사용자가 직접 커밋(6ed3c9a)으로 완료, CI run 49747828898 success.
 3. 피클 2와 확장 경로(`/lease`,`/checkpoint`,`/handoff`,`/handoff/accept`,`/handoff/cancel`)·선택 필드 합의 반영 완료.
 4. 실제 PC에서 FFmpeg/GPU/양자화 모델 벤치마크(별도 승인).

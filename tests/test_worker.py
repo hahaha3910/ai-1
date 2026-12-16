@@ -482,7 +482,7 @@ class QueueTransportTests(WorkerTestBase):
         self.assertEqual(sent[1]["attempt"], 2)
 
     def test_body_auth_mode_for_apps_script(self):
-        """Apps Script 웹앱은 헤더를 읽을 수 없으므로 토큰을 본문/쿼리로 보낸다."""
+        """Apps Script 웹앱은 헤더를 읽을 수 없으므로 auth_mode=body 는 토큰을 POST JSON 본문에만 보낸다."""
         captured = []
 
         class FakeResponse:
@@ -511,12 +511,34 @@ class QueueTransportTests(WorkerTestBase):
         transport.poll("win-pc-01", limit=1)
         transport.heartbeat("win-pc-01", {"status": "IDLE"})
         transport.submit("win-pc-01", {"task_id": "T-1", "attempt": 2})
-        self.assertIsNone(captured[0]["auth"], "body 모드에서는 Authorization 헤더를 보내지 않는다")
-        self.assertIn("worker_token=tok-body", captured[0]["url"])
+        # poll 은 POST /tasks 이고, 토큰은 URL 쿼리가 아니라 본문에만 있다
+        self.assertEqual(captured[0]["method"], "POST")
+        self.assertTrue(captured[0]["url"].endswith("/tasks"), captured[0]["url"])
+        self.assertNotIn("tok-body", captured[0]["url"])
+        self.assertNotIn("worker_token", captured[0]["url"])
+        self.assertEqual(captured[0]["body"]["worker_token"], "tok-body")
+        self.assertEqual(captured[0]["body"]["worker_id"], "win-pc-01")
+        self.assertEqual(captured[0]["body"]["limit"], 1)
+        for item in captured:
+            self.assertIsNone(item["auth"], "body 모드에서는 Authorization 헤더를 보내지 않는다")
+            self.assertNotIn("tok-body", item["url"])
+        self.assertEqual(captured[1]["method"], "POST")
         self.assertEqual(captured[1]["body"]["worker_token"], "tok-body")
         self.assertEqual(captured[2]["body"]["worker_token"], "tok-body")
         self.assertEqual(captured[2]["body"]["attempt"], 2)
         self.assertNotIn("tok-body", repr(transport))
+
+        # header 모드는 기존대로 GET /tasks + Authorization: Bearer (쿼리 토큰 없음)
+        captured.clear()
+        header_transport = HttpQueueTransport("https://queue.example/api", "tok-header", opener=opener)
+        header_transport.poll("win-pc-01", limit=2)
+        self.assertEqual(captured[0]["method"], "GET")
+        self.assertIn("worker_id=win-pc-01", captured[0]["url"])
+        self.assertIn("limit=2", captured[0]["url"])
+        self.assertNotIn("worker_token", captured[0]["url"])
+        self.assertNotIn("tok-header", captured[0]["url"])
+        self.assertEqual(captured[0]["auth"], "Bearer tok-header")
+        self.assertIsNone(captured[0]["body"])
 
     def test_auth_mode_config_validation(self):
         config = WorkerConfig(work_dir=str(self.work_dir), auth_mode="body")
