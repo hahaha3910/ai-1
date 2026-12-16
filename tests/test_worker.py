@@ -645,6 +645,57 @@ class Hardening037WorkerTests(WorkerTestBase):
         self.assertNotIn("wl_lease_1", json.dumps(sent))
 
 
+class Hardening038WorkerTests(WorkerTestBase):
+    """GPT-DEV-038: delta 봉투에도 status·lease_id·fencing_token 을 최상위로 유지한다."""
+
+    def _leased_task(self, **overrides):
+        task = {
+            "task_id": "T-038", "task_type": "safe_compute",
+            "payload": {"op": "sum", "numbers": [4, 5]},
+            "dedup_key": "task-038-dedup", "attempt": 1,
+            "lease_id": "wl_lease_038", "fencing_token": 21,
+        }
+        task.update(overrides)
+        return task
+
+    def test_full_result_always_has_status(self):
+        result = self.worker.process_task(self._leased_task())
+        self.assertEqual(result["status"], "OK")
+        self.worker.submit_result(result, "task-038-dedup")
+        sent = self.transport.results[-1]
+        self.assertEqual(sent["status"], "OK")
+        self.assertEqual(sent["lease_id"], "wl_lease_038")
+        self.assertEqual(sent["fencing_token"], 21)
+
+    def test_delta_envelope_carries_top_level_status_lease_and_fencing(self):
+        task = self._leased_task()
+        first = self.worker.process_task(task)
+        self.worker.submit_result(first, "task-038-dedup")
+        second = self.worker.process_task(task)
+        self.assertEqual(second["status"], "CACHED")
+        self.worker.submit_result(second, "task-038-dedup")
+        envelope = self.transport.results[-1]
+        self.assertTrue(envelope["partial"])
+        # 서버는 status 를 필수로 검증한다 — delta 봉투에도 최상위 status 가 있어야 한다
+        self.assertEqual(envelope["status"], "CACHED")
+        self.assertEqual(envelope["lease_id"], "wl_lease_038")
+        self.assertEqual(envelope["fencing_token"], 21)
+        self.assertEqual(envelope["dedup_key"], "task-038-dedup")
+        self.assertEqual(envelope["worker_id"], "win-pc-01")
+        self.assertEqual(envelope["agent_id"], "pickle-1")
+
+    def test_cached_result_delta_keeps_status_after_lease_change(self):
+        first = self.worker.process_task(self._leased_task())
+        self.worker.submit_result(first, "task-038-dedup")
+        retry = self.worker.process_task(self._leased_task(attempt=2, lease_id="wl_lease_039", fencing_token=22))
+        self.assertEqual(retry["status"], "CACHED")
+        self.worker.submit_result(retry, "task-038-dedup")
+        envelope = self.transport.results[-1]
+        self.assertEqual(envelope["status"], "CACHED")
+        self.assertEqual(envelope["lease_id"], "wl_lease_039")
+        self.assertEqual(envelope["fencing_token"], 22)
+
+
 class RemoteTrial036Tests(WorkerTestBase):
     """GPT-DEV-036: single safe_compute trial (mean [1,2,6] = 3.0) with the bridge task shape."""
 

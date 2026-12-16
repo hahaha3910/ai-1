@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.5
+- MUSE1-RP-001 P0 #2~#4 보강 + STOP fail-closed + 24시간 자동 운영 모듈 (GPT-DEV-038).
+  실제 배포 변경·STOP 해제·시험 행 등록·PC 실행·토큰 재발급·스케줄러 등록은 하지 않았다.
+  - **[P0 #2] 워커 작업 투입 권한 분리**: TASK append 에서 `task_type ∈ ALLOWED_TASKS`
+    (`status_check`/`sandbox_test_file`/`safe_compute`)이면 공용 `LAB_API_KEY`(`caller_ai null`)는
+    `WORKER_ENQUEUE_FORBIDDEN`. AI 신원 고정 키(`LAB_API_KEY_CHATGPT`/`LAB_API_KEY_PICKLE`) 또는 신규
+    생산자 키 `LAB_ENQUEUE_API_KEY` 만 허용한다. 일반 R&D TASK(`RESEARCH`/`BUG_FIX`/`SECURITY_HARDENING` 등)
+    투입은 그대로 호환된다.
+  - **[P0 #2] TASK 변조 차단**: TASK `update_row` 는 신원 고정 키만(`CALLER_IDENTITY_REQUIRED`),
+    `to_ai`·`task_type`·`instruction`·`target_worker_id` 는 값이 달라지면 `TASK_CORE_FIELD_IMMUTABLE`.
+  - **[P0 #3] handoff 보안**: accept 는 STOP(`WORKER_STOPPED`), 종료 TASK(`WORKER_TASK_TERMINAL`),
+    활성 lease(`WORKER_ACTIVE_LEASE_EXISTS`), 만료(`HANDOFF_TTL_SECONDS`=600초, `WORKER_HANDOFF_EXPIRED`),
+    `to_worker_id` 불일치(`WORKER_TARGET_MISMATCH`), attempt 상한 초과(`WORKER_ATTEMPT_EXCEEDED`)를 거부한다.
+    cancel 은 발신/수신 worker 또는 해당 agent 만 가능(`WORKER_HANDOFF_FORBIDDEN`).
+  - **[P0 #4] 완료 무결성**: `results` 의 `status` 필수(`STATUS_REQUIRED`, 허용 목록 외 `INVALID_STATUS`),
+    `lease.task_id` 교차 검증(`LEASE_TASK_MISMATCH`), 서버 도출 `dedup_key` 강제(`DEDUP_KEY_MISMATCH`),
+    `delta` 봉투도 `status`·`lease_id`·`fencing_token` 필수, `DUPLICATE` 는 동일 task 의 terminal 성공일 때만
+    (`DUPLICATE_NOT_TERMINAL`). `worker/local_worker.py` 는 delta 에도 최상위 `status` 를 넣는다.
+  - **[P1] STOP fail-closed**: `LAB_WORKER_STOP` 이 명시적 `FALSE` 일 때만 가동. 미설정·빈 값·오타는 정지.
+  - **24시간 자동 운영 모듈(비실행)**: `worker/autostart.py`(비관리자 per-user Task Scheduler XML +
+    5분 watchdog + 단일 인스턴스 lock + 상한 재시작·circuit open), `scripts/register_autostart.ps1`
+    (`-DryRun`/`-Install`/`-Remove`), `worker/backup.py` + `scripts/backup_state.py`(스냅샷·해시 검증·
+    손상 자동 복원·fail-closed STOP), `scripts/rotate_worker_token.py`(`--check-expiry` exit 0/3,
+    `--rotate` + `setx` 로만 원문 전달).
+  - `bridge/Code.gs` **v1.4.1** (byte-identical to `work/ai-lab-bridge/Code.gs`), queue server **0.6.5**,
+    OpenAPI **1.4.1**.
+  - Docs: `docs/SECURITY_HARDENING_038.md`(전→후 표, 오류 코드, 마이그레이션·롤백),
+    `docs/AUTOSTART_24H.md`(24시간 시나리오와 남은 수동 단계), `bridge/README.md`, `HANDOVER.md`,
+    `GUIDELINES.md`, `README.md`, `README_WINDOWS.md`.
+  - Tests: **321 unittest PASS** (271 + 50: backup 11, autostart 11, rotate 8, queue-server P0#3/#4 13,
+    worker delta 3, bridge static 4), secret scan 0 findings; Apps Script mock bridge **64/64 PASS**
+    (59 + 5); OpenAPI 0 failures. 0 KRW.
+
 ## 0.6.4
 - Auth-gap fix and security hardening (GPT-DEV-037; follows RP-006 / GPT-DEV-036).
   No real deployment change, STOP release, trial-row registration or PC execution was done.

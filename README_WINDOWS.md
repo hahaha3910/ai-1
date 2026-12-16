@@ -65,7 +65,36 @@ cd $env:LOCALAPPDATA\AiLabWorker
 
 - **긴급 정지**: `%LOCALAPPDATA%\AiLabWorker\STOP` 파일을 만들거나 `.\run_worker.cmd --stop`.
   STOP이 있으면 워커는 새 작업을 실행하지 않고 heartbeat 상태를 `STOPPED`로 보낸다.
-- **재개**: `.\run_worker.cmd --resume` (또는 STOP 파일 삭제).
+- **재개**: `.\run_worker.cmd --resume` (또는 STOP 파일 삭제). 서버 쪽도 `LAB_WORKER_STOP` 을 **`FALSE`** 로
+  명시해야 가동된다(v1.4.1 fail-closed — 미설정/오타는 정지).
+
+### 24시간 자동 운영 (선택, 승인 후에만 실행)
+
+```powershell
+# 1) 아무것도 바꾸지 않는 확인 (Task Scheduler XML 생성·검증만)
+powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -DryRun
+
+# 2) 승인 후 등록 (비관리자 per-user, 로그온 + 5분 watchdog, 재시작 최대 5회/시간)
+powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -Install
+
+# 3) 상태 백업·손상 복구 (6시간마다 권장)
+python scripts\backup_state.py --snapshot --keep 10
+python scripts\backup_state.py --check          # exit 3 = 손상
+python scripts\backup_state.py --recover        # 최신 정상 스냅샷 복원, 실패 시 STOP
+
+# 4) 토큰 만료 점검·회전 (exit 0 = 정상, 3 = 회전 필요)
+python scripts\rotate_worker_token.py --check-expiry --warn-hours 24
+python scripts\rotate_worker_token.py --rotate --worker-id win-pc-01 --agent-id pickle-1 --ttl-hours 12 --set-env --print-gas-json
+
+# 5) 제거
+powershell -ExecutionPolicy Bypass -File scripts\register_autostart.ps1 -Remove
+```
+
+- `register_autostart.ps1` 는 관리자 권한·서비스·포트·다운로드를 쓰지 않는다. `schtasks /Create` 는 `-Install`
+  을 줬을 때만 실행되고, `worker/autostart.py` 가 만든 XML 을 검증한 뒤에만 호출한다.
+- 재시작 한도를 넘으면 supervisor 가 `STOP` 파일을 써서 스스로 멈춘다(무한 재시작 금지).
+- 자세한 시나리오와 남은 수동 단계: `docs/AUTOSTART_24H.md`.
+
 - **로그**: `%LOCALAPPDATA%\AiLabWorker\logs\worker.jsonl` (토큰 없음, 1MB 초과 시 `.1`로 순환).
 - **자원 가드**: C: 여유 40GB 미만, 다운로드 후 40GB 미만, RAM 88% 이상이면 작업을 거부한다.
   GPU 작업은 동시 1개, 작업 슬롯도 동시 1개다.

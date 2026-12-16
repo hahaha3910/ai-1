@@ -67,7 +67,7 @@
 - 무한 재시도: 재시도는 최대 2회 + backoff. 같은 오류를 같은 방법으로 반복하지 않는다.
 - 실패 은폐: 성공으로 표시하거나 검증하지 않은 결과를 완료로 쓰지 않는다.
 
-## 7. 작업자 토큰 (GPT-DEV-032, v0.6.4 보강 GPT-DEV-037)
+## 7. 작업자 토큰 (GPT-DEV-032, v0.6.4 보강 GPT-DEV-037, v0.6.5 보강 GPT-DEV-038)
 - 로컬 작업자 인증은 **최소권한 단기 토큰**만 쓴다. 토큰 원문은 사용자 PC의 환경변수
   `AI_LAB_WORKER_TOKEN` 에만 두고, 서버(큐 서버·Apps Script)에는 **SHA-256 해시·만료·권한**만 둔다.
 - scope 는 `worker:poll`(작업 받기·heartbeat·checkpoint·handoff 수락)과
@@ -83,3 +83,23 @@
   (누락 `LEASE_REQUIRED`, 누락·불일치·오래된 값 `WORKER_FENCING_MISMATCH` / 큐 서버 409 `FENCING_MISMATCH`).
   완료 후 같은 lease·fencing 재전송은 `DUPLICATE` 로 응답하며 TASK 행·완료 원장을 덮어쓰지 않는다.
 - 마이그레이션·롤백 절차: `docs/SECURITY_HARDENING_037.md` §4·§5. 배포·토큰 재발급은 사용자 승인 후에만 한다.
+
+### 7.1 v0.6.5 (GPT-DEV-038 / MUSE1-RP-001) 추가 규칙
+- **워커 작업 투입은 승인된 신원으로만**: 공용 `LAB_API_KEY` 로는 `status_check`/`sandbox_test_file`/`safe_compute`
+  TASK 를 투입할 수 없다(`WORKER_ENQUEUE_FORBIDDEN`). AI 신원 고정 키 또는 `LAB_ENQUEUE_API_KEY` 를 쓴다.
+  일반 R&D TASK 투입은 기존 호출 방식을 그대로 쓴다.
+- **TASK 는 승인 후 불변**: `to_ai`·`task_type`·`instruction`·`target_worker_id` 는 생성 후 바꾸지 않는다
+  (`TASK_CORE_FIELD_IMMUTABLE`). 바꿀 일이 있으면 `CANCELLED` 로 닫고 새 TASK 를 만든다. TASK 수정 자체가
+  신원 고정 키를 요구한다(`CALLER_IDENTITY_REQUIRED`).
+- **결과 보고는 완전한 봉투로**: `results` 에 `status` 는 필수이며(`STATUS_REQUIRED`) 허용 목록 밖 값은 거부된다.
+  `delta` 만 보내더라도 `status`·`lease_id`·`fencing_token` 이 함께 있어야 한다.
+- **handoff 는 새 배포와 같다**: STOP 중에는 인수할 수 없고(`WORKER_STOPPED`), 만료(600초)·종료 TASK·활성 lease·
+  attempt 상한 초과는 모두 거부한다. 취소는 발신/수신 worker 또는 해당 agent 만 할 수 있다.
+- **STOP 은 fail-closed**: `LAB_WORKER_STOP` 이 정확히 `FALSE` 일 때만 가동한다. 값을 지우거나 오타를 내면 정지다.
+- **토큰 만료·회전은 정기 루틴**: `scripts/rotate_worker_token.py --check-expiry`(exit 3 = 회전 필요) →
+  `--rotate --worker-id … --agent-id … --set-env --print-gas-json` → 나온 해시를 `LAB_WORKER_TOKENS` 에 반영.
+  원문 토큰은 `setx` 로만 전달하며 화면·시트·커밋에 남기지 않는다.
+- **상태 손상 시 멈춘다**: 자동 운영 중 `queue_state.json`/`handoff.json` 파싱 실패는
+  `scripts/backup_state.py` 로 최신 정상 스냅샷 복원을 시도하고, 실패하면 STOP 파일을 남기고 정지한다
+  (`--fail-closed` 는 처음부터 복원하지 않고 정지). 손상된 상태로 계속 돌지 않는다.
+- **24시간 운영 문서**: `docs/AUTOSTART_24H.md`(자동 시작·watchdog·재시작 상한·백업·토큰 회전 시나리오).

@@ -4,12 +4,27 @@
 연결하는 **Google Apps Script 웹앱 코드**다. 이 저장소의 `bridge/Code.gs`가 검토·배포용 원본이며,
 시트 ID·API 키·작업자 토큰 같은 비밀 값은 **전부 스크립트 속성(Script Properties)에만** 둔다.
 
-- 버전: **1.4.0** (GPT-DEV-037 — 토큰 필수 바인딩·대상 PC 제한·lease/fencing 필수·재전송 멱등성)
+- 버전: **1.4.1** (GPT-DEV-038 — 워커 투입 권한 분리·handoff 보안·완료 무결성·STOP fail-closed)
 - 비용: 투자금 0원 · 유료 API 0원 (Apps Script·Google Sheets 무료 범위)
 - 공개 포트 없음: 이 웹앱은 사용자가 직접 배포한 `/exec` URL 하나만 쓴다.
-- 마이그레이션·롤백: `docs/SECURITY_HARDENING_037.md`
+- 마이그레이션·롤백: `docs/SECURITY_HARDENING_037.md`, `docs/SECURITY_HARDENING_038.md`
 
 ## 1. 이 버전에서 바뀐 점
+
+### v1.4.1 (GPT-DEV-038 / MUSE1-RP-001) — P0 #2~#4 + STOP fail-closed
+
+| 항목 | v1.4.0 | v1.4.1 |
+| --- | --- | --- |
+| 공용 키의 워커 작업 투입 | 가능 | **불가** — `task_type` 이 `status_check`/`sandbox_test_file`/`safe_compute` 이면 공용 `LAB_API_KEY` 는 `WORKER_ENQUEUE_FORBIDDEN`. AI 신원 고정 키(`LAB_API_KEY_CHATGPT`/`LAB_API_KEY_PICKLE`) 또는 생산자 키 `LAB_ENQUEUE_API_KEY` 만 허용. 일반 R&D TASK(`RESEARCH`, `BUG_FIX` 등)는 그대로 |
+| TASK 행 수정 | 공용 키도 가능 | **신원 고정 키만**(`CALLER_IDENTITY_REQUIRED`). `to_ai`·`task_type`·`instruction`·`target_worker_id` 는 변경 불가(`TASK_CORE_FIELD_IMMUTABLE`) |
+| `handoff/accept` | STOP·종료 여부 미확인 | STOP 이면 `WORKER_STOPPED`, 종료 TASK `WORKER_TASK_TERMINAL`, 활성 lease `WORKER_ACTIVE_LEASE_EXISTS`, 만료(`HANDOFF_TTL_SECONDS` 600초) `WORKER_HANDOFF_EXPIRED`, `to_worker_id` 불일치 `WORKER_TARGET_MISMATCH`, attempt 상한 초과 `WORKER_ATTEMPT_EXCEEDED` |
+| `handoff/cancel` | 누구나 취소 | 발신/수신 `worker_id` 또는 해당 `agent_id` 만(`WORKER_HANDOFF_FORBIDDEN`) |
+| `results`(complete) `status` | 미지정 시 `OK` | **필수**(`STATUS_REQUIRED`), 허용 목록 외 `INVALID_STATUS` |
+| `lease.task_id` 불일치 | `null` 로 조용히 처리 | `LEASE_TASK_MISMATCH` 로 거부 |
+| `dedup_key` | 클라이언트 값 우선 | 서버 도출값만 — 불일치 `DEDUP_KEY_MISMATCH` |
+| `delta` 봉투 | 검증 없음 | `status`·`lease_id`·`fencing_token` 함께 있지 않으면 거부 |
+| `DUPLICATE` | 조건 완화 | 동일 `task_id` 의 terminal 성공 완료일 때만(`DUPLICATE_NOT_TERMINAL`) |
+| `LAB_WORKER_STOP` | `TRUE` 일 때만 정지 | **명시적 `FALSE` 일 때만 가동** — 미설정·빈 값·오타는 모두 정지(fail-closed) |
 
 ### v1.4.0 (GPT-DEV-037) — 인증 갭 수정·보안 강화
 
@@ -72,8 +87,9 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 | `LAB_API_KEY` | **필수** | 임의의 긴 공용 키 | 일반 브리지 작업(`read`/`info`/`append`/`update_row`/`promote_to_knowledge`)의 `api_key` |
 | `LAB_API_KEY_CHATGPT` | 선택 | ChatGPT 전용 키 | 있으면 `caller_ai`가 ChatGPT로 고정된다 |
 | `LAB_API_KEY_PICKLE` | 선택 | Pickle 전용 키 | 있으면 `caller_ai`가 Pickle로 고정된다 |
+| `LAB_ENQUEUE_API_KEY` | 선택(v1.4.1) | 워커 작업 투입 전용 생산자 키 | 이 키로 투입한 요청만 공용 키 없이 워커 실행 `task_type` 을 TASK 로 추가할 수 있다(신원 고정 없음) |
 | `LAB_WORKER_TOKENS` | 작업자 큐 사용 시 필수 | 해시 레지스트리 JSON | `python scripts/issue_worker_token.py --print-gas-json` 출력값(원문 토큰 없음, SHA-256 해시·만료·scope·바인딩만) |
-| `LAB_WORKER_STOP` | 선택 | `TRUE` / `FALSE` | `TRUE`면 새 작업 배포를 멈춘다(이미 받은 작업의 결과 보고는 허용). 편집기 함수 `setWorkerStop(true/false)`로도 바꿀 수 있다 |
+| `LAB_WORKER_STOP` | **사실상 필수** | `TRUE` / `FALSE` | **v1.4.1 fail-closed**: 정확히 `FALSE` 일 때만 가동한다. 미설정·빈 값·오타(`true`, `1`, `YES` 등)는 모두 정지로 간주한다. 이미 받은 작업의 결과 보고는 계속 받는다 |
 
 - `LAB_WORKER_TOKENS`에 `token`·`raw`·`secret` 같은 원문 필드가 하나라도 있으면 서버가 설정 오류로 거부한다(fail-closed).
 - 토큰 발급·폐기·회전은 저장소의 `scripts/issue_worker_token.py`를 쓴다. 원문 토큰은 화면에 출력되지 않고
@@ -89,7 +105,7 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 ### 2-4. 웹앱 배포 (사용자 승인 후)
 
 1. 편집기 오른쪽 위 **배포 > 새 배포** → 유형 **웹 앱**.
-2. 설명(예: `worker-bridge v1.4.0`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
+2. 설명(예: `worker-bridge v1.4.1`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
    (ChatGPT Action과 로컬 작업자가 로그인 없이 호출하려면 Anyone이어야 한다. URL은 공개될 수 있으므로
    위 시크릿 값 검증이 유일한 관문이다.)
 3. 배포 후 나오는 **웹 앱 URL(`.../exec`)** 을 복사해 본인 PC의 작업자 설정에만 넣는다.
@@ -116,7 +132,7 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 ### 2-6. ChatGPT Custom GPT Action (선택)
 
 GPT 편집기의 Actions 인증은 **None**으로 두고, 요청 본문(JSON)의 `api_key` 필드에 `LAB_API_KEY` 값을 넣도록
-Instructions에 적는다. 스키마는 작업 공간의 `work/ai-lab-bridge/openapi.yaml`(v1.4.0)을 쓴다.
+Instructions에 적는다. 스키마는 작업 공간의 `work/ai-lab-bridge/openapi.yaml`(v1.4.1)을 쓴다.
 
 ## 3. 확인 방법 (배포 없이 로컬에서)
 
@@ -147,6 +163,19 @@ python3 -m unittest tests.test_security -v
 | `LEASE_REQUIRED` | `lease_id` 없이 `heartbeat`/`checkpoint`/`results`/`handoff` 를 호출함 |
 | `WORKER_FENCING_MISMATCH` | `fencing_token` 누락·현재 lease 와 불일치·완료된 lease 와 다름(오래된 값) |
 | `WORKER_TARGET_MISMATCH` | TASK 에 `target_worker_id` 가 있는데 다른 worker 가 인수 시도 |
+| `WORKER_STOPPED` | `LAB_WORKER_STOP` 이 활성(가동 조건 아님)인데 `handoff/accept` 시도 (v1.4.1) |
+| `WORKER_TASK_TERMINAL` | 이미 DONE/CANCELLED/BLOCKED 인 TASK 를 인수 시도 |
+| `WORKER_ACTIVE_LEASE_EXISTS` | 활성 lease 가 남아 있거나 TASK 상태가 OPEN 이 아님 |
+| `WORKER_HANDOFF_EXPIRED` | handoff 유효시간(`HANDOFF_TTL_SECONDS` 600초) 경과 또는 만료 필드 없음 |
+| `WORKER_ATTEMPT_EXCEEDED` | attempt 상한(`MAX_ATTEMPTS`) 초과 |
+| `WORKER_HANDOFF_FORBIDDEN` | 발신/수신 worker·해당 agent 가 아닌 제3자의 취소 시도 |
+| `STATUS_REQUIRED` / `INVALID_STATUS` | `results` 에 `status` 가 없거나 허용 목록 밖 값 (v1.4.1) |
+| `LEASE_TASK_MISMATCH` | `lease_id` 가 요청 `task_id` 와 다른 작업의 lease |
+| `DEDUP_KEY_MISMATCH` | `dedup_key` 가 서버가 도출한 값과 다름 |
+| `DUPLICATE_NOT_TERMINAL` | 완료 원장의 상태가 terminal 성공이 아니어서 `DUPLICATE` 불가 |
+| `WORKER_ENQUEUE_FORBIDDEN` | 공용 키로 워커 실행 `task_type` 을 TASK 로 투입 시도 (v1.4.1) |
+| `CALLER_IDENTITY_REQUIRED` | 공용 키로 TASK 행을 수정 시도 (v1.4.1) |
+| `TASK_CORE_FIELD_IMMUTABLE` | `to_ai`·`task_type`·`instruction`·`target_worker_id` 변경 시도 (v1.4.1) |
 | `SERVER_NOT_CONFIGURED` | `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 등 필수 속성이 없음 |
 | `UNAUTHORIZED` | 일반 브리지 작업의 `api_key`가 없거나 틀림 |
 
@@ -157,3 +186,6 @@ python3 -m unittest tests.test_security -v
 - `GET`은 어떤 쿼리(`worker_token`, `api_key`)가 와도 데이터를 반환하지 않는다.
 - 토큰은 짧게 발급하고(`--ttl-hours`, 최대 168시간) 유출 의심 시 `--revoke`로 폐기한 뒤 새로 발급한다.
 - 긴급 정지: 스크립트 속성 `LAB_WORKER_STOP=TRUE` (또는 `setWorkerStop(true)`). 이미 받은 작업의 결과 보고는 계속 받는다.
+  **v1.4.1 부터는 `FALSE` 가 아닌 모든 값이 정지**이므로, 재개하려면 반드시 `FALSE` 를 명시해야 한다.
+- 워커 작업 투입은 공용 키가 아닌 AI 신원 고정 키 또는 `LAB_ENQUEUE_API_KEY` 로만 한다(v1.4.1).
+  공용 키만 있는 환경에서 워커 시험을 하려면 `LAB_ENQUEUE_API_KEY` 를 하나 추가하는 것이 가장 안전하다.

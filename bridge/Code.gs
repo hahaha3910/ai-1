@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- *  AI LAB BRIDGE — Google Apps Script 웹앱 (Code.gs)  v1.3.0
+ *  AI LAB BRIDGE — Google Apps Script 웹앱 (Code.gs)  v1.4.1
  *  공동 AI 연구소 (Pickle × ChatGPT) Google Sheets 브리지 (Worker Bridge)
  * ----------------------------------------------------------------------------
  *  구조
@@ -34,6 +34,25 @@
  *      쿼리 worker_token 은 WORKER_TOKEN_IN_QUERY 로 거부한다.
  *      모든 경로에서 expires_at · scope(worker:poll/worker:report) · worker_id 바인딩을 검증한다.
  *    - 스프레드시트 ID 는 코드에 하드코딩하지 않고 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
+ *
+ *  ★ v1.4.1 변경 — P0 #2~#4 보강·STOP fail-closed (GPT-DEV-038 / MUSE1-RP-001)
+ *    - [P0 #2] 일반 API 키의 워커 작업 투입 차단: TASK append 에서 task_type 이
+ *      ALLOWED_TASKS(status_check/sandbox_test_file/safe_compute)이면 공용 LAB_API_KEY
+ *      (caller_ai null)는 WORKER_ENQUEUE_FORBIDDEN 으로 거부한다. AI 신원 고정 키
+ *      (LAB_API_KEY_CHATGPT/PICKLE) 또는 별도 생산자 키 LAB_ENQUEUE_API_KEY 만 허용.
+ *      일반 R&D TASK(RESEARCH, BUG_FIX, SECURITY_HARDENING 등) 투입은 100% 호환 유지.
+ *    - [P0 #2] TASK update_row 는 신원 고정 키(caller_ai)만 허용(CALLER_IDENTITY_REQUIRED),
+ *      to_ai/task_type/instruction/target_worker_id 변경은 TASK_CORE_FIELD_IMMUTABLE 로 거부.
+ *    - [P0 #3] handoff/accept: STOP 시 WORKER_STOPPED, 종료 TASK 는 WORKER_TASK_TERMINAL,
+ *      활성 lease 존재 시 WORKER_ACTIVE_LEASE_EXISTS, 만료(WORKER_HANDOFF_EXPIRED),
+ *      to_worker_id 불일치 WORKER_TARGET_MISMATCH, attempt 상한 초과 WORKER_ATTEMPT_EXCEEDED.
+ *      handoff/cancel 은 발신/수신 worker 또는 발신 agent 만 허용(WORKER_HANDOFF_FORBIDDEN).
+ *    - [P0 #4] results(complete): status 필수(STATUS_REQUIRED)·허용 목록 외 INVALID_STATUS,
+ *      lease.task_id 교차 검증(LEASE_TASK_MISMATCH), 서버 도출 dedup_key 불일치
+ *      DEDUP_KEY_MISMATCH, delta 봉투도 status·lease_id·fencing_token 필수,
+ *      DUPLICATE 는 동일 task_id 의 terminal 완료 상태일 때만 반환.
+ *    - [P1] STOP fail-closed: LAB_WORKER_STOP 이 명시적으로 "FALSE" 일 때만 가동.
+ *      미설정·빈 값·오타는 모두 STOP=true 로 간주한다.
  *
  *  ★ v1.4.0 변경 — 인증 갭 수정·보안 강화 (GPT-DEV-037)
  *    - 작업자 토큰은 worker_id 와 agent_id 를 **둘 다 필수**로 바인딩한다.
@@ -78,7 +97,7 @@
  */
 
 const CONFIG = {
-  VERSION: '1.4.0',
+  VERSION: '1.4.1',
   SERVICE: 'ai-lab-worker-bridge',
 
   // 공동 AI 연구소 스프레드시트 ID 는 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
@@ -90,6 +109,7 @@ const CONFIG = {
     API_KEY: 'LAB_API_KEY',              // 필수 공용 키
     API_KEY_CHATGPT: 'LAB_API_KEY_CHATGPT', // 선택: ChatGPT 신원 고정 키
     API_KEY_PICKLE: 'LAB_API_KEY_PICKLE',   // 선택: Pickle 신원 고정 키
+    ENQUEUE_API_KEY: 'LAB_ENQUEUE_API_KEY',  // v1.4.1: 워커 작업 투입 전용 생산자 키(선택)
     SPREADSHEET_ID: 'LAB_SPREADSHEET_ID',    // 필수: 공동 연구소 시트 ID
     WORKER_TOKENS: 'LAB_WORKER_TOKENS',      // v1.2: 작업자 토큰 해시 레지스트리(JSON)
     WORKER_STOP: 'LAB_WORKER_STOP'           // v1.2: TRUE 면 작업 배포 중지
@@ -104,6 +124,10 @@ const CONFIG = {
     MAX_COMPLETE_BYTES: 64 * 1024,
     REQUIRE_FENCING: true,
     TOKEN_MIN_LENGTH: 24,
+    HANDOFF_TTL_SECONDS: 600,
+    SUCCESS_STATUSES: ['OK', 'CACHED', 'DONE', 'SUCCESS'],
+    RESULT_STATUSES: ['OK', 'CACHED', 'DONE', 'SUCCESS', 'ERROR', 'FAILED', 'REJECTED', 'DENIED',
+      'STOPPED', 'WAITING_BUDGET', 'DUPLICATE', 'RUNNING', 'PROGRESS'],
     KNOWN_SCOPES: ['worker:poll', 'worker:report'],
     LEASES_PROP: 'LAB_WORKER_LEASES',
     ATTEMPTS_PROP: 'LAB_WORKER_ATTEMPTS',
@@ -427,9 +451,15 @@ function authenticate_(params) {
     throw new AppError('UNAUTHORIZED', 'api_key 가 없습니다. POST 본문(JSON)의 api_key 필드에 인증키를 넣어 주세요. (Apps Script 는 Authorization 헤더를 읽을 수 없습니다)');
   }
   if (secureEquals_(presented, String(shared).trim())) {
-    return { caller_ai: null, key_type: 'shared' };
+    // v1.4.1 (P0 #2): 공용 키는 신원이 고정되지 않는다 — 워커 작업 투입/TASK 수정 불가
+    return { caller_ai: null, key_type: 'shared', enqueue_allowed: false };
   }
-  // 선택: AI 별 신원 고정 키
+  // v1.4.1 (P0 #2): 선택 — 워커 작업 투입 전용 생산자 키 (LAB_ENQUEUE_API_KEY)
+  const enqueueKey = props.getProperty(CONFIG.PROPS.ENQUEUE_API_KEY);
+  if (enqueueKey && secureEquals_(presented, String(enqueueKey).trim())) {
+    return { caller_ai: null, key_type: 'enqueue', enqueue_allowed: true };
+  }
+  // 선택: AI 별 신원 고정 키 (신원이 고정된 승인된 키 — 워커 작업 투입 허용)
   const aiKeys = [
     [CONFIG.PROPS.API_KEY_CHATGPT, 'ChatGPT'],
     [CONFIG.PROPS.API_KEY_PICKLE, 'Pickle']
@@ -437,7 +467,7 @@ function authenticate_(params) {
   for (let i = 0; i < aiKeys.length; i++) {
     const stored = props.getProperty(aiKeys[i][0]);
     if (stored && secureEquals_(presented, String(stored).trim())) {
-      return { caller_ai: aiKeys[i][1], key_type: 'ai' };
+      return { caller_ai: aiKeys[i][1], key_type: 'ai', enqueue_allowed: true };
     }
   }
   throw new AppError('UNAUTHORIZED', 'api_key 가 올바르지 않습니다.');
@@ -1226,6 +1256,16 @@ function prepareAppendRow_(sheetKey, data, ctx, sheet, headers) {
     if (!/^[A-Z0-9_]{2,40}$/.test(row.task_type)) {
       throw new AppError('INVALID_FIELD', 'task_type 은 영문 대문자/숫자/밑줄 2~40자여야 합니다. 예: VERIFY_RW, PROMOTE_TO_KNOWLEDGE. 받은 값: "' + row.task_type + '"');
     }
+    // v1.4.1 (GPT-DEV-038 / P0 #2): 워커 실행 작업 투입 권한 분리
+    //   공용 LAB_API_KEY(caller_ai null, key_type 'shared')로는 워커가 실제로 실행하는
+    //   task_type(ALLOWED_TASKS)을 투입할 수 없다. AI 신원 고정 키나 별도 LAB_ENQUEUE_API_KEY 만 허용.
+    //   일반 R&D TASK(RESEARCH, BUG_FIX, SECURITY_HARDENING 등) 투입은 그대로 호환된다.
+    if (CONFIG.WORKER.ALLOWED_TASKS.indexOf(low_(row.task_type)) >= 0) {
+      const enqueueAllowed = !!(ctx && (ctx.caller_ai || ctx.key_type === 'enqueue' || ctx.enqueue_allowed === true));
+      if (!enqueueAllowed) {
+        throw new AppError('WORKER_ENQUEUE_FORBIDDEN', '워커 실행 작업(' + CONFIG.WORKER.ALLOWED_TASKS.join(', ') + ')은 공용 LAB_API_KEY 로 투입할 수 없습니다. AI 신원 고정 키(LAB_API_KEY_CHATGPT / LAB_API_KEY_PICKLE) 또는 별도 생산자 키 LAB_ENQUEUE_API_KEY 로만 투입할 수 있습니다.', { task_type: row.task_type });
+      }
+    }
     row.instruction = requireString_(row.instruction, 'instruction');
     row.priority = str_(row.priority) ? upper_(row.priority) : 'MEDIUM';
     if (CONFIG.TASK_PRIORITIES.indexOf(row.priority) < 0) {
@@ -1457,6 +1497,12 @@ function actionUpdateRow_(params, ctx) {
   const headers = getHeaders_(sheet);
   validateDataKeys_(data, headers, sheetKey, 'update_row');
 
+  // v1.4.1 (GPT-DEV-038 / P0 #2): TASK 수정은 신원 고정 키(caller_ai)로만 허용
+  //   공용 LAB_API_KEY 는 actor_ai 를 임의로 주장할 수 있으므로 TASK 상태·결과 변경을 거부한다.
+  if (sheetKey === 'TASK' && !(ctx && ctx.caller_ai)) {
+    throw new AppError('CALLER_IDENTITY_REQUIRED', 'TASK 행 수정은 신원이 고정된 키(LAB_API_KEY_CHATGPT / LAB_API_KEY_PICKLE)로만 할 수 있습니다. 공용 LAB_API_KEY 로는 TASK 를 수정할 수 없습니다.');
+  }
+
   const clean = Object.assign({}, data);
 
   // KNOWLEDGE 보호
@@ -1563,6 +1609,17 @@ function actionUpdateRow_(params, ctx) {
         throw new AppError('INVALID_FIELD', 'target_worker_id 는 소문자/숫자/._- 2~32자여야 합니다. 받은 값: "' + str_(clean.target_worker_id) + '"');
       }
       clean.target_worker_id = targetWorker;
+    }
+    // v1.4.1 (P0 #2): 승인 후 payload 변조 차단 — 비상태 핵심 필드는 변경 불가
+    const coreFields = ['to_ai', 'task_type', 'instruction', 'target_worker_id'];
+    const coreChanged = coreFields.filter(function (f) {
+      if (!has_(clean, f)) return false;
+      const next = (f === 'task_type') ? upper_(clean[f]) : (f === 'to_ai' || f === 'target_worker_id') ? low_(clean[f]) : str_(clean[f]);
+      const cur = (f === 'task_type') ? upper_(current[f]) : (f === 'to_ai' || f === 'target_worker_id') ? low_(current[f]) : str_(current[f]);
+      return next !== cur;
+    });
+    if (coreChanged.length) {
+      throw new AppError('TASK_CORE_FIELD_IMMUTABLE', 'TASK 의 핵심 필드는 생성 후 변경할 수 없습니다: ' + coreChanged.join(', ') + '. 승인된 작업 내용(payload/대상)을 바꾸려면 기존 TASK 를 CANCELLED 로 닫고 새 TASK 를 투입하세요.', { immutable_fields: coreChanged });
     }
     const newStatus = has_(clean, 'status') ? upper_(clean.status) : '';
     if (has_(clean, 'status')) clean.status = newStatus;
@@ -1886,7 +1943,9 @@ function workerNextFence_() {
 }
 
 function workerStopActive_() {
-  return upper_(PropertiesService.getScriptProperties().getProperty(CONFIG.PROPS.WORKER_STOP)) === 'TRUE';
+  // v1.4.1 (GPT-DEV-038 / P1, fail-closed): LAB_WORKER_STOP 이 명시적으로 "FALSE" 일 때만 가동한다.
+  // 미설정/빈 값/오타("true", "1", "YES", undefined 등)는 모두 STOP=true 로 간주한다.
+  return upper_(PropertiesService.getScriptProperties().getProperty(CONFIG.PROPS.WORKER_STOP)) !== 'FALSE';
 }
 
 function requireWorkerId_(raw) {
@@ -2001,6 +2060,7 @@ function workerRequireLeaseId_(params) {
 }
 
 // v1.4.0: lease_id 로만 lease 를 찾는다 (task_id 만으로 찾는 우회 없음). 없으면 null.
+// v1.4.1 (P0 #4): lease_id 는 존재하지만 다른 task_id 와 짝지어졌으면 LEASE_TASK_MISMATCH 로 거부한다.
 function workerFindLease_(leases, leaseId, taskId) {
   const wanted = str_(leaseId);
   if (!wanted) {
@@ -2011,7 +2071,9 @@ function workerFindLease_(leases, leaseId, taskId) {
   for (let i = 0; i < keys.length; i++) {
     const lease = leases[keys[i]] || {};
     if (str_(lease.lease_id) !== wanted) continue;
-    if (tid && keys[i] !== tid) return null;
+    if (tid && keys[i] !== tid) {
+      throw new AppError('LEASE_TASK_MISMATCH', 'lease_id 가 요청 task_id 와 다른 작업의 lease 입니다.', { lease_task_id: keys[i] });
+    }
     return { task_id: keys[i], lease: lease };
   }
   return null;
@@ -2293,9 +2355,23 @@ function workerComplete_(params, auth) {
   if (!fencingRaw) throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 필요합니다 — poll(tasks/lease)이 발급한 값을 그대로 보내세요.', {});
   const fencingIn = Number(fencingRaw);
   if (!isFinite(fencingIn) || Math.floor(fencingIn) !== fencingIn) throw new AppError('INVALID_FIELD', 'fencing_token 은 정수여야 합니다.', {});
-  const statusRaw = upper_(params.status || 'OK') || 'OK';
+  // v1.4.1 (GPT-DEV-038 / P0 #4): status 필수 — 기본 "OK" 허용 금지, 허용 목록 외 값 거부
+  const statusRaw = upper_(params.status);
+  if (!statusRaw) {
+    throw new AppError('STATUS_REQUIRED', 'results(complete)에는 status 필드가 필수입니다(예: OK, ERROR, REJECTED, DENIED, STOPPED, WAITING_BUDGET).', {});
+  }
+  if (CONFIG.WORKER.RESULT_STATUSES.indexOf(statusRaw) < 0) {
+    throw new AppError('INVALID_STATUS', '알 수 없는 result status: "' + statusRaw + '". 허용 값: ' + CONFIG.WORKER.RESULT_STATUSES.join(', '), {});
+  }
   const phase = upper_(params.phase);
-  const result = (params.result && typeof params.result === 'object' && !Array.isArray(params.result)) ? params.result : {};
+  const hasDelta = params.delta !== undefined && params.delta !== null;
+  let deltaObj = null;
+  if (hasDelta) {
+    if (typeof params.delta !== 'object' || Array.isArray(params.delta)) throw new AppError('INVALID_FIELD', 'delta 는 JSON 객체여야 합니다.', {});
+    deltaObj = params.delta;
+  }
+  const baseResult = (params.result && typeof params.result === 'object' && !Array.isArray(params.result)) ? params.result : {};
+  const result = deltaObj ? Object.assign({}, baseResult, deltaObj) : baseResult;
   const errorText = str_(params.error).slice(0, 1000);
   let attemptIn = null;
   if (params.attempt !== undefined && params.attempt !== null && str_(params.attempt) !== '') {
@@ -2312,9 +2388,18 @@ function workerComplete_(params, auth) {
     const found = workerFindLease_(leases, leaseId, taskId);
     if (!found) {
       // v1.4.0: 완료 후 재전송 멱등 — 같은 task·lease·fencing·worker 일 때만 기존 완료를 돌려준다.
+      // v1.4.1 (P0 #4): DUPLICATE 는 동일 task_id 의 terminal 완료 상태일 때만 반환한다.
       const hit = workerFindDone_(done, taskId, leaseId);
       if (hit) {
         const rec = hit.record;
+        if (str_(rec.task_id) !== str_(taskId)) throw new AppError('DEDUP_KEY_MISMATCH', '완료 원장의 task_id 가 다릅니다.', {});
+        if (CONFIG.WORKER.SUCCESS_STATUSES.indexOf(upper_(rec.status)) < 0) {
+          throw new AppError('DUPLICATE_NOT_TERMINAL', '완료 원장에 terminal 성공 상태가 아닌 기록이 있어 DUPLICATE 로 응답할 수 없습니다.', {});
+        }
+        const doneParamDedup = str_(params.dedup_key);
+        if (doneParamDedup && str_(rec.dedup_key) && doneParamDedup !== str_(rec.dedup_key)) {
+          throw new AppError('DEDUP_KEY_MISMATCH', 'dedup_key 가 서버가 도출한 완료 dedup_key 와 다릅니다.', {});
+        }
         if (rec.worker_id && low_(rec.worker_id) !== workerId) throw new AppError('WORKER_LEASE_NOT_HELD', '이 작업은 다른 작업자가 완료했습니다.', {});
         if (rec.lease_id && str_(rec.lease_id) !== leaseId) throw new AppError('WORKER_FENCING_MISMATCH', 'lease_id 가 완료된 lease 와 다릅니다.', {});
         if (rec.fencing_token !== undefined && rec.fencing_token !== null && Number(rec.fencing_token) !== fencingIn) {
@@ -2335,12 +2420,26 @@ function workerComplete_(params, auth) {
     }
     const paramDedup = str_(params.dedup_key);
     const leaseDedup = str_(lease.dedup_key);
-    if (paramDedup && leaseDedup && paramDedup !== leaseDedup) {
-      throw new AppError('WORKER_DEDUP_MISMATCH', 'dedup_key 가 lease 의 dedup_key 와 다릅니다.', {});
+    // v1.4.1 (P0 #4): dedup_key 는 서버가 도출한 값만 쓴다 — 클라이언트 값이 다르면 DEDUP_KEY_MISMATCH
+    const dedupKey = leaseDedup || workerDedupKey_(tid, '', '');
+    if (paramDedup && paramDedup !== dedupKey) {
+      throw new AppError('DEDUP_KEY_MISMATCH', 'dedup_key 가 서버가 도출한 값과 다릅니다.', { expected_dedup_key: dedupKey });
     }
-    const dedupKey = leaseDedup || paramDedup || workerDedupKey_(tid, '', '');
     if (done[dedupKey]) {
-      return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: tid, dedup_key: dedupKey, lease_id: str_(done[dedupKey].lease_id) || leaseId, fencing_token: Number(done[dedupKey].fencing_token || fencing) };
+      const rec = done[dedupKey];
+      if (str_(rec.task_id) !== str_(tid)) {
+        throw new AppError('DEDUP_KEY_MISMATCH', '이 dedup_key 는 다른 task 의 완료 기록입니다.', {});
+      }
+      if (CONFIG.WORKER.SUCCESS_STATUSES.indexOf(upper_(rec.status)) < 0) {
+        throw new AppError('DUPLICATE_NOT_TERMINAL', '완료 원장의 상태가 terminal 성공이 아닙니다.', {});
+      }
+      if (str_(rec.lease_id) && str_(rec.lease_id) !== leaseId) {
+        throw new AppError('WORKER_FENCING_MISMATCH', 'lease_id 가 완료된 lease 와 다릅니다.', {});
+      }
+      if (Number(rec.fencing_token || 0) !== fencing) {
+        throw new AppError('WORKER_FENCING_MISMATCH', 'fencing_token 이 완료된 lease 와 다릅니다 (오래된 값).', {});
+      }
+      return { ok: true, status: 'DUPLICATE', duplicate: true, task_id: tid, dedup_key: dedupKey, lease_id: str_(rec.lease_id) || leaseId, fencing_token: Number(rec.fencing_token || fencing) };
     }
     if (params.seq !== undefined && params.seq !== null && str_(params.seq) !== '') {
       const seq = Number(params.seq);
@@ -2360,7 +2459,7 @@ function workerComplete_(params, auth) {
     const cOut = lookup.headers.indexOf('output_ref');
     if (cStatus < 0) throw new AppError('SHEET_NOT_READY', 'TASK 시트에 status 헤더가 없습니다.', {});
 
-    const success = ['OK', 'CACHED', 'DONE', 'SUCCESS'].indexOf(statusRaw) >= 0;
+    const success = CONFIG.WORKER.SUCCESS_STATUSES.indexOf(statusRaw) >= 0;
     delete leases[tid];
     if (success) {
       lookup.sheet.getRange(lookup.rowIndex, cStatus + 1).setValue('DONE');
@@ -2440,6 +2539,7 @@ function workerHandoff_(params, auth) {
       task_id: tid,
       lease_id: lease.lease_id,
       from_worker_id: workerId,
+      from_agent_id: low_(auth.agent_id),
       to_worker_id: toWorker,
       reason: reason,
       checkpoint: checkpoint,
@@ -2448,6 +2548,7 @@ function workerHandoff_(params, auth) {
       fencing_token: fencing,
       status: 'pending',
       created_at: nowKst_(),
+      expires_at_ms: now + CONFIG.WORKER.HANDOFF_TTL_SECONDS * 1000,
       accepted_by: '',
       accepted_at: ''
     };
@@ -2465,32 +2566,65 @@ function workerHandoff_(params, auth) {
     }
     saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
     saveWorkerPropMap_(CONFIG.WORKER.HANDOFFS_PROP, handoffs);
-    return { ok: true, handoff_id: handoffId, task_id: tid, task_status: 'handoff_pending', fencing_token: fencing };
+    return { ok: true, handoff_id: handoffId, task_id: tid, task_status: 'handoff_pending', fencing_token: fencing, handoff_expires_at: kstFromMs_(handoffs[handoffId].expires_at_ms) };
   });
 }
 
 function workerHandoffAccept_(params, auth) {
   const workerId = auth.worker_id;
   const handoffId = requireString_(params.handoff_id, 'handoff_id');
+  // v1.4.1 (GPT-DEV-038 / P0 #3): handoff accept 는 새 배포와 같다 — STOP 이면 즉시 거부(fail-closed)
+  if (workerStopActive_()) {
+    throw new AppError('WORKER_STOPPED', 'LAB_WORKER_STOP 이 활성화되어 handoff 를 인수할 수 없습니다.', {});
+  }
   return mutate_(function () {
     const now = Date.now();
     const handoffs = workerPropMap_(CONFIG.WORKER.HANDOFFS_PROP);
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
+    const attempts = workerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP);
     const record = handoffs[handoffId];
     if (!record) throw new AppError('WORKER_HANDOFF_NOT_FOUND', 'handoff 를 찾을 수 없습니다.', {});
     if (record.status === 'accepted') {
       if (low_(record.accepted_by) === workerId) {
         const existing = leases[record.task_id] || {};
-        return { ok: true, status: 'ALREADY_ACCEPTED', handoff_id: handoffId, lease_id: str_(existing.lease_id), fencing_token: Number(existing.fencing_token || 0) };
+        if (str_(existing.lease_id) && low_(existing.worker_id) === workerId && Number(existing.expires_at_ms || 0) > now) {
+          return { ok: true, status: 'ALREADY_ACCEPTED', handoff_id: handoffId, lease_id: str_(existing.lease_id), fencing_token: Number(existing.fencing_token || 0) };
+        }
       }
-      throw new AppError('WORKER_HANDOFF_NOT_PENDING', '이 handoff 는 다른 작업자가 이미 인수했습니다.', {});
+      throw new AppError('WORKER_HANDOFF_NOT_PENDING', '이 handoff 는 다른 작업자가 이미 인수했거나 유효한 lease 가 없습니다.', {});
     }
     if (record.status !== 'pending') throw new AppError('WORKER_HANDOFF_NOT_PENDING', 'handoff 상태가 pending 이 아닙니다.', {});
+    // v1.4.1 (P0 #3): 만료된 handoff 거부 — expires_at_ms 가 없는 구기록도 fail-closed 로 만료 취급
+    const expiresMs = Number(record.expires_at_ms || 0);
+    if (!expiresMs || expiresMs <= now) {
+      throw new AppError('WORKER_HANDOFF_EXPIRED', 'handoff 가 만료되었습니다 (유효시간 ' + CONFIG.WORKER.HANDOFF_TTL_SECONDS + '초). 발신 worker 가 다시 인계해야 합니다.', {});
+    }
     if (low_(record.to_worker_id) && low_(record.to_worker_id) !== workerId) {
-      throw new AppError('WORKER_HANDOFF_NOT_FOR_WORKER', '이 handoff 는 다른 작업자에게 지정되었습니다.', {});
+      throw new AppError('WORKER_TARGET_MISMATCH', '이 handoff 는 다른 작업자(to_worker_id)에게 지정되었습니다.', {});
+    }
+    // v1.4.1 (P0 #3): attempt 상한 초과 거부
+    const recAttempt = Number(record.attempt || 1) || 1;
+    const mapAttempt = Number(attempts[record.task_id] || 0) || 0;
+    const effAttempt = Math.max(recAttempt, mapAttempt);
+    if (effAttempt > CONFIG.WORKER.MAX_ATTEMPTS) {
+      throw new AppError('WORKER_ATTEMPT_EXCEEDED', 'attempt 상한(' + CONFIG.WORKER.MAX_ATTEMPTS + ')을 초과해 handoff 를 인수할 수 없습니다.', { max_attempts: CONFIG.WORKER.MAX_ATTEMPTS });
     }
     const lookup = workerTaskLookup_(record.task_id);
     if (!lookup) throw new AppError('ROW_NOT_FOUND', 'handoff 가 가리키는 TASK 행이 없습니다.', {});
+    // v1.4.1 (P0 #3): 종료된 TASK 는 인수 불가
+    const taskStatus = upper_(workerRowGet_(lookup, 'status'));
+    if (taskStatus === 'DONE' || taskStatus === 'CANCELLED' || taskStatus === 'BLOCKED') {
+      throw new AppError('WORKER_TASK_TERMINAL', '이미 종료된 TASK(' + taskStatus + ')는 handoff 를 인수할 수 없습니다.', { task_status: taskStatus });
+    }
+    // v1.4.1 (P0 #3): 활성 lease 가 남아 있으면 인수 불가 (기존 lease 덮어쓰기 금지)
+    const existingLease = leases[record.task_id];
+    if (existingLease && Number(existingLease.expires_at_ms || 0) > now) {
+      throw new AppError('WORKER_ACTIVE_LEASE_EXISTS', '이 TASK 에 활성 lease 가 남아 있어 handoff 를 인수할 수 없습니다.', {});
+    }
+    if (taskStatus !== 'OPEN') {
+      throw new AppError('WORKER_ACTIVE_LEASE_EXISTS', 'TASK 상태가 OPEN 이 아니어서 handoff 를 인수할 수 없습니다 (status=' + taskStatus + ').', { task_status: taskStatus });
+    }
+    if (existingLease) { delete leases[record.task_id]; }
     // v1.4.0: 대상 PC 제한 — target_worker_id 가 있으면 그 worker 만 인수할 수 있다
     const targetWorker = low_(workerRowGet_(lookup, 'target_worker_id'));
     if (targetWorker && targetWorker !== workerId) {
@@ -2503,7 +2637,7 @@ function workerHandoffAccept_(params, auth) {
       fencing_token: workerNextFence_(),
       acquired_at_ms: now,
       expires_at_ms: now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000,
-      attempt: Number(record.attempt || 1),
+      attempt: effAttempt,
       dedup_key: str_(record.dedup_key),
       seq: 0
     };
@@ -2513,6 +2647,7 @@ function workerHandoffAccept_(params, auth) {
     record.status = 'accepted';
     record.accepted_by = workerId;
     record.accepted_at = nowKst_();
+    record.accepted_agent_id = low_(auth.agent_id);
     saveWorkerPropMap_(CONFIG.WORKER.HANDOFFS_PROP, handoffs);
     saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
     return {
@@ -2535,6 +2670,15 @@ function workerHandoffCancel_(params, auth) {
     const record = handoffs[handoffId];
     if (!record) throw new AppError('WORKER_HANDOFF_NOT_FOUND', 'handoff 를 찾을 수 없습니다.', {});
     if (record.status !== 'pending') throw new AppError('WORKER_HANDOFF_NOT_PENDING', 'handoff 상태가 pending 이 아닙니다.', {});
+    // v1.4.1 (P0 #3): 발신/수신 worker 또는 해당 agent 만 취소 가능 (제3자 취소 거부)
+    const callerAgent = low_(auth.agent_id);
+    const isFromWorker = low_(record.from_worker_id) === workerId;
+    const isToWorker = !!low_(record.to_worker_id) && low_(record.to_worker_id) === workerId;
+    const isFromAgent = !!low_(record.from_agent_id) && low_(record.from_agent_id) === callerAgent;
+    const isToAgent = !!low_(record.to_agent_id) && low_(record.to_agent_id) === callerAgent;
+    if (!(isFromWorker || isToWorker || isFromAgent || isToAgent)) {
+      throw new AppError('WORKER_HANDOFF_FORBIDDEN', '이 handoff 를 취소할 권한이 없습니다 (발신/수신 worker 또는 해당 agent 만 취소할 수 있습니다).', {});
+    }
     record.status = 'cancelled';
     record.cancelled_by = workerId;
     record.cancelled_at = nowKst_();

@@ -642,6 +642,10 @@ class LocalWorker:
         envelope["worker_id"] = self.config.worker_id
         envelope["agent_id"] = self.config.agent_id
         envelope["attempt"] = _parse_attempt(envelope.get("attempt", result.get("attempt")))
+        # v0.6.5 (GPT-DEV-038 / P0 #4): delta 봉투에도 status 를 항상 최상위로 보낸다
+        # (서버는 results 의 status 를 필수로 검증하며 누락 시 STATUS_REQUIRED 로 거부한다).
+        if envelope.get("status") in (None, ""):
+            envelope["status"] = result.get("status", "")
         # v0.6.4 (GPT-DEV-037): delta 본문에서도 신원·lease·fencing·dedup_key 를 항상 유지한다
         for field in ("lease_id", "fencing_token", "dedup_key"):
             if result.get(field) not in (None, ""):

@@ -1,0 +1,362 @@
+"""Local state snapshot backup and corruption recovery (GPT-DEV-038).
+
+The 24-hour unattended operation goal needs the small local state files to
+survive a crash or a truncated write:
+
+* ``queue_state.json`` (``lab/queue_server.py`` state dir)
+* ``handoff.json`` (``worker/handoff.py`` store)
+* ``checkpoints/`` (``lab/checkpoints.py`` checkpoint JSON files)
+* ``logs/`` (worker JSONL logs — ``<state_dir>/logs`` and ``<worker_dir>/logs``)
+
+``snapshot()`` copies those files into ``<backup_dir>/snap-<UTC>/`` with a
+``manifest.json`` holding the SHA-256 and size of each file.  Snapshots are
+written atomically (temp folder then rename) and old snapshots are pruned
+(only our own ``snap-*`` folders with a manifest are touched).
+
+``detect_corrupt()`` parses every JSON file among the protected state files.
+When corruption is found, ``recover()`` restores the newest snapshot whose
+manifest and hashes verify, but first keeps a copy of the damaged files under
+``<backup_dir>/pre-restore-<UTC>/`` (nothing is deleted).  With
+``fail_closed=True`` — or when no valid snapshot exists — it writes the STOP
+file(s) instead and leaves the state untouched, so unattended automation halts
+until a human looks at it.
+
+This module only touches its own state folder and the backup folder.  No
+network, no personal files, no shell.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SNAPSHOT_PREFIX = "snap-"
+PRE_RESTORE_PREFIX = "pre-restore-"
+MANIFEST_NAME = "manifest.json"
+SCHEMA_VERSION = 1
+DEFAULT_KEEP = 10
+PROTECTED_ROOT_JSON = ("queue_state.json", "handoff.json")
+CHECKPOINT_DIR = "checkpoints"
+LOG_DIR = "logs"
+
+
+class BackupError(RuntimeError):
+    """Backup or restore failed."""
+
+
+def _iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat(timespec="seconds")
+
+
+def _snapshot_id(epoch: float) -> str:
+    return SNAPSHOT_PREFIX + datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _copy_file_atomic(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as out_handle, source.open("rb") as in_handle:
+            shutil.copyfileobj(in_handle, out_handle)
+            out_handle.flush()
+            os.fsync(out_handle.fileno())
+        os.replace(tmp_name, target)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def collect_sources(state_dir: str | os.PathLike, worker_dir: str | os.PathLike | None = None) -> list[tuple[Path, str]]:
+    """Return ``(source_path, relative_key)`` pairs for the protected files."""
+    state = Path(state_dir)
+    items: list[tuple[Path, str]] = []
+    for name in PROTECTED_ROOT_JSON:
+        path = state / name
+        if path.is_file():
+            items.append((path, name))
+    checkpoint_dir = state / CHECKPOINT_DIR
+    if checkpoint_dir.is_dir():
+        for path in sorted(checkpoint_dir.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                items.append((path, CHECKPOINT_DIR + "/" + path.relative_to(checkpoint_dir).as_posix()))
+    log_dirs: list[tuple[Path, str]] = []
+    if (state / LOG_DIR).is_dir():
+        log_dirs.append((state / LOG_DIR, LOG_DIR + "/"))
+    if worker_dir is not None and (Path(worker_dir) / LOG_DIR).is_dir():
+        log_dirs.append((Path(worker_dir) / LOG_DIR, "worker-" + LOG_DIR + "/"))
+    for log_dir, prefix in log_dirs:
+        for path in sorted(log_dir.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                items.append((path, prefix + path.relative_to(log_dir).as_posix()))
+    return items
+
+
+def snapshot(
+    state_dir: str | os.PathLike,
+    *,
+    worker_dir: str | os.PathLike | None = None,
+    backup_dir: str | os.PathLike | None = None,
+    keep: int = DEFAULT_KEEP,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Create one snapshot folder under ``backup_dir`` and prune old snapshots."""
+    state = Path(state_dir)
+    backups = Path(backup_dir) if backup_dir is not None else state / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    snap_id = _snapshot_id(epoch)
+    final_dir = backups / snap_id
+    suffix = 1
+    while final_dir.exists():
+        suffix += 1
+        final_dir = backups / (snap_id + "-" + str(suffix))
+    snap_id = final_dir.name
+
+    sources = collect_sources(state, worker_dir)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-" + snap_id + "-", dir=str(backups)))
+    try:
+        manifest_files: dict[str, dict[str, Any]] = {}
+        total_bytes = 0
+        for source, key in sources:
+            target = tmp_dir / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            size = target.stat().st_size
+            manifest_files[key] = {"sha256": sha256_file(target), "size": size}
+            total_bytes += size
+        manifest = {
+            "schema": SCHEMA_VERSION,
+            "snapshot_id": snap_id,
+            "created_at": _iso_utc(epoch),
+            "files": manifest_files,
+        }
+        (tmp_dir / MANIFEST_NAME).write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(tmp_dir, final_dir)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    pruned = _prune_snapshots(backups, keep=int(keep))
+    return {
+        "ok": True,
+        "snapshot_id": snap_id,
+        "path": str(final_dir),
+        "files": len(sources),
+        "bytes": total_bytes,
+        "pruned": pruned,
+    }
+
+
+def _snapshot_dirs(backup_dir: Path) -> list[Path]:
+    if not backup_dir.is_dir():
+        return []
+    found = []
+    for entry in backup_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        if not entry.name.startswith(SNAPSHOT_PREFIX):
+            continue
+        if not (entry / MANIFEST_NAME).is_file():
+            continue
+        found.append(entry)
+    return sorted(found, key=lambda p: p.name)
+
+
+def _prune_snapshots(backup_dir: Path, keep: int) -> list[str]:
+    if keep < 1:
+        keep = 1
+    snaps = _snapshot_dirs(backup_dir)
+    removed: list[str] = []
+    for old in snaps[:-keep]:
+        shutil.rmtree(old, ignore_errors=True)
+        removed.append(old.name)
+    return removed
+
+
+def verify_snapshot(snapshot_dir: str | os.PathLike) -> dict[str, Any]:
+    """Verify the manifest and every file hash in one snapshot folder."""
+    snap = Path(snapshot_dir)
+    manifest_path = snap / MANIFEST_NAME
+    errors: list[str] = []
+    if not manifest_path.is_file():
+        return {"ok": False, "errors": ["manifest_missing"], "snapshot_id": snap.name}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "errors": ["manifest_unreadable: " + type(exc).__name__], "snapshot_id": snap.name}
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        return {"ok": False, "errors": ["manifest_invalid"], "snapshot_id": snap.name}
+    for key, meta in files.items():
+        if not isinstance(meta, dict) or not isinstance(key, str):
+            errors.append("bad_entry: " + str(key)[:80])
+            continue
+        if key.startswith("/") or "\\" in key or ".." in key.split("/"):
+            errors.append("unsafe_path: " + key[:80])
+            continue
+        target = snap / key
+        if not target.is_file():
+            errors.append("missing: " + key)
+            continue
+        if sha256_file(target) != str(meta.get("sha256") or ""):
+            errors.append("hash_mismatch: " + key)
+    return {"ok": not errors, "errors": errors, "snapshot_id": manifest.get("snapshot_id", snap.name),
+            "files": len(files), "created_at": manifest.get("created_at")}
+
+
+def latest_good_snapshot(backup_dir: str | os.PathLike) -> Path | None:
+    """Return the newest snapshot whose hashes verify, or ``None``."""
+    backups = Path(backup_dir)
+    for snap in reversed(_snapshot_dirs(backups)):
+        if verify_snapshot(snap).get("ok"):
+            return snap
+    return None
+
+
+def detect_corrupt(state_dir: str | os.PathLike, worker_dir: str | os.PathLike | None = None) -> list[dict[str, Any]]:
+    """Return ``[{path, key, error}]`` for protected JSON state files that fail to parse."""
+    state = Path(state_dir)
+    corrupt: list[dict[str, Any]] = []
+    for source, key in collect_sources(state, worker_dir):
+        if not key.endswith(".json") or key.startswith("worker-logs/") or key.startswith(LOG_DIR + "/"):
+            continue
+        try:
+            json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            corrupt.append({"path": str(source), "key": key, "error": type(exc).__name__ + ": " + str(exc)[:120]})
+    return corrupt
+
+
+def restore_snapshot(
+    snapshot_dir: str | os.PathLike,
+    state_dir: str | os.PathLike,
+    *,
+    worker_dir: str | os.PathLike | None = None,
+    backup_dir: str | os.PathLike | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Restore every file of a verified snapshot.  Existing files are kept aside first."""
+    snap = Path(snapshot_dir)
+    check = verify_snapshot(snap)
+    if not check.get("ok"):
+        raise BackupError("snapshot verification failed: " + "; ".join(check.get("errors") or []))
+    state = Path(state_dir)
+    backups = Path(backup_dir) if backup_dir is not None else state / "backups"
+    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    manifest = json.loads((snap / MANIFEST_NAME).read_text(encoding="utf-8"))
+    files = manifest.get("files") or {}
+
+    keep_dir = backups / (PRE_RESTORE_PREFIX + datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
+    kept: list[str] = []
+    restored: list[str] = []
+    for key in files:
+        target = _target_for_key(key, state, worker_dir)
+        if target is None:
+            continue
+        if target.is_file():
+            aside = keep_dir / key
+            aside.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, aside)
+            kept.append(str(aside))
+        _copy_file_atomic(snap / key, target)
+        restored.append(key)
+    return {"ok": True, "snapshot_id": check.get("snapshot_id"), "restored_files": restored, "kept_originals": kept}
+
+
+def _target_for_key(key: str, state: Path, worker_dir: Path | None) -> Path | None:
+    if key in PROTECTED_ROOT_JSON:
+        return state / key
+    if key.startswith(CHECKPOINT_DIR + "/"):
+        return state / key
+    if key.startswith(LOG_DIR + "/"):
+        return state / key
+    if key.startswith("worker-" + LOG_DIR + "/"):
+        if worker_dir is None:
+            return None
+        return worker_dir / LOG_DIR / key[len("worker-" + LOG_DIR + "/"):]
+    return None
+
+
+def write_stop_files(state_dir: str | os.PathLike, reason: str, worker_dir: str | os.PathLike | None = None) -> list[str]:
+    """Write STOP marker file(s) so both the queue server and the worker halt."""
+    written: list[str] = []
+    payload = {"at": _iso_utc(datetime.now(timezone.utc).timestamp()), "reason": str(reason)[:200], "source": "backup_fail_closed"}
+    targets = [Path(state_dir) / "STOP"]
+    if worker_dir is not None:
+        targets.append(Path(worker_dir) / "STOP")
+    for target in targets:
+        try:
+            _atomic_json(target, payload)
+            written.append(str(target))
+        except OSError:
+            continue
+    return written
+
+
+def recover(
+    state_dir: str | os.PathLike,
+    *,
+    worker_dir: str | os.PathLike | None = None,
+    backup_dir: str | os.PathLike | None = None,
+    fail_closed: bool = False,
+    keep: int = DEFAULT_KEEP,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Detect corrupt JSON and either restore the latest good snapshot or STOP (fail-closed)."""
+    state = Path(state_dir)
+    backups = Path(backup_dir) if backup_dir is not None else state / "backups"
+    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    corrupt = detect_corrupt(state, worker_dir)
+    if not corrupt:
+        return {"ok": True, "status": "healthy", "corrupted": [], "restored": False}
+    if fail_closed:
+        stops = write_stop_files(state, "state corruption detected (fail_closed)", worker_dir)
+        return {"ok": False, "status": "stopped_fail_closed", "corrupted": corrupt, "restored": False, "stop_files": stops}
+    snap = latest_good_snapshot(backups)
+    if snap is None:
+        stops = write_stop_files(state, "state corruption with no valid backup", worker_dir)
+        return {"ok": False, "status": "stopped_no_backup", "corrupted": corrupt, "restored": False, "stop_files": stops}
+    result = restore_snapshot(snap, state, worker_dir=worker_dir, backup_dir=backups, now=epoch)
+    remaining = detect_corrupt(state, worker_dir)
+    if remaining:
+        stops = write_stop_files(state, "restore did not clear corruption", worker_dir)
+        return {"ok": False, "status": "stopped_restore_failed", "corrupted": remaining, "restored": False,
+                "snapshot_id": result.get("snapshot_id"), "stop_files": stops}
+    return {
+        "ok": True,
+        "status": "restored",
+        "corrupted": corrupt,
+        "restored": True,
+        "snapshot_id": result.get("snapshot_id"),
+        "restored_files": result.get("restored_files", []),
+        "kept_originals": result.get("kept_originals", []),
+    }

@@ -111,6 +111,48 @@ class BridgeRepoSourceTests(unittest.TestCase):
         self.assertNotRegex(self.readme, r"\b1[A-Za-z0-9_-]{25,}\b")
         self.assertNotIn("script.google.com/macros/s/", self.readme)
 
+    # ---- v1.4.1 (GPT-DEV-038 / MUSE1-RP-001) -------------------------
+    def test_version_is_141(self):
+        self.assertIn("VERSION: '1.4.1'", self.code)
+        self.assertIn("Code.gs)  v1.4.1", self.code)
+        self.assertIn("v1.4.1", self.readme)
+        self.assertIn("SECURITY_HARDENING_038.md", self.readme)
+
+    def test_stop_is_fail_closed(self):
+        stop_fn = re.search(r"function workerStopActive_\(\) \{(.*?)\n\}", self.code, re.S)
+        self.assertIsNotNone(stop_fn)
+        block = stop_fn.group(1)
+        self.assertIn("!== 'FALSE'", block)
+        self.assertIn("fail-closed", block)
+        # v1.4.0 의 이전(정확히 TRUE 만 정지) 동작이 남아 있으면 안 된다
+        self.assertNotIn("=== 'TRUE'", block)
+
+    def test_worker_enqueue_and_task_update_guards(self):
+        self.assertIn("WORKER_ENQUEUE_FORBIDDEN", self.code)
+        self.assertIn("ENQUEUE_API_KEY", self.code)
+        self.assertIn("CALLER_IDENTITY_REQUIRED", self.code)
+        self.assertIn("TASK_CORE_FIELD_IMMUTABLE", self.code)
+        # 워커 실행 task_type 만 제한하고 일반 R&D TASK 는 그대로 둔다
+        guard = re.search(r"CONFIG\.WORKER\.ALLOWED_TASKS\.indexOf\(low_\(row\.task_type\)\) >= 0\) \{(.*?)\n    \}", self.code, re.S)
+        self.assertIsNotNone(guard)
+        self.assertIn("WORKER_ENQUEUE_FORBIDDEN", guard.group(1))
+
+    def test_handoff_and_completion_integrity_guards(self):
+        for code_name in (
+            "WORKER_STOPPED", "WORKER_TASK_TERMINAL", "WORKER_ACTIVE_LEASE_EXISTS",
+            "WORKER_HANDOFF_EXPIRED", "WORKER_ATTEMPT_EXCEEDED", "WORKER_HANDOFF_FORBIDDEN",
+            "STATUS_REQUIRED", "INVALID_STATUS", "LEASE_TASK_MISMATCH", "DEDUP_KEY_MISMATCH",
+            "DUPLICATE_NOT_TERMINAL",
+        ):
+            self.assertIn(code_name, self.code, code_name)
+        self.assertIn("HANDOFF_TTL_SECONDS", self.code)
+        self.assertIn("RESULT_STATUSES", self.code)
+        # accept 는 STOP 이면 즉시 거부한다
+        accept = re.search(r"function workerHandoffAccept_\(params, auth\) \{(.*?)\n\}", self.code, re.S)
+        self.assertIsNotNone(accept)
+        self.assertIn("workerStopActive_()", accept.group(1))
+        self.assertIn("WORKER_STOPPED", accept.group(1))
+
 
 if __name__ == "__main__":
     unittest.main()

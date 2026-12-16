@@ -47,7 +47,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
 SERVICE = "ai-lab-queue"
-SERVER_VERSION = "0.6.4"
+SERVER_VERSION = "0.6.5"
 
 SCOPE_POLL = "worker:poll"
 SCOPE_REPORT = "worker:report"
@@ -67,6 +67,13 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 SUCCESS_STATUSES = {"OK", "CACHED", "DONE", "SUCCESS"}
 TERMINAL_TASK_STATUSES = {"done", "failed", "cancelled"}
+# v0.6.5 (GPT-DEV-038 / P0 #4): status 는 필수이며 허용 목록 외 값은 INVALID_STATUS 로 거부한다.
+ALLOWED_RESULT_STATUSES = {
+    "OK", "CACHED", "DONE", "SUCCESS", "ERROR", "FAILED", "REJECTED", "DENIED",
+    "STOPPED", "WAITING_BUDGET", "DUPLICATE", "RUNNING", "PROGRESS",
+}
+# v0.6.5 (GPT-DEV-038 / P0 #3): handoff 유효시간 상한(초)
+HANDOFF_TTL_SECONDS = 600.0
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +617,8 @@ class QueueStore:
             if lease is None:
                 raise QueueError("LEASE_NOT_FOUND", "lease 를 찾을 수 없습니다 (만료되었거나 이미 종료됨)", 404)
             if task_id and lease.get("task_id") != task_id:
-                raise QueueError("LEASE_NOT_FOUND", "이 lease 는 다른 task 의 것입니다", 404)
+                # v0.6.5 (GPT-DEV-038 / P0 #4): lease_id 와 task_id 교차 검증
+                raise QueueError("LEASE_TASK_MISMATCH", "lease_id 가 요청 task_id 와 다른 작업의 lease 입니다", 409)
         else:
             for candidate in self._state["leases"].values():
                 if candidate.get("task_id") == task_id:
@@ -771,7 +779,6 @@ class QueueStore:
         worker_id = _text(body.get("worker_id"), "worker_id", max_len=32)
         task_id = _text(body.get("task_id"), "task_id", max_len=128)
         lease_id = _text(body.get("lease_id"), "lease_id", max_len=64)
-        status_raw = _text(body.get("status"), "status", max_len=32).upper() or "OK"
         phase = _text(body.get("phase"), "phase", max_len=32).upper()
         if not worker_id:
             raise bad_request("worker_id is required")
@@ -797,6 +804,21 @@ class QueueStore:
             fencing_in = int(fencing_raw)
         except (TypeError, ValueError) as exc:
             raise bad_request("fencing_token must be an integer") from exc
+        # v0.6.5 (GPT-DEV-038 / P0 #4): status 필수 — 기본 "OK" 허용 금지, 허용 목록 외 거부
+        status_text = _text(body.get("status"), "status", max_len=32).upper()
+        if not status_text:
+            raise QueueError(
+                "STATUS_REQUIRED",
+                "results 에는 status 필드가 필수입니다(예: OK, ERROR, REJECTED, DENIED, STOPPED)",
+                400,
+            )
+        if status_text not in ALLOWED_RESULT_STATUSES:
+            raise QueueError(
+                "INVALID_STATUS",
+                f"알 수 없는 result status: {status_text} (허용: {', '.join(sorted(ALLOWED_RESULT_STATUSES))})",
+                400,
+            )
+        status_raw = status_text
         attempt = normalize_attempt(body.get("attempt"))
         release = body.get("release")
         release_flag = bool(release) if not isinstance(release, str) else release.strip().lower() in ("1", "true", "yes")
@@ -806,17 +828,29 @@ class QueueStore:
             result = {}
         if not isinstance(result, dict):
             raise bad_request("result must be a JSON object")
+        # v0.6.5 (P0 #4): delta 봉투도 status·lease_id·fencing_token 이 있어야 한다(위에서 이미 필수 검증).
+        delta = body.get("delta")
+        if delta is not None:
+            if not isinstance(delta, dict):
+                raise bad_request("delta must be a JSON object")
+            result = {**result, **delta}
         error = _text(body.get("error"), "error", max_len=2000)
         with self._lock:
             self._reap_expired()
             task = self._state["tasks"].get(task_id)
             if task is None:
                 raise QueueError("TASK_NOT_FOUND", f"등록되지 않은 task 입니다: {task_id}", 404)
-            dedup_key = _text(body.get("dedup_key"), "dedup_key", max_len=80) or task.get("dedup_key", "")
-            if dedup_key and task.get("dedup_key") and dedup_key != task["dedup_key"]:
-                raise QueueError("DEDUP_MISMATCH", "dedup_key 가 이 task 의 값과 다릅니다", 409)
+            dedup_key = task.get("dedup_key", "")
+            presented_dedup = _text(body.get("dedup_key"), "dedup_key", max_len=80)
+            if presented_dedup and dedup_key and presented_dedup != dedup_key:
+                raise QueueError("DEDUP_KEY_MISMATCH", "dedup_key 가 서버가 도출한 task dedup_key 와 다릅니다", 409)
             previous = self._state["completed"].get(dedup_key)
             if previous is not None:
+                # v0.6.5 (P0 #4): DUPLICATE 는 동일 task_id 의 terminal 성공 완료 상태일 때만 반환한다
+                if previous.get("task_id") != task_id:
+                    raise QueueError("DEDUP_KEY_MISMATCH", "이 dedup_key 는 다른 task 의 완료 기록입니다", 409)
+                if str(previous.get("status") or "").upper() not in SUCCESS_STATUSES:
+                    raise QueueError("DUPLICATE_NOT_TERMINAL", "완료 원장에 terminal 성공 상태가 아닌 기록이 있습니다", 409)
                 # 완료 후 재전송 멱등: 같은 lease·fencing·worker 일 때만 기존 결과를 돌려준다 (덮어쓰기 0)
                 if previous.get("worker_id") and previous["worker_id"] != worker_id:
                     raise QueueError("LEASE_NOT_HELD", "이 작업은 다른 작업자가 완료했습니다", 403)
@@ -959,6 +993,7 @@ class QueueStore:
                 "task_id": task_id,
                 "lease_id": lease["lease_id"],
                 "from_worker_id": worker_id,
+                "from_agent_id": _text(body.get("agent_id"), "agent_id", max_len=32).lower(),
                 "to_worker_id": to_worker,
                 "reason": reason,
                 "checkpoint": checkpoint,
@@ -966,6 +1001,7 @@ class QueueStore:
                 "dedup_key": task.get("dedup_key", ""),
                 "status": "pending",
                 "created_at": iso_utc(now),
+                "expires_at": now + HANDOFF_TTL_SECONDS,
                 "accepted_by": "",
                 "accepted_at": None,
                 "fencing_token": lease.get("fencing_token"),
@@ -993,33 +1029,63 @@ class QueueStore:
         if not handoff_id:
             raise bad_request("handoff_id is required")
         with self._lock:
+            # v0.6.5 (GPT-DEV-038 / P0 #3): handoff accept 는 새 배포와 같다 — STOP 이면 즉시 거부
+            if self.stop_requested():
+                raise QueueError("WORKER_STOPPED", "STOP 상태에서는 handoff 를 인수할 수 없습니다", 409)
+            self._reap_expired()
+            now = self.clock()
             record = self._state["handoffs"].get(handoff_id)
             if record is None:
                 raise QueueError("HANDOFF_NOT_FOUND", "handoff 를 찾을 수 없습니다", 404)
             if record.get("status") == "accepted":
                 if record.get("accepted_by") == worker_id:
                     task = self._state["tasks"].get(record.get("task_id", ""), {})
-                    return {
-                        "ok": True,
-                        "status": "ALREADY_ACCEPTED",
-                        "handoff_id": handoff_id,
-                        "task_status": task.get("status"),
-                        "lease_id": task.get("lease_id", ""),
-                        "fencing_token": int(task.get("fencing_token") or 0),
-                    }
-                raise QueueError("HANDOFF_NOT_PENDING", "이 handoff 는 다른 작업자가 이미 인수했습니다", 409)
+                    lease = self._state["leases"].get(task.get("lease_id", "")) if task.get("lease_id") else None
+                    if lease is not None and lease.get("worker_id") == worker_id and float(lease.get("expires_at") or 0) > now:
+                        return {
+                            "ok": True,
+                            "status": "ALREADY_ACCEPTED",
+                            "handoff_id": handoff_id,
+                            "task_status": task.get("status"),
+                            "lease_id": task.get("lease_id", ""),
+                            "fencing_token": int(task.get("fencing_token") or 0),
+                        }
+                raise QueueError("HANDOFF_NOT_PENDING", "이 handoff 는 다른 작업자가 이미 인수했거나 유효한 lease 가 없습니다", 409)
             if record.get("status") != "pending":
                 raise QueueError("HANDOFF_NOT_PENDING", f"handoff 상태가 pending 이 아닙니다 ({record.get('status')})", 409)
+            # v0.6.5 (P0 #3): 만료된 handoff 거부 (expires_at 없는 구기록도 fail-closed 로 만료 취급)
+            expires_at = record.get("expires_at")
+            try:
+                expires_value = float(expires_at) if expires_at is not None else 0.0
+            except (TypeError, ValueError):
+                expires_value = 0.0
+            if expires_value <= 0 or expires_value <= now:
+                raise QueueError("WORKER_HANDOFF_EXPIRED", "handoff 가 만료되었습니다 — 발신 worker 가 다시 인계해야 합니다", 409)
             if record.get("to_worker_id") and record["to_worker_id"] != worker_id:
-                raise QueueError("HANDOFF_NOT_FOR_WORKER", "이 handoff 는 다른 작업자에게 지정되었습니다", 403)
+                # v0.6.5 (P0 #3): to_worker_id 불일치 코드 통일
+                raise QueueError("WORKER_TARGET_MISMATCH", "이 handoff 는 다른 작업자(to_worker_id)에게 지정되었습니다", 403)
             task = self._state["tasks"].get(record.get("task_id", ""))
             if task is None:
                 raise QueueError("TASK_NOT_FOUND", "handoff 가 가리키는 task 가 없습니다", 404)
+            # v0.6.5 (P0 #3): attempt 상한 초과 거부
+            record_attempt = _lenient_attempt(record.get("attempt"))
+            task_attempt = _lenient_attempt(task.get("attempt"))
+            if max(record_attempt, task_attempt) > self.max_attempts:
+                raise QueueError("WORKER_ATTEMPT_EXCEEDED", "attempt 상한을 초과해 handoff 를 인수할 수 없습니다", 409)
+            # v0.6.5 (P0 #3): 종료된 TASK 는 인수 불가
+            if task.get("status") in TERMINAL_TASK_STATUSES:
+                raise QueueError("WORKER_TASK_TERMINAL", f"이미 종료된 task({task.get('status')})는 handoff 를 인수할 수 없습니다", 409)
+            # v0.6.5 (P0 #3): 활성 lease 가 남아 있으면 인수 불가 (기존 lease 덮어쓰기 금지)
+            active_lease = next(
+                (lease for lease in self._state["leases"].values() if lease.get("task_id") == task.get("task_id")),
+                None,
+            )
+            if active_lease is not None or task.get("status") != "handoff_pending":
+                raise QueueError("WORKER_ACTIVE_LEASE_EXISTS", "이 task 에 활성 lease 가 남아 있거나 handoff_pending 상태가 아닙니다", 409)
             # v0.6.4: 대상 PC 제한 — target_worker_id 가 있으면 그 worker 만 인수할 수 있다
             target_worker = task.get("target_worker_id") or ""
             if target_worker and target_worker != worker_id:
                 raise QueueError("WORKER_TARGET_MISMATCH", "이 작업은 다른 작업자(target_worker_id)에게 지정되었습니다", 403)
-            now = self.clock()
             lease = self._new_lease(task, worker_id, now, agent_id=_text(body.get("agent_id"), "agent_id", max_len=32))
             record["status"] = "accepted"
             record["accepted_by"] = worker_id
@@ -1048,6 +1114,18 @@ class QueueStore:
                 raise QueueError("HANDOFF_NOT_FOUND", "handoff 를 찾을 수 없습니다", 404)
             if record.get("status") != "pending":
                 raise QueueError("HANDOFF_NOT_PENDING", f"handoff 상태가 pending 이 아닙니다 ({record.get('status')})", 409)
+            # v0.6.5 (GPT-DEV-038 / P0 #3): 발신/수신 worker 또는 해당 agent 만 취소 가능 (제3자 취소 거부)
+            caller_agent = _text(body.get("agent_id"), "agent_id", max_len=32).lower()
+            from_agent = str(record.get("from_agent_id") or "").lower()
+            to_agent = str(record.get("to_agent_id") or "").lower()
+            allowed = (
+                worker_id == record.get("from_worker_id")
+                or (bool(record.get("to_worker_id")) and worker_id == record.get("to_worker_id"))
+                or (bool(from_agent) and caller_agent == from_agent)
+                or (bool(to_agent) and caller_agent == to_agent)
+            )
+            if not allowed:
+                raise QueueError("WORKER_HANDOFF_FORBIDDEN", "이 handoff 를 취소할 권한이 없습니다 (발신/수신 worker 또는 해당 agent 만 가능)", 403)
             task = self._state["tasks"].get(record.get("task_id", ""))
             record["status"] = "cancelled"
             record["cancelled_by"] = worker_id

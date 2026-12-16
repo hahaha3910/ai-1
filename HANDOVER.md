@@ -113,10 +113,31 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59
 - **미실행**: 실제 Apps Script 배포 변경·시험 행 등록·PC 실행·STOP 해제·토큰 재발급. 비용 0원.
 - 증거: 구현 커밋 `0678931`, CI run `49775007075` success(secret scan + 271 unittest).
 
+### 9-4. GPT-DEV-038 — P0 #2~#4 + STOP fail-closed + 24시간 자동 운영 모듈 (v0.6.5, 비실행)
+- 파일: `bridge/Code.gs` **v1.4.1**, `lab/queue_server.py` **0.6.5**, `worker/local_worker.py`,
+  `worker/autostart.py`, `worker/backup.py`, `scripts/register_autostart.ps1`, `scripts/rotate_worker_token.py`,
+  `scripts/backup_state.py`, `docs/SECURITY_HARDENING_038.md`, `docs/AUTOSTART_24H.md`.
+- **P0 #2**: 워커 실행 `task_type` 은 공용 키로 투입 불가(`WORKER_ENQUEUE_FORBIDDEN`, `LAB_ENQUEUE_API_KEY` 신설),
+  TASK `update_row` 는 신원 고정 키만(`CALLER_IDENTITY_REQUIRED`), 핵심 필드 불변(`TASK_CORE_FIELD_IMMUTABLE`).
+- **P0 #3**: handoff accept 가 STOP(`WORKER_STOPPED`)·종료(`WORKER_TASK_TERMINAL`)·활성 lease
+  (`WORKER_ACTIVE_LEASE_EXISTS`)·만료(`WORKER_HANDOFF_EXPIRED`, 600초)·대상(`WORKER_TARGET_MISMATCH`)·
+  attempt(`WORKER_ATTEMPT_EXCEEDED`)를 거부, cancel 은 발신/수신/agent 만(`WORKER_HANDOFF_FORBIDDEN`).
+- **P0 #4**: `status` 필수, `lease↔task` 교차(`LEASE_TASK_MISMATCH`), 서버 dedup 강제(`DEDUP_KEY_MISMATCH`),
+  delta 봉투 검증, `DUPLICATE` 는 terminal 성공만(`DUPLICATE_NOT_TERMINAL`).
+- **P1**: `LAB_WORKER_STOP` 은 명시적 `FALSE` 일 때만 가동(fail-closed).
+- **24시간 모듈(구현·격리 검증만)**: 비관리자 per-user Task Scheduler XML + 5분 watchdog, 단일 인스턴스 lock,
+  상한 재시작 + 백오프 + circuit open(STOP), 상태 스냅샷·해시 검증·손상 자동 복원·fail-closed STOP,
+  토큰 만료 점검(exit 3)·회전(`setx` 로만 원문).
+- 검증: unittest **321/321 PASS**(+50), 브리지 모의 **64/64 PASS**(+5), OpenAPI 0 failures, 비밀 스캔 0건.
+- **미실행**: 실제 배포·시험 행·PC 실행·STOP 해제·토큰 재발급·스케줄러 등록. 비용 0원.
+- 커밋·CI 증거는 시트 `REPORT RP-008` 및 `CHANGELOG 0.6.5` 참조.
+
 ## 10. 미해결과 다음 작업
-0. (GPT-DEV-037 후속, 사용자 별도 승인) `docs/SECURITY_HARDENING_037.md` §4 순서로 토큰 재발급·브리지 v1.4.0 새 버전 배포·
-   워커 설치본 갱신·`setupLab()` 실행 → 그 후 GPT-DEV-036 단일 시험 1회. 승인 전 금지: 배포·시험 행·STOP 해제·`--once`.
-1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.3 붙여넣기 → 스크립트 속성
+0. (GPT-DEV-038, 사용자 별도 승인) `docs/SECURITY_HARDENING_038.md` §4 순서로 키 준비(`LAB_API_KEY_CHATGPT`/
+   `LAB_API_KEY_PICKLE` 또는 `LAB_ENQUEUE_API_KEY`)·브리지 v1.4.1 새 버전 배포·워커 설치본 갱신 → 그 후
+   `docs/AUTOSTART_24H.md` §6 순서(기준 스냅샷 → 자동 시작 등록 → `LAB_WORKER_STOP=FALSE`).
+   승인 전 금지: 배포·시험 행·STOP 해제·`--once`·스케줄러 등록·토큰 회전.
+1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.4.1 붙여넣기 → 스크립트 속성
    `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 설정 → 웹앱 배포 → 토큰 발급(`scripts/issue_worker_token.py`) →
    `config.json`의 `queue_url` 에 본인 `/exec` URL, `auth_mode: "body"` 입력 → `run_worker.cmd --status` 확인.
    실제 연결 전 `--once` 금지.
