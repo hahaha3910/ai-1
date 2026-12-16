@@ -62,6 +62,7 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.2 모의 실행 46
 ## 9. 체크포인트·버전
 - v0.4: `bbd3501` (main·release/v0.4)
 - v0.5: `b38161d` (main·release/v0.5, PR #1 MERGED) · CI 워크플로 전용 커밋 `cc947cb` (`ci/workflow`, 원격 푸시 대기)
+- v0.6.0: `e33238a` (main) — CI run 49750826850 success (secret scan + 221 unittest, GitHub Actions 실측)
 - 전달 번들/패치: `work/ai-1-v0.5.bundle`, `work/ai-1-v0.5.patch`
 
 ## 10. 미해결과 다음 작업
