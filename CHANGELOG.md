@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+- Authenticated worker queue server (`lab/queue_server.py`): SHA-256 hashed bearer
+  tokens with `expires_at` + least-privilege scopes (`worker:poll`, `worker:report`),
+  atomic lease with monotonic `fencing_token`, `dedup_key`/`attempt` validation,
+  bounded retries (2) then terminal failure, `STOP` flag that still accepts results,
+  checkpoint and handoff routes (`/checkpoint`, `/handoff`, `/handoff/accept`,
+  `/handoff/cancel`), `/results` extension fields (`fencing_token`, `phase`, `seq`,
+  `release`, `defer_seconds`). Loopback-only binding (no public port).
+- Short-lived token issuance (`scripts/issue_worker_token.py`): raw token goes only to
+  the local `AI_LAB_WORKER_TOKEN` environment variable; registry files (0600, outside any
+  git repository) contain hashes and metadata only; `--print-gas-json` for the Apps Script
+  property `LAB_WORKER_TOKENS`; `--revoke`.
+- Incident policy in `GUIDELINES.md` §6 (GPT-DEV-031): reversible errors self-heal with at
+  most 2 bounded retries; user-action or severe errors stop work, notify Booy first with the
+  Pickle fallback, and state that actual push delivery is unverified. Secrets exposure and
+  unbounded retries forbidden.
+- Apps Script bridge v1.2 (`work/ai-lab-bridge/Code.gs`, outside this repository): worker
+  routes `/tasks`, `/lease`, `/heartbeat`, `/checkpoint`, `/results`, `/handoff`,
+  `/handoff/accept`, `/handoff/cancel` with in-body `worker_token`, hash+expiry+scope checks,
+  lease/fencing, bounded attempts, STOP property.
+- Docs: `docs/WORKER_QUEUE.md` (protocol, tokens, STOP, verification), `docs/LOCAL_WORKER.md` §7.
+- Tests: 221 unit tests (156 + 50 queue server + 15 token issuer); bridge 46/46, OpenAPI 0 failures.
+
 ## 0.5.0
 - GitHub Actions CI (`.github/workflows/ci.yml` + `ci/github-actions-ci.yml` template): secret scan + full unittest on push/PR.
 - Safe checkpoints (`lab/checkpoints.py`, atomic JSON + SHA-256, pre-restore copy,

@@ -1,0 +1,117 @@
+# 작업자 큐 · 단기 토큰 프로토콜 (GPT-DEV-032)
+
+로컬 Windows 작업자(`worker/`)가 작업을 받고 결과를 보고하는 경로는 **하나의 프로토콜**이고,
+그 프로토콜을 구현한 서버가 두 가지다. 둘 다 투자금 0원·유료 API 0원이고, 공개 포트를 열지 않는다.
+
+| 서버 | 실제 주소 | 언제 쓰나 | 인증 전달 |
+| --- | --- | --- | --- |
+| Apps Script 브리지 v1.2 (`work/ai-lab-bridge/Code.gs`) | **사용자가 직접 배포한 웹앱의 `/exec` URL** | PC 밖에서도 닿아야 할 때(무료 HTTPS). 5분 트리거 없이 호출 시에만 동작 | Apps Script 는 요청 헤더를 읽을 수 없어 JSON 본문의 `worker_token` 필드로 보낸다 |
+| 로컬 큐 서버 (`lab/queue_server.py`) | `127.0.0.1` 의 loopback 포트(실행 시 출력) | PC 안에서 프로토콜·lease·fencing·STOP 을 그대로 검증할 때 | `Authorization: Bearer <token>` |
+
+> 실제 HTTPS 주소는 **사용자가 배포한 결과로만** 정해진다. 이 문서와 코드에는 예시 도메인을 적지 않는다.
+> 큐 서버는 loopback 외 바인딩을 거부하므로(`create_server` 가 `0.0.0.0` 을 거부) 공개 포트가 생기지 않는다.
+
+## 1. 토큰 — 원문은 PC 환경변수에만
+
+- 서버가 아는 것은 **SHA-256 해시·만료 시각·scope·(선택) worker_id/agent_id 묶음** 뿐이다.
+- 토큰 원문은 사용자 PC의 환경변수 `AI_LAB_WORKER_TOKEN` 에만 둔다. 시트·저장소·채팅·로그에 출력하지 않는다.
+- scope 는 두 개뿐이다.
+  - `worker:poll` — 작업 받기(`/tasks`, `/lease`), `heartbeat`, `checkpoint`, `handoff/accept`
+  - `worker:report` — `/results`, `/handoff`, `/handoff/cancel`, `/status`
+
+발급(사용자 PC, 저장소 루트):
+
+```
+python scripts\issue_worker_token.py --scope worker:poll --scope worker:report --ttl-hours 12 --set-env
+```
+
+- `--set-env` 는 Windows `setx` 로 사용자 환경변수를 설정하며 **토큰을 화면에 출력하지 않는다**(새 프로세스부터 적용).
+- 레지스트리(해시만)는 저장소 밖 기본 경로(`%USERPROFILE%\.ai-lab-queue\worker_tokens.json`)에 0600 으로 쓰인다.
+  저장소 안 경로를 `--out` 으로 주면 거부한다.
+- Apps Script 에 넣을 값은 `--print-gas-json` 으로 출력한 압축 JSON(해시만)을 스크립트 속성
+  `LAB_WORKER_TOKENS` 에 붙여넣는다. 큐 서버는 같은 파일을 `--tokens-file` 로 읽는다.
+- 폐기·회전: `--revoke <token_id>`, `--list` 로 만료·scope 확인.
+
+레지스트리 형식(해시만; 원문 필드가 있으면 서버가 설정을 거부한다):
+
+```json
+{
+  "tokens": [
+    {
+      "token_id": "wt-1a2b3c4d5e6f",
+      "sha256": "<64 hex sha256 of the raw token>",
+      "expires_at": 1766000000,
+      "scopes": ["worker:poll", "worker:report"],
+      "worker_id": "win-pc-01",
+      "agent_id": "pickle-1"
+    }
+  ]
+}
+```
+
+`expires_at` 은 epoch 초/밀리초 또는 ISO·KST 문자열을 모두 받는다.
+
+## 2. 공통 스키마
+
+모든 응답은 JSON 이다. Apps Script 는 HTTP 200 + `ok:false` + `code` 로 실패를 알리고,
+큐 서버는 같은 `code` 를 HTTP 상태(400/401/403/404/409)와 함께 돌려준다.
+
+| 메서드·경로 | scope | 요청 | 응답 |
+| --- | --- | --- | --- |
+| `GET /health` | 없음 | — | `{ok, service, version}` (데이터 없음) |
+| `GET /tasks?worker_id=&limit=` | poll | — | `{ok, stop, tasks:[...], leases:[...]}` (`tasks`·`leases` 는 같은 내용) |
+| `POST /lease` | poll | `{worker_id, limit?, agent_id?}` | `GET /tasks` 와 동일 |
+| `POST /heartbeat` | poll | `{worker_id, lease_id 또는 task_id, fencing_token?}` | `{ok, stop, lease_expires_at}` |
+| `POST /checkpoint` | poll | `{worker_id, lease_id, checkpoint:{progress, remaining, files, test_status}}` | `{ok, checkpoint_seq}` |
+| `POST /results` | report | `{worker_id, task_id, lease_id?, fencing_token?, attempt, status, result, error?, phase?, seq?, release?, defer_seconds?, dedup_key?}` | `{ok, status, task_status, attempt}` |
+| `POST /handoff` | report | `{worker_id, lease_id 또는 task_id, to_worker_id?, reason?, checkpoint}` | `{ok, handoff_id, task_status:"handoff_pending"}` |
+| `POST /handoff/accept` | poll | `{worker_id, handoff_id}` | `{ok, lease_id, fencing_token, task}` |
+| `POST /handoff/cancel` | report | `{worker_id, handoff_id}` | `{ok, task_status:"queued"}` |
+| `GET /status` | report | — | `{ok, stop, counts, leases, tokens:[메타데이터]}` |
+
+작업 항목(`task`)은 `task_id`, `task_type`, `payload`, `dedup_key`, `attempt`, `lease_id`,
+`fencing_token`, `lease_expires_at` 를 담는다. `payload` 는 화이트리스트 작업
+(`status_check`, `sandbox_test_file`, `safe_compute`)의 인자이며, 시트 기반 브리지에서는
+`TASK.instruction` 이 JSON 이면 그대로 payload 로 쓴다.
+
+### 결과 필드
+
+- `fencing_token` — poll 이 발급한 값. 이전 lease 보유자의 늦은 결과를 차단한다.
+  큐 서버는 `--require-fencing` 으로 필수화할 수 있고, 기본은 "보내면 반드시 검증"이다.
+- `phase` — `progress` 면 lease 를 유지한 채 진행 상황만 기록한다(완료 아님).
+- `seq` — 같은 lease 안에서 단조 증가해야 한다(중복·역순 결과 차단, `SEQ_OUT_OF_ORDER`).
+- `release` — 실패 결과를 낼 때 즉시 재큐(대기 시간 무시).
+- `defer_seconds` — 재시도 간격(최대 1시간). 기본은 `min(60, 5×다음 attempt)`.
+
+## 3. 상태와 재시도
+
+- 작업 상태: `queued` → `leased` → `done` / `failed`, 인계 중에는 `handoff_pending`.
+- `attempt` 는 1부터. 실패 결과나 lease 만료(무응답)는 attempt 를 1 올려 재큐하고,
+  `max_attempts`(기본 2)를 넘으면 `failed` 로 종료한다. **무한 재시도는 없다.**
+- `dedup_key` 가 이미 완료된 작업이면 결과를 다시 쓰지 않고 `status:"DUPLICATE"` 와 이전 결과를 돌려준다.
+- lease 는 `lease_seconds`(기본 600초)마다 heartbeat 로 연장한다. 만료된 lease 는 자동 회수된다.
+- `fencing_token` 은 서버가 단조 증가로 발급한다. lease 가 바뀌면 반드시 커진다.
+
+## 4. STOP (긴급 정지)
+
+- 큐 서버: 상태 폴더의 `STOP` 파일 또는 `python -m lab.queue_server --state-dir <dir> --stop`.
+  브리지: 스크립트 속성 `LAB_WORKER_STOP=TRUE`(편집기 함수 `setWorkerStop(true)`).
+- STOP 이 켜지면 `/tasks`·`/lease` 는 `stop:true` 와 빈 목록을 돌려주고 heartbeat 도 `stop:true` 를 알린다.
+  **이미 받은 작업의 결과 보고는 계속 허용**한다(일을 미완으로 버리지 않기 위해).
+
+## 5. 검증 (실제 연결 전)
+
+```
+python3 -m unittest tests.test_queue_server -v      # 48 tests
+python3 -m unittest tests.test_issue_worker_token -v
+```
+
+로컬 큐 서버를 사람 손으로 확인할 때:
+
+```
+python -m lab.queue_server --state-dir state/queue --tokens-file <레지스트리 경로> --port 0
+python -m lab.queue_server --state-dir state/queue --enqueue <작업 JSON 파일>   # 작업 넣기
+python -m lab.queue_server --state-dir state/queue --status                     # 상태
+```
+
+이 검증은 loopback 안에서만 한다. **사용자가 실제 엔드포인트·토큰을 넣기 전에는 `--once` 를 실행하지 않는다.**

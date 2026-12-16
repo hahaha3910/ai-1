@@ -95,6 +95,30 @@
      상시 실행 `run_worker.cmd` (원하면 설치 시 `-CreateStartupTask`로 로그온 작업 등록).
   5. 긴급 정지: `%LOCALAPPDATA%\AiLabWorker\STOP` 파일 생성 또는 `run_worker.cmd --stop`.
 
+## 7. 인증 큐 연결 (GPT-DEV-032)
+
+워커가 실제로 작업을 받는 경로는 두 가지이고, 프로토콜·토큰 규칙은 하나다.
+자세한 스키마·상태·재시도 규칙은 `docs/WORKER_QUEUE.md` 참고.
+
+1. **무료 HTTPS (PC 밖에서도 닿음)** — 사용자가 직접 배포한 Apps Script 웹앱 v1.2(`work/ai-lab-bridge/Code.gs`)의
+   `/exec` URL 을 `config.json` 의 `queue_url` 에 넣는다. Apps Script 는 헤더를 읽을 수 없으므로 토큰은
+   본문(`worker_token`)으로 전달되고, 서버는 해시·만료·scope 만 갖는다.
+2. **로컬 검증 (loopback 전용)** — `python -m lab.queue_server --tokens-file <레지스트리>` 로 127.0.0.1 에만 띄운다.
+   공개 포트는 열지 않으며, `0.0.0.0` 바인딩은 코드가 거부한다.
+
+토큰 발급(원문은 환경변수에만, 해시만 서버로):
+
+```
+python scripts\issue_worker_token.py --ttl-hours 12 --set-env
+python scripts\issue_worker_token.py --print-gas-json     # Apps Script LAB_WORKER_TOKENS 값
+python scripts\issue_worker_token.py --list --revoke <token_id>
+```
+
+- 긴급 정지: 로컬은 `STOP` 파일/`--stop`, 브리지는 스크립트 속성 `LAB_WORKER_STOP=TRUE`(`setWorkerStop(true)`).
+  STOP 중에도 이미 받은 작업의 결과 보고는 허용된다.
+- 결과 제출 시 `fencing_token`(poll 이 발급)을 함께 보내면 이전 lease 보유자의 늦은 결과가 거부된다.
+- **실제 엔드포인트·토큰을 넣기 전에는 `--once` 를 실행하지 않는다.** 먼저 `--status` 로 오프라인 상태만 확인한다.
+
 ## 6. 파일 구성
 
 ```
@@ -107,6 +131,9 @@ worker/
   config.example.json  설정 예시(비밀 없음)
 scripts/
   install_worker.ps1   비관리자 설치 스크립트(외부 다운로드 없음)
+  issue_worker_token.py 단기 worker 토큰 발급(원문 미출력, 해시 레지스트리)
   benchmark_v05.py     전후 최적화 벤치마크
+lab/
+  queue_server.py      인증 큐 서버(해시 토큰·lease·fencing·dedup·attempt·STOP, loopback 전용)
 README_WINDOWS.md      Windows 설치·운영 안내
 ```
