@@ -26,6 +26,10 @@ powershell -ExecutionPolicy Bypass -File scripts\install_worker.ps1 -CreateStart
 ```
 
 3) `%LOCALAPPDATA%\AiLabWorker\config.json`을 열어 `queue_url`, `worker_id`, `agent_id`를 고친다.
+   - **Apps Script 를 쓸 때**: `queue_url` 에는 배포된 **`/exec` 주소 그대로**(끝에 `/tasks` 를 붙이지 않는다)와
+     `auth_mode: "body"` 를 넣는다. `api_style` 은 `"auto"` 로 두면 `/exec` URL 을 보고 자동으로
+     `exec`(단일 엔드포인트 + 본문 `action`) 방식으로 동작한다 — 예전처럼 `/exec/tasks` 로 요청하면
+     Google 이 `HTTP 401` 로 막는다. 원인과 회귀 테스트는 `docs/LOCAL_WORKER.md` §8.
    - `allowed_tasks`는 `status_check`, `sandbox_test_file`, `safe_compute`만 허용(다른 값은 설정 검증에서 거부).
    - `min_free_disk_gb`는 40 미만으로 내릴 수 없다. `max_concurrent_jobs`/`max_concurrent_gpu_jobs`는 1만 허용.
 4) 토큰을 사용자 환경변수에 넣는다(파일·로그에 저장 금지):
@@ -38,7 +42,7 @@ setx AI_LAB_WORKER_TOKEN "여기에-작업자-토큰"
 
 ```powershell
 cd $env:LOCALAPPDATA\AiLabWorker
-.\run_worker.cmd --status   # 네트워크 없이 로컬 상태 확인
+.\run_worker.cmd --status   # 네트워크 없이 로컬 상태 확인 ("api_style_resolved": "exec" 인지 확인)
 .\run_worker.cmd --once     # 인증된 outbound 폴링 1회
 .\run_worker.cmd            # 상시 실행 (30초 주기 outbound 폴링)
 ```

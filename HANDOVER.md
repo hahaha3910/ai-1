@@ -67,6 +67,17 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.3 모의 실행 52
 - v0.6.0: `e33238a` (main) — CI run 49750826850 success (secret scan + 221 unittest, GitHub Actions 실측)
 - 전달 번들/패치: `work/ai-1-v0.5.bundle`, `work/ai-1-v0.5.patch`
 
+## 9-1. v0.6.2 — Apps Script /exec 401 수정 (GPT-DEV-035)
+- 실측 증상: Windows `--once` → `queue auth failed: HTTP 401`. 같은 `/exec` 에 PowerShell
+  `POST` + 본문 `action=tasks` 는 `ok=true, stop=true`.
+- 원인: 워커가 `queue_url(/exec)` + `/tasks` = **`/exec/tasks`** 로 요청. Apps Script 는 `/exec`
+  한 주소만 서비스하고 확장 경로는 액세스 계층에서 401/HTML(doPost 미실행). 브리지 계약은
+  `POST /exec` + 본문 `action`.
+- 수정: `api_style` (`auto`/`routes`/`exec`) — `/exec`·`/dev` URL 이면 자동 `exec`(설정 무수정),
+  302→GET / 307·308→POST 재전송 리다이렉트 핸들러, `ok`/`code`/`stop` 검증과 서버 stop 시 안전 정지,
+  poll `agent_id`·results `lease_id`/`fencing_token` 반환. 기존 로컬 큐(header/body) 호환 유지.
+- 테스트 251/251 PASS(+15), 비밀 스캔 0건. 실제 `/exec` 원격 실행은 여전히 **미실행**(별도 승인).
+
 ## 10. 미해결과 다음 작업
 1. 사용자 최소 1회(승인 후): Apps Script에 [`bridge/Code.gs`](./bridge/Code.gs) v1.3 붙여넣기 → 스크립트 속성
    `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 설정 → 웹앱 배포 → 토큰 발급(`scripts/issue_worker_token.py`) →

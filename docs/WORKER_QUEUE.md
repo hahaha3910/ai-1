@@ -10,13 +10,18 @@
 
 ### 클라이언트 설정 (`worker/config.example.json`)
 
-| 서버 | `auth_mode` | 토큰 전달 |
-| --- | --- | --- |
-| 로컬 큐 서버 | `"header"` (기본) | `GET /tasks` + `Authorization: Bearer <token>` |
-| Apps Script `/exec` | `"body"` | `POST /tasks`(그리고 모든 POST 경로) **JSON 본문의 `worker_token`만** — URL 쿼리·Authorization 헤더에 토큰을 넣지 않는다 |
+| 서버 | `api_style` | `auth_mode` | 토큰 전달 |
+| --- | --- | --- | --- |
+| 로컬 큐 서버 | `"routes"`(또는 `"auto"`→routes) | `"header"` (기본) | `GET /tasks` + `Authorization: Bearer <token>` |
+| 로컬 큐 서버(본문 토큰) | `"routes"` | `"body"` | `POST /tasks` JSON 본문 `worker_token` |
+| Apps Script `/exec` | `"exec"`(`"auto"`→`/exec` URL 이면 자동) | `"body"` | `POST <queue_url>` 한 경로 + 본문 `{"action": "tasks"\|"heartbeat"\|"results", "worker_token": ...}` — URL 쿼리·Authorization 헤더에 토큰을 넣지 않는다 |
 
 - `queue_url` 은 비워 두고, 사용자가 배포한 주소를 직접 넣는다(예시 도메인 없음).
-- `auth_mode` 는 환경변수 `AI_LAB_WORKER_AUTH_MODE` 로도 덮어쓸 수 있다.
+- `auth_mode` 는 환경변수 `AI_LAB_WORKER_AUTH_MODE` 로, `api_style` 은 `AI_LAB_WORKER_API_STYLE` 로도 덮어쓸 수 있다.
+- **Apps Script 는 `/exec` 한 주소만 서비스한다.** `queue_url` 뒤에 `/tasks` 같은 경로를 붙이면
+  Google 액세스 계층이 먼저 응답해 `HTTP 401`/HTML 이 온다(2026-12-16 실측). 그래서 `/exec` URL 에는
+  `api_style: "exec"` 가 **본문 `action`** 방식으로 보낸다 — 원인 분석은
+  [`docs/LOCAL_WORKER.md`](./LOCAL_WORKER.md) §8.
 
 > 실제 HTTPS 주소는 **사용자가 배포한 결과로만** 정해진다. 이 문서와 코드에는 예시 도메인을 적지 않는다.
 > 큐 서버는 loopback 외 바인딩을 거부하므로(`create_server` 가 `0.0.0.0` 을 거부) 공개 포트가 생기지 않는다.

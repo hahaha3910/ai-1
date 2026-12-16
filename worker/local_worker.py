@@ -26,7 +26,7 @@ from lab.optimization import DailyCallBudget, RetryPolicy, TTLCache
 from lab.timeutil import iso_now
 
 from .guard import GIB, HARD_MIN_FREE_DISK_GB, ResourceGuard
-from .queue import HttpQueueTransport, QueueAuthError, QueueError, resolve_token
+from .queue import HttpQueueTransport, QueueAuthError, QueueError, detect_api_style, resolve_token
 
 WORKER_VERSION = "0.5.0"
 ALLOWED_TASKS = ("status_check", "sandbox_test_file", "safe_compute")
@@ -84,6 +84,9 @@ class WorkerConfig:
     token_env: str = "AI_LAB_WORKER_TOKEN"
     # "header" (기본, Authorization: Bearer) 또는 "body" (Apps Script 웹앱: 헤더를 읽을 수 없음)
     auth_mode: str = "header"
+    # "auto"(기본: queue_url 이 /exec·/dev 로 끝나면 Apps Script 단일 엔드포인트 방식),
+    # "routes" (/tasks·/heartbeat·/results 경로), "exec" (POST <queue_url> + body action)
+    api_style: str = "auto"
     poll_interval_seconds: float = 30.0
     heartbeat_interval_seconds: float = 60.0
     min_free_disk_gb: float = HARD_MIN_FREE_DISK_GB
@@ -116,6 +119,9 @@ class WorkerConfig:
         if str(self.auth_mode).strip().lower() not in ("header", "body"):
             raise ValueError("auth_mode must be 'header' or 'body'")
         self.auth_mode = str(self.auth_mode).strip().lower()
+        if str(self.api_style).strip().lower() not in ("auto", "routes", "exec"):
+            raise ValueError("api_style must be 'auto', 'routes' or 'exec'")
+        self.api_style = str(self.api_style).strip().lower()
         if Path(self.stop_file).name != self.stop_file:
             raise ValueError("stop_file must be a plain filename inside the work folder")
         if Path(self.sandbox_subdir).name != self.sandbox_subdir:
@@ -147,6 +153,7 @@ def load_config(path: str | os.PathLike, environ: dict[str, str] | None = None) 
         "AI_LAB_WORKER_AGENT_ID": "agent_id",
         "AI_LAB_WORKER_QUEUE_URL": "queue_url",
         "AI_LAB_WORKER_AUTH_MODE": "auth_mode",
+        "AI_LAB_WORKER_API_STYLE": "api_style",
         "AI_LAB_WORKER_DIR": "work_dir",
     }
     for env_name, field_name in overrides.items():
@@ -315,6 +322,11 @@ class LocalWorker:
         try:
             response = self.transport.heartbeat(self.config.worker_id, payload)
         except QueueError as exc:
+            # Apps Script 는 lease 없이 오는 생존 신고를 MISSING_FIELD 로 거절한다
+            # (heartbeat 는 lease/task 를 요구). 실패가 아니라 미지원으로 기록한다.
+            if getattr(exc, "code", "") == "MISSING_FIELD":
+                self._log("heartbeat_unsupported", code=exc.code)
+                return None
             self._log("heartbeat_failed", error=str(exc))
             return None
         self.last_heartbeat_at = now
@@ -432,17 +444,23 @@ class LocalWorker:
         task_type = str(raw.get("task_type") or raw.get("type") or "").strip().lower()
         payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
         dedup_key = str(raw.get("dedup_key") or "").strip()[:128]
-        return {
+        normalized = {
             "task_id": task_id,
             "task_type": task_type,
             "payload": dict(payload),
             "dedup_key": dedup_key,
             "attempt": _parse_attempt(raw.get("attempt")),
         }
+        # 서버가 lease 를 발급했다면 결과에 그대로 돌려준다 (Apps Script 브리지·큐 서버 공통).
+        if raw.get("lease_id"):
+            normalized["lease_id"] = str(raw.get("lease_id"))[:64]
+        if raw.get("fencing_token") is not None:
+            normalized["fencing_token"] = raw.get("fencing_token")
+        return normalized
 
     @staticmethod
     def _result(task: dict, status: str, *, result: dict | None = None, error: str = "") -> dict:
-        return {
+        payload = {
             "task_id": task.get("task_id", ""),
             "worker_id": "",
             "agent_id": "",
@@ -454,6 +472,12 @@ class LocalWorker:
             "at": iso_now(),
             "version": WORKER_VERSION,
         }
+        # lease/fencing 을 발급한 서버(Apps Script 브리지)는 결과에 같은 lease 를 요구한다.
+        if task.get("lease_id"):
+            payload["lease_id"] = task["lease_id"]
+        if task.get("fencing_token") is not None:
+            payload["fencing_token"] = task["fencing_token"]
+        return payload
 
     @staticmethod
     def _payload_cache_key(task: dict) -> str:
@@ -595,14 +619,32 @@ class LocalWorker:
     # ------------------------------------------------------------------
     # Poll loop
     # ------------------------------------------------------------------
+    def _server_stop_requested(self) -> bool:
+        """True when the queue answered ``stop: true`` (server-side emergency stop)."""
+        if getattr(self.transport, "stop_signal", False):
+            if not self.stop_requested:
+                self.request_stop("server stop flag")
+            return True
+        return False
+
     def poll_once(self) -> dict:
         if self.is_stopped():
             self.heartbeat(force=True)
             return {"ok": True, "stopped": True, "results": []}
         self.heartbeat(force=False)
+        if self._server_stop_requested():
+            return {"ok": True, "stopped": True, "server_stop": True, "results": []}
         try:
-            tasks = self.transport.poll(self.config.worker_id, limit=self.config.max_concurrent_jobs)
+            tasks = self.transport.poll(
+                self.config.worker_id,
+                limit=self.config.max_concurrent_jobs,
+                agent_id=self.config.agent_id,
+            )
             self.consecutive_failures = 0
+            if self._server_stop_requested():
+                # 서버가 stop:true 를 돌려주면 받은 작업을 실행하지 않고 정지한다.
+                self._save_state()
+                return {"ok": True, "stopped": True, "server_stop": True, "results": []}
         except QueueAuthError as exc:
             self.consecutive_failures += 1
             self._log("poll_auth_error", error=str(exc))
@@ -650,6 +692,8 @@ def read_status(config: WorkerConfig) -> dict:
         "work_dir": str(work_dir),
         "stop_flag": (work_dir / config.stop_file).exists(),
         "queue_url_configured": bool(config.queue_url),
+        "api_style": config.api_style,
+        "api_style_resolved": detect_api_style(config.queue_url) if config.api_style == "auto" and config.queue_url else config.api_style,
         "allowed_tasks": list(config.allowed_tasks),
         "min_free_disk_gb": config.min_free_disk_gb,
     }
@@ -708,7 +752,11 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     transport = HttpQueueTransport(
-        config.queue_url, token, timeout=config.request_timeout_seconds, auth_mode=config.auth_mode
+        config.queue_url,
+        token,
+        timeout=config.request_timeout_seconds,
+        auth_mode=config.auth_mode,
+        api_style=config.api_style,
     )
     worker = LocalWorker(config, transport)
     if args.once:

@@ -61,3 +61,14 @@ python3 -m lab.queue_server --state-dir state/queue --tokens-file <registry.json
 python3 -m lab.queue_server --state-dir state/queue --enqueue <tasks.json>
 python3 -m lab.queue_server --state-dir state/queue --stop
 ```
+
+## 5. Apps Script 연동 규칙 (GPT-DEV-035)
+- Apps Script 웹앱은 **배포 주소 `/exec` 한 곳**만 서비스한다. `queue_url` 뒤에 `/tasks` 같은 경로를
+  붙이면(`/exec/tasks`) Google 액세스 계층이 먼저 응답해 **HTTP 401 + HTML** 이 오고 `doPost` 는
+  실행되지 않는다(2026-12-16 사용자 PC 실측 + 공개 사례). Apps Script 에는 **`POST /exec` +
+  본문 `action`** 방식만 쓴다(`api_style="exec"`, `/exec`·`/dev` URL 이면 `auto` 로 자동 선택).
+- `POST /exec` 의 `302` 는 일회용 `script.googleusercontent.com/macros/echo` 로 가는 정상 동작이다.
+  두 번째 홉은 **GET**(본문 없음)이어야 하며, `307`/`308` 만 같은 POST + 본문을 다시 보낸다.
+- Apps Script 는 상태코드를 못 바꾸므로 **인증 실패도 HTTP 200 + `ok:false` + `code`**, 긴급 정지는
+  `stop:true` 로 온다. 클라이언트는 `ok`/`code`/`stop` 을 반드시 해석하고, `stop:true` 면 작업을
+  실행하지 않고 STOP 파일을 만든다.

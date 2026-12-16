@@ -4,6 +4,7 @@
   "work_dir": "%LOCALAPPDATA%/AiLabWorker",
   "queue_url": "",
   "auth_mode": "header",
+  "api_style": "auto",
   "token_env": "AI_LAB_WORKER_TOKEN",
   "poll_interval_seconds": 30,
   "heartbeat_interval_seconds": 60,

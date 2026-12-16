@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.2
+- Apps Script `/exec` compatibility mode (GPT-DEV-035), fixing the real Windows `--once`
+  `HTTP 401`:
+  - Root cause: the worker's `auth_mode="body"` poll appended `/tasks` to the configured
+    `queue_url`, so an `/exec` deployment address became `.../exec/tasks`. Apps Script serves
+    the deployed web app only at `/exec`; an extra path segment is answered by Google's access
+    layer (`HTTP 401` + HTML, `doPost` never runs) for anonymous POSTs, and the bridge
+    (`bridge/Code.gs`) has no suffix routes anyway — it takes `POST /exec` with a JSON body
+    `action`.
+  - `worker/queue.py`: new `api_style` (`auto` | `routes` | `exec`). `auto` picks `exec` when
+    `queue_url` ends in `/exec`/`/dev`, so the Apps Script URL needs no config change;
+    `exec` posts to the single endpoint with `action` (`tasks`/`heartbeat`/`results`) and the
+    token in the body only. Route-style header/body modes are unchanged.
+  - Redirect handling: `302`/`303` follow as `GET` (Apps Script's one-time echo URL, browser
+    semantics), `307`/`308` re-send the same `POST` body, max 6 hops, non-http(s) schemes
+    rejected; only the final hop's host is remembered (never the one-time query key).
+  - Response validation: `ok:false` raises `QueueError` carrying the server `code` (auth codes
+    raise `QueueAuthError`), non-JSON/HTML answers raise `NOT_JSON` with status and
+    content-type only, and `stop:true` sets `transport.stop_signal` — `poll_once` then creates
+    the STOP file and runs nothing (server emergency stop = safe stop).
+  - Compatibility details for the bridge: poll sends `agent_id` (`WORKER_AGENT_REQUIRED`
+    otherwise) and results return the server-issued `lease_id`/`fencing_token`; a stateless
+    heartbeat rejected with `MISSING_FIELD` is logged as `heartbeat_unsupported`, not a failure.
+  - `WorkerConfig.api_style` (+ `AI_LAB_WORKER_API_STYLE`), `config.example.json`, `--status`
+    shows `api_style_resolved` without network.
+  - Docs: `docs/LOCAL_WORKER.md` §8 (evidence, root cause, redirect, tests, user update
+    commands), `docs/WORKER_QUEUE.md` client settings.
+  - Tests: 251 unit tests (236 + 15 in `tests/test_apps_script_transport.py` covering
+    `/exec` auto-detection, single-endpoint `action` calls, the `401` regression, 302/307
+    redirects, `ok`/`code`/`stop` handling, route-style regression and the worker end-to-end),
+    `tests.test_security` 0 findings.
+
 ## 0.6.1
 - POST-body-only authentication (GPT-DEV-034):
   - `bridge/Code.gs` (v1.3.0, public-safe copy) + `bridge/README.md` deployment procedure:

@@ -138,3 +138,101 @@ lab/
   queue_server.py      인증 큐 서버(해시 토큰·lease·fencing·dedup·attempt·STOP, loopback 전용)
 README_WINDOWS.md      Windows 설치·운영 안내
 ```
+
+## 8. Apps Script `/exec` 전용 호환 모드 (GPT-DEV-035)
+
+### 8.1 실제 증상 (2026-12-16, 사용자 Windows PC)
+
+| 항목 | 값 |
+| --- | --- |
+| 실행 | `run_worker.cmd --once` (수정 전 v0.6.1 워커) |
+| 설정 | `config.json` 의 `queue_url` = 배포된 `/exec` URL, `auth_mode: "body"` |
+| 결과 | `{"ok": false, "error": "queue auth failed: HTTP 401", "results": []}` |
+| 대조 실험 | 같은 PC·같은 `/exec` URL 로 PowerShell `POST` + JSON 본문 `{"action":"tasks", "worker_token": ...}` → `ok=true, stop=true` (긴급정지 TRUE 상태), 잘못된 토큰은 거부됨 |
+
+대조 실험은 Apps Script 쪽이 정상이라는 증거다. 401 은 **워커가 만든 URL** 에서 났다.
+
+### 8.2 원인
+
+1. **경로 결합(직접 원인)** — 수정 전 `HttpQueueTransport` 는 `auth_mode="body"` 에서
+   `base_url + "/tasks"` 로 요청했다. `queue_url` 이 `/exec` 이므로 실제 요청은 `.../exec/tasks` 가 된다.
+   Apps Script 웹앱은 **배포 주소 `/exec` 자체**에만 서비스된다. `/exec/<추가 경로>` 는 `e.pathInfo` 로
+   전달되기 *전에* Google 액세스 계층이 응답하며, 익명(로그인·쿠키 없는) POST 에서는 **첫 홉에서
+   HTTP 401 + HTML** 이 오고 `doPost` 는 실행되지 않는다(공개 사례: Apps Script 이슈 트래커의
+   "Web app with anonymous access returns 401 before doPost execution", 요청 경로 `/exec/<path>`).
+   사용자가 본 `HTTP 401` 과 일치한다.
+2. **브리지 계약과 불일치** — `bridge/Code.gs` v1.3.0 은 경로 접미사 방식이 아니라
+   **`POST /exec` 한 엔드포인트 + JSON 본문 `action`** 방식이다(`WORKER_ROUTES`:
+   `tasks`, `lease`, `heartbeat`, `checkpoint`, `results`, `complete`, `handoff`,
+   `handoff/accept`, `handoff/cancel`). 즉 `/exec/tasks` 라는 경로는 브리지에 존재하지 않는다.
+3. **응답 봉투 미해석** — Apps Script 는 인증·권한 실패도 **HTTP 200 + `{"ok": false, "code": ...}`**
+   로, 긴급 정지는 **`stop: true`** 로 알린다(ContentService 는 상태코드를 못 바꾼다). 수정 전 워커는
+   `ok`/`stop` 을 읽지 않아 서버 정지 신호를 무시했다.
+
+### 8.3 리다이렉트 동작
+
+- `POST https://script.google.com/macros/s/<배포ID>/exec` → **302** + `Location: https://script.googleusercontent.com/macros/echo?user_content_key=...`
+- 브라우저는 이 두 번째 홉을 **GET**(본문 없음)으로 보낸다. 스크립트는 첫 홉에서 이미 실행되었고
+  결과만 일회용 URL 에서 받아오는 구조다. Python `urllib` 기본 `HTTPRedirectHandler` 도 302 에서
+  POST→GET 으로 바꾸고 본문을 버리므로 이 경로는 정상 동작한다.
+- 다만 **307/308 은 "같은 요청을 다시"** 라는 뜻이고, stdlib 핸들러는 POST 리다이렉트에서 예외를
+  던진다. 그래서 전용 핸들러(`_QueueRedirectHandler`)로 307/308 은 **같은 POST + 본문 재전송**,
+  301/302/303 은 GET, 최대 6회, http/https 외 스킴은 차단한다.
+- 진단용으로 마지막 홉의 **호스트만** 기억한다(`final_host`). `user_content_key` 같은 쿼리 값은
+  비밀일 수 있어 기록하지 않는다.
+
+### 8.4 수정 (호환 모드)
+
+`worker/queue.py` 에 `api_style` 을 추가했다. **기존 로컬 큐 호환은 그대로**다.
+
+| `api_style` | 대상 | 요청 |
+| --- | --- | --- |
+| `auto`(기본) | — | `queue_url` 경로가 `/exec`·`/dev` 로 끝나면 `exec`, 그 외 `routes` |
+| `routes` | `lab/queue_server.py` 등 경로형 큐 | `header`: `GET /tasks?...` + `Authorization: Bearer` / `body`: `POST /tasks` / `POST /heartbeat` / `POST /results` |
+| `exec` | Apps Script 웹앱(`/exec`) | `POST <queue_url>` + 본문 `{"action": "tasks"\|"heartbeat"\|"results", "worker_token": ..., ...}` (토큰은 본문에만, 헤더·쿼리 없음) |
+
+`queue_url` 이 `/exec` 이면 **설정을 바꾸지 않아도** 자동으로 `exec` 로 동작한다. 명시하려면
+`config.json` 의 `api_style` 또는 환경변수 `AI_LAB_WORKER_API_STYLE` 을 쓴다
+(우선순위: 환경변수 > `config.json` > `auto`). `--status` 는 네트워크 없이
+`api_style_resolved` 를 보여준다.
+
+추가로 맞춘 것:
+
+- **`agent_id` 전송**: 브리지 `workerPoll_` 는 `agent_id` 가 없으면 `WORKER_AGENT_REQUIRED` 로 거절한다.
+  이제 poll 이 `config.agent_id` 를 함께 보낸다(큐 서버도 같은 필드를 받는다).
+- **lease/fencing 반환**: 브리지가 발급한 `lease_id`·`fencing_token` 을 작업 결과에 그대로 실어 보낸다
+  (`workerComplete_` 는 lease 일치를 요구한다). 큐 서버도 "보내면 검증" 규칙으로 동일하게 동작한다.
+- **`ok`/`code`/`stop` 검증**: `ok:false` 는 `code` 를 담은 `QueueError`(토큰·권한 코드는 `QueueAuthError`),
+  `stop:true` 는 `transport.stop_signal` 로 기록하고 `LocalWorker.poll_once` 가 **STOP 파일을 만들고
+  받은 작업을 실행하지 않는다**(서버 긴급 정지 = 안전 정지).
+- **비JSON 응답**: 상태코드·`content-type` 만 담아 오류를 올린다(HTML 본문·토큰·URL 은 기록하지 않음).
+- **heartbeat**: Apps Script 는 lease 없는 생존 신고를 `MISSING_FIELD` 로 거절하므로 실패가 아니라
+  `heartbeat_unsupported` 로 기록한다.
+
+### 8.5 회귀 테스트 (`tests/test_apps_script_transport.py`, 15건)
+
+| 검증 | 내용 |
+| --- | --- |
+| `/exec` 자동 인식 | `/exec`·`/dev`·`/exec/` → `exec`, 일반 URL → `routes` |
+| 단일 엔드포인트 | POST 경로가 정확히 `/exec`(즉 `/exec/tasks` 아님), 본문 `action=tasks`, 토큰은 본문에만, `Authorization` 헤더 없음 |
+| action 분기 | `heartbeat`·`results` 가 각각의 `action` 으로 나감 |
+| 401 재현 | 경로 방식으로 `/exec` 에 붙이면 `HTTP 401` → 원인·해결(`api_style=exec`) 안내를 담은 `QueueAuthError` |
+| 302 | POST → GET(본문 없음)로 따라가 결과 수신, 마지막 홉 호스트만 기록 |
+| 307 | 같은 POST + 본문 재전송 |
+| 응답 검증 | `ok:false` + `code`, 잘못된 토큰 → `QueueAuthError(WORKER_TOKEN_INVALID)`, HTML → `NOT_JSON`(본문 미노출), `stop:true` → `stop_signal` |
+| 로컬 큐 호환 | `body` 모드 `POST /api/tasks`, `header` 모드 `GET /api/tasks` + Bearer 모두 유지 |
+| 워커 종단 | `/exec` 상대 `poll_once` 1회: `action=tasks` → `status_check` 실행 → `action=results`(task_id·lease·token), 로그에 토큰 없음, `heartbeat_unsupported` 기록 |
+| 서버 stop | `stop:true` 응답 시 작업 실행 없이 STOP 파일 생성 |
+| 설정 | `api_style` 검증·환경변수 우선순위·`config.example.json` 기본값 |
+
+### 8.6 사용자 최소 업데이트
+
+```powershell
+cd <저장소 폴더>
+git pull                     # 이 수정(커밋 해시는 REPORT 참고)
+cd $env:LOCALAPPDATA\AiLabWorker
+.\run_worker.cmd --status    # 네트워크 없음. "api_style_resolved": "exec" 확인
+```
+
+`config.json` 은 그대로 둔다(`queue_url` = `/exec` URL, `auth_mode: "body"`).
+`--once`(실제 원격 폴링)는 **별도 승인 후**에만 실행한다. 긴급 정지(STOP)는 계속 유지한다.
