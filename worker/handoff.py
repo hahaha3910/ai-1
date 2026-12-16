@@ -28,6 +28,24 @@ from lab.timeutil import iso_now
 
 LEASE_OWNERS = ("pickle-1", "pickle-2")
 HANDOFF_STATUSES = ("OFFERED", "ACCEPTED", "COMPLETED", "CANCELLED")
+DEFAULT_ATTEMPT = 1
+
+
+def normalize_attempt(value: Any) -> int:
+    """Optional retry counter ``attempt`` shared with worker/queue.py (int >= 1, default 1)."""
+    if value is None or value == "":
+        return DEFAULT_ATTEMPT
+    if isinstance(value, bool):
+        raise HandoffError("attempt must be a positive integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise HandoffError("attempt must be a positive integer")
+    try:
+        attempt = int(value)
+    except (TypeError, ValueError) as exc:
+        raise HandoffError("attempt must be a positive integer") from exc
+    if attempt < 1:
+        raise HandoffError("attempt must be >= 1")
+    return attempt
 
 
 class HandoffError(RuntimeError):
@@ -140,10 +158,11 @@ class HandoffStore:
         lease = self.active_lease(task_id)
         return lease["owner"] if lease else None
 
-    def acquire(self, task_id: str, owner: str, *, ttl_seconds: float | None = None) -> dict[str, Any]:
+    def acquire(self, task_id: str, owner: str, *, ttl_seconds: float | None = None, attempt: int = DEFAULT_ATTEMPT) -> dict[str, Any]:
         owner = self._valid_owner(owner)
         if not str(task_id or "").strip():
             raise HandoffError("task_id is required")
+        attempt_value = normalize_attempt(attempt)
         with self._lock:
             active = self._active_lease_locked(task_id)
             if active is not None:
@@ -160,6 +179,7 @@ class HandoffStore:
                 "task_id": task_id,
                 "owner": owner,
                 "fencing_token": token,
+                "attempt": attempt_value,
                 "acquired_at": now,
                 "expires_at": now + ttl,
             }
@@ -223,6 +243,7 @@ class HandoffStore:
     def _checkpoint_body(
         task_id: str, owner: str, progress: str, remaining: list, files: list,
         test_status: str, state: dict, dedup_key: str, fencing_token: int,
+        attempt: int = DEFAULT_ATTEMPT,
     ) -> dict[str, Any]:
         return {
             "task_id": task_id,
@@ -234,6 +255,7 @@ class HandoffStore:
             "state": copy.deepcopy(dict(state or {})),
             "dedup_key": str(dedup_key or ""),
             "fencing_token": int(fencing_token),
+            "attempt": normalize_attempt(attempt),
         }
 
     def save_checkpoint(
@@ -248,6 +270,7 @@ class HandoffStore:
         state: dict | None = None,
         dedup_key: str = "",
         fencing_token: int | None = None,
+        attempt: int | None = None,
     ) -> dict[str, Any]:
         owner = self._valid_owner(owner)
         with self._lock:
@@ -258,9 +281,13 @@ class HandoffStore:
                 raise LeaseConflict(f"task {task_id} is leased by {lease['owner']}, not {owner}")
             if fencing_token is not None and int(fencing_token) != int(lease["fencing_token"]):
                 raise LeaseConflict("stale fencing token — lease was taken over")
+            attempt_value = normalize_attempt(
+                attempt if attempt is not None else lease.get("attempt", DEFAULT_ATTEMPT)
+            )
             body = self._checkpoint_body(
                 task_id, owner, progress, list(remaining or []), list(files or []),
                 test_status, dict(state or {}), dedup_key, int(lease["fencing_token"]),
+                attempt_value,
             )
             checkpoint_id = "HCK-" + uuid.uuid4().hex[:12]
             record = {
@@ -279,14 +306,16 @@ class HandoffStore:
             record = self._state["checkpoints"].get(checkpoint_id)
             if record is None:
                 raise HandoffError(f"checkpoint not found: {checkpoint_id}")
-            body = {
-                key: record.get(key)
-                for key in ("task_id", "owner", "progress", "remaining", "files",
-                            "test_status", "state", "dedup_key", "fencing_token")
-            }
+            keys = ["task_id", "owner", "progress", "remaining", "files",
+                    "test_status", "state", "dedup_key", "fencing_token"]
+            if "attempt" in record:
+                keys.append("attempt")
+            body = {key: record.get(key) for key in keys}
             if _digest(body) != record.get("sha256"):
                 raise CheckpointCorrupt(f"checkpoint checksum mismatch: {checkpoint_id}")
-            return copy.deepcopy(record)
+            result = copy.deepcopy(record)
+            result["attempt"] = int(result.get("attempt", DEFAULT_ATTEMPT))
+            return result
 
     # ------------------------------------------------------------------
     # Handoff flow
@@ -304,6 +333,7 @@ class HandoffStore:
         test_status: str = "unknown",
         state: dict | None = None,
         dedup_key: str = "",
+        attempt: int | None = None,
     ) -> dict[str, Any]:
         from_owner = self._valid_owner(from_owner)
         to_owner = self._valid_owner(to_owner)
@@ -327,6 +357,7 @@ class HandoffStore:
                 state=state,
                 dedup_key=dedup_key,
                 fencing_token=lease["fencing_token"],
+                attempt=attempt,
             )
             handoff_id = "HND-" + uuid.uuid4().hex[:10]
             record = {
@@ -337,6 +368,7 @@ class HandoffStore:
                 "checkpoint_id": checkpoint["checkpoint_id"],
                 "reason": str(reason),
                 "status": "OFFERED",
+                "attempt": checkpoint["attempt"],
                 "created_at": iso_now(),
                 "accepted_at": "",
                 "accepted_by": "",
@@ -385,7 +417,7 @@ class HandoffStore:
             if record["status"] != "OFFERED":
                 raise HandoffError(f"handoff is {record['status']}, not OFFERED")
             self.get_checkpoint(record["checkpoint_id"])  # verify before taking over
-            lease = self.acquire(record["task_id"], to_owner)
+            lease = self.acquire(record["task_id"], to_owner, attempt=int(record.get("attempt", DEFAULT_ATTEMPT)))
             record["status"] = "ACCEPTED"
             record["accepted_at"] = iso_now()
             record["accepted_by"] = to_owner
@@ -416,6 +448,7 @@ class HandoffStore:
             "files": checkpoint["files"],
             "test_status": checkpoint["test_status"],
             "state": checkpoint["state"],
+            "attempt": checkpoint.get("attempt", DEFAULT_ATTEMPT),
         }
 
     def complete(self, handoff_id: str, to_owner: str, *, result_ref: str = "") -> dict[str, Any]:
@@ -443,13 +476,22 @@ class HandoffStore:
     # ------------------------------------------------------------------
     # Routing: keep / hand over / both-unavailable wait + report
     # ------------------------------------------------------------------
-    def report_waiting(self, task_id: str, *, owners: tuple[str, ...] | list[str] = LEASE_OWNERS, reason: str = "") -> dict[str, Any]:
+    def report_waiting(
+        self,
+        task_id: str,
+        *,
+        owners: tuple[str, ...] | list[str] = LEASE_OWNERS,
+        reason: str = "",
+        attempt: int = DEFAULT_ATTEMPT,
+    ) -> dict[str, Any]:
+        attempt_value = normalize_attempt(attempt)
         with self._lock:
             event = self._event(
                 "BOTH_UNAVAILABLE_WAITING",
                 task_id=task_id,
                 owners=list(owners),
                 reason=str(reason),
+                attempt=attempt_value,
                 reported=True,
                 message="피클 1·피클 2 모두 사용 불가 — 작업을 대기 상태로 두고 보고합니다",
             )
@@ -463,12 +505,14 @@ class HandoffStore:
         *,
         available: dict[str, bool],
         reason: str = "",
+        attempt: int = DEFAULT_ATTEMPT,
     ) -> dict[str, Any]:
         """Decide what to do when the current owner loses capacity."""
         current_owner = self._valid_owner(current_owner)
+        attempt_value = normalize_attempt(attempt)
         other = "pickle-2" if current_owner == "pickle-1" else "pickle-1"
         if available.get(current_owner, False):
-            return {"action": "KEEP", "task_id": task_id, "owner": current_owner}
+            return {"action": "KEEP", "task_id": task_id, "owner": current_owner, "attempt": attempt_value}
         if available.get(other, False):
             return {
                 "action": "HANDOFF",
@@ -476,8 +520,11 @@ class HandoffStore:
                 "from_owner": current_owner,
                 "to_owner": other,
                 "reason": reason,
+                "attempt": attempt_value,
             }
-        waiting = self.report_waiting(task_id, owners=[current_owner, other], reason=reason)
+        waiting = self.report_waiting(
+            task_id, owners=[current_owner, other], reason=reason, attempt=attempt_value
+        )
         return {"action": "WAIT", "task_id": task_id, **waiting}
 
     def events(self, limit: int = 50) -> list[dict[str, Any]]:

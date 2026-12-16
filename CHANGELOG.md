@@ -16,6 +16,9 @@
 - Pickle-1 ↔ Pickle-2 checkpoint handoff (`worker/handoff.py`): atomic lease with
   fencing token, checksummed checkpoint, handoff/accept/resume/complete, and
   wait + report when both owners are unavailable.
+- Optional `attempt` field (integer >= 1, default 1) in the queue task/result schema
+  (`worker/queue.py`) and lease/checkpoint/handoff records (`worker/handoff.py`),
+  agreed with Pickle-2 for retry-count tracking (GPT-DEV-027).
 - Docs: `docs/REALTIME_FEASIBILITY.md`, `docs/LOCAL_WORKER.md`,
   `docs/RESOURCE_OPTIMIZATION.md`, `README_WINDOWS.md`,
   `scripts/install_worker.ps1` (non-admin), `scripts/benchmark_v05.py`.

@@ -1,0 +1,44 @@
+# KNOWLEDGE — 검증된 지식과 재현 방법
+
+버전: v0.5.0 · 2026-12-16 · Pickle-1 · 비용 0원
+
+## 1. 재현 테스트 (신규 AI 온보딩용, 약 6초)
+```bash
+python3 -m unittest discover -s tests          # 156 tests OK
+python3 -m unittest tests.test_security -v     # 비밀 스캔 0건
+python3 scripts/benchmark_v05.py               # 최적화 전후 JSON 출력
+```
+
+## 2. 검증된 사실
+- Python 3.12 표준 라이브러리만으로 전체 기능·테스트 동작(외부 패키지 0).
+- v0.4 pytest 아님 → `unittest` 152개: 30초 폴링/백오프/핑거프린트 캐시, 타임라인, 완료 감지,
+  별칭 검증, dedup, 원자적 롤백, 토론 3회 상한/승인 큐, 루프백 서버.
+- v0.5 신규:
+  - 체크포인트: SHA-256 체크섬, 변조 시 `CheckpointCorruptError`, 복원 전 체크포인트 자동 저장,
+    보존 정리는 자체 `CP-*.json`만 대상.
+  - dedup 원장(`state/dedup.json`): 재시작·스냅샷 지연 시에도 중복 차단.
+  - 승인 게이트: 키워드(설치·결제·게시·삭제·배포 등)/`task_type`/`requires_approval`/비용>0 →
+    `PENDING_APPROVAL`(HTTP 202), 승인 1회 소비 후에만 기록.
+  - 최적화 벤치마크(동일 작업 30건): 호출 36→3(91.67%↓), 토큰 추정 29,639→184(99.38%↓),
+    품질 동일 1.0, 비용 0원. 토큰은 문자수//4 추정치(실 API 계측 아님).
+  - 워커: 화이트리스트 3종, 샌드박스 경로 이탈·심볼릭 링크 차단, 디스크 40GB 하한·다운로드 전 검사,
+    RAM 88% 상한, 작업/GPU 동시 1개 lease 잠금, STOP 파일, TTL 캐시, delta 결과 전달.
+  - 인계: 원자적 lease + fencing token, 체크섬 체크포인트, accept 멱등, 양쪽 부족 시
+    `BOTH_UNAVAILABLE_WAITING` 대기·보고.
+- GitHub App 권한 경계: `hahaha3910/ai-1` Contents read/write로 일반 파일 푸시·브랜치 생성/삭제·PR 생성 가능.
+  단 `.github/workflows/` 경로 푸시는 `workflows` 권한이 없으면 거부됨(실측 오류 메시지 확인).
+
+## 3. 가설 / 미검증
+- Vooy(부이 1) 공식 즉시 트리거/webhook은 확인 전까지 미지원으로 간주(GPT-DEV-015 담당).
+- 사용자 Windows PC의 실제 디스크/RAM/GPU 수치는 작업관리자 제공값 기준이며, 워커 실기동 벤치마크는 미실시.
+- ChatGPT Plus/Pro 구독은 API 호출 권한을 제공하지 않는다는 공개 약관 기준 정리(실제 API 키 미보유).
+
+## 4. 자주 쓰는 명령
+```bash
+# 데모 서버
+python3 app.py --demo
+# 워커 오프라인 상태/정지/재개 (config.json의 work_dir 기준)
+python3 -m worker.local_worker --config path/to/config.json --status
+python3 -m worker.local_worker --config path/to/config.json --stop
+python3 -m worker.local_worker --config path/to/config.json --resume
+```

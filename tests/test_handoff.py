@@ -10,6 +10,7 @@ from worker.handoff import (
     HandoffError,
     HandoffStore,
     LeaseConflict,
+    normalize_attempt,
 )
 
 
@@ -44,6 +45,41 @@ class HandoffTests(unittest.TestCase):
             self.store.renew("T-exp", "pickle-1", 1)
         with self.assertRaises(LeaseConflict):
             self.store.save_checkpoint("T-exp", "pickle-1", progress="stale")
+
+    def test_attempt_field_defaults_and_propagates(self):
+        self.assertEqual(normalize_attempt(None), 1)
+        self.assertEqual(normalize_attempt(""), 1)
+        self.assertEqual(normalize_attempt(3), 3)
+        for bad in (0, -1, "abc", True):
+            with self.assertRaises(HandoffError):
+                normalize_attempt(bad)
+
+        lease = self.store.acquire("T-att", "pickle-1", attempt=2)
+        self.assertEqual(lease["attempt"], 2)
+        default_cp = self.store.save_checkpoint("T-att", "pickle-1", progress="p1")
+        self.assertEqual(default_cp["attempt"], 2)  # inherits the lease attempt
+        explicit_cp = self.store.save_checkpoint("T-att", "pickle-1", progress="p2", attempt=4)
+        self.assertEqual(explicit_cp["attempt"], 4)
+        self.assertEqual(self.store.get_checkpoint(explicit_cp["checkpoint_id"])["attempt"], 4)
+
+        offer = self.store.handoff("T-att", "pickle-1", "pickle-2", "retry", dedup_key="att-key", attempt=5)
+        self.assertEqual(offer["handoff"]["attempt"], 5)
+        self.assertEqual(offer["checkpoint"]["attempt"], 5)
+        accepted = self.store.accept(offer["handoff"]["handoff_id"], "pickle-2")
+        self.assertEqual(accepted["lease"]["attempt"], 5)
+        self.assertEqual(accepted["resume"]["attempt"], 5)
+
+        wait = self.store.route("T-att", "pickle-1", available={"pickle-1": False, "pickle-2": False}, attempt=3)
+        self.assertEqual(wait["attempt"], 3)
+        keep = self.store.route("T-att", "pickle-1", available={"pickle-1": True, "pickle-2": True}, attempt=2)
+        self.assertEqual(keep["attempt"], 2)
+
+        # changing attempt after save breaks the checksum
+        path_text = self.store.path.read_text(encoding="utf-8")
+        self.store.path.write_text(path_text.replace('"attempt": 4', '"attempt": 9', 1), encoding="utf-8")
+        reloaded = HandoffStore(self.dir, clock=self.clock.now)
+        with self.assertRaises(CheckpointCorrupt):
+            reloaded.get_checkpoint(explicit_cp["checkpoint_id"])
 
     def test_checkpoint_requires_active_lease_and_is_checksummed(self):
         with self.assertRaises(HandoffError):

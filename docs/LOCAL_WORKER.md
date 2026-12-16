@@ -45,15 +45,18 @@
 
 | 메서드 | 경로 | 요청 | 응답 |
 | --- | --- | --- | --- |
-| GET | `/tasks?worker_id=<id>&limit=1` | - | `{"tasks": [{"task_id","task_type","payload","dedup_key"}]}` |
+| GET | `/tasks?worker_id=<id>&limit=1` | - | `{"tasks": [{"task_id","task_type","payload","dedup_key","attempt"}]}` |
 | POST | `/heartbeat` | 작업자 상태·자원·예산·캐시 지표 | `{"ok": true}` |
-| POST | `/results` | 결과(첫 전송 전체, 이후 변경분 delta만) | `{"ok": true}` |
+| POST | `/results` | 결과(첫 전송 전체, 이후 변경분 delta만) + `attempt` | `{"ok": true}` |
 
-작업 형식 예:
+작업 형식 예(선택 필드 `attempt`: 정수, 기본값 1 — 피클 2와 합의된 재시도 횟수 추적용 호환 필드):
 ```json
-{"task_id": "T-100", "task_type": "safe_compute", "dedup_key": "t-100-v1",
+{"task_id": "T-100", "task_type": "safe_compute", "dedup_key": "t-100-v1", "attempt": 1,
  "payload": {"op": "mean", "numbers": [1, 2, 3]}}
 ```
+`attempt`는 생략하면 1로 정규화되고(음수·불리언·소수 거부), 작업 결과·부분(delta) 결과·heartbeat
+결과 전송에 그대로 유지된다. lease/체크포인트/인계 기록(`handoff.py`)에도 같은 `attempt` 필드가
+포함되어 피클 1↔2가 같은 재시도 횟수를 공유한다.
 허용 작업:
 - `status_check`: 워커 상태·자원 스냅샷·예산·캐시 지표 반환.
 - `sandbox_test_file`: `{"name": "probe.txt", "content": "..."}` → 전용 sandbox에 쓰고 검증 후 유지.
@@ -69,8 +72,8 @@
 
 - **lease**: 소유자(`pickle-1`/`pickle-2`)별 1개, `fencing_token` 증가. 다른 소유자가 활성
   lease를 가져가면 `LeaseConflict`. 오래된 토큰으로 갱신/체크포인트 쓰기를 거부.
-- **체크포인트**: 진행률, 남은 작업, 파일 참조, 테스트 상태, 상태 데이터, `dedup_key`를
-  SHA-256 체크섬과 함께 저장. 읽을 때 체크섬 불일치면 `CheckpointCorrupt`.
+- **체크포인트**: 진행률, 남은 작업, 파일 참조, 테스트 상태, 상태 데이터, `dedup_key`,
+  `attempt`(선택, 기본 1, lease에서 상속)를 SHA-256 체크섬과 함께 저장. 읽을 때 체크섬 불일치면 `CheckpointCorrupt`.
 - **인계 흐름**: `acquire` → `handoff`(체크포인트 저장 + lease 반납 + OFFERED) →
   `accept`(체크섬 검증 + 새 fencing token으로 lease 획득, 중복 accept는 멱등) →
   `complete`(lease 반납 + 중복 원장 기록).

@@ -18,6 +18,33 @@ class QueueError(RuntimeError):
     """Any queue transport failure."""
 
 
+DEFAULT_ATTEMPT = 1
+
+
+def normalize_attempt(value: Any) -> int:
+    """Validate the optional retry counter ``attempt`` (integer >= 1, default 1)."""
+    if value is None or value == "":
+        return DEFAULT_ATTEMPT
+    if isinstance(value, bool):
+        raise QueueError("attempt must be a positive integer")
+    if isinstance(value, float) and not value.is_integer():
+        raise QueueError("attempt must be a positive integer")
+    try:
+        attempt = int(value)
+    except (TypeError, ValueError) as exc:
+        raise QueueError("attempt must be a positive integer") from exc
+    if attempt < 1:
+        raise QueueError("attempt must be >= 1")
+    return attempt
+
+
+def _lenient_attempt(value: Any) -> int:
+    try:
+        return normalize_attempt(value)
+    except QueueError:
+        return DEFAULT_ATTEMPT
+
+
 class QueueAuthError(QueueError):
     """Missing or rejected worker token."""
 
@@ -94,7 +121,14 @@ class HttpQueueTransport:
         tasks = response.get("tasks")
         if not isinstance(tasks, list):
             raise QueueError("queue response missing tasks list")
-        return [task for task in tasks if isinstance(task, dict)]
+        normalized: list[dict] = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            item = dict(task)
+            item["attempt"] = _lenient_attempt(item.get("attempt"))
+            normalized.append(item)
+        return normalized
 
     def heartbeat(self, worker_id: str, payload: dict) -> dict:
         body = dict(payload)
@@ -104,6 +138,7 @@ class HttpQueueTransport:
     def submit(self, worker_id: str, result: dict) -> dict:
         body = dict(result)
         body["worker_id"] = worker_id
+        body["attempt"] = _lenient_attempt(body.get("attempt"))
         return self._request("POST", "/results", body)
 
 
@@ -119,7 +154,9 @@ class InMemoryQueueTransport:
         self.fail_next_submit: int = 0
 
     def push(self, task: dict) -> None:
-        self.pending.append(dict(task))
+        item = dict(task)
+        item["attempt"] = _lenient_attempt(item.get("attempt"))
+        self.pending.append(item)
 
     def poll(self, worker_id: str, *, limit: int = 1) -> list[dict]:
         if self.fail_next_poll > 0:
@@ -144,5 +181,6 @@ class InMemoryQueueTransport:
             raise QueueError("simulated submit failure")
         body = dict(result)
         body["worker_id"] = worker_id
+        body["attempt"] = _lenient_attempt(body.get("attempt"))
         self.results.append(body)
         return {"ok": True}

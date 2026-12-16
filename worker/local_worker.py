@@ -37,6 +37,18 @@ MAX_TEXT_BYTES = 65536
 MAX_COMPUTE_ITEMS = 10000
 MAX_AI_CALLS_PER_TASK = 100
 STATE_RETENTION = 200
+DEFAULT_ATTEMPT = 1
+
+
+def _parse_attempt(value: Any) -> int:
+    """Optional retry counter shared with queue/handoff schemas (int >= 1, default 1)."""
+    if value is None or value == "" or isinstance(value, bool):
+        return DEFAULT_ATTEMPT
+    try:
+        attempt = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_ATTEMPT
+    return attempt if attempt >= 1 else DEFAULT_ATTEMPT
 
 
 class TaskRejected(Exception):
@@ -419,6 +431,7 @@ class LocalWorker:
             "task_type": task_type,
             "payload": dict(payload),
             "dedup_key": dedup_key,
+            "attempt": _parse_attempt(raw.get("attempt")),
         }
 
     @staticmethod
@@ -428,6 +441,7 @@ class LocalWorker:
             "worker_id": "",
             "agent_id": "",
             "task_type": task.get("task_type", ""),
+            "attempt": _parse_attempt(task.get("attempt")),
             "status": status,
             "result": result or {},
             "error": error,
@@ -446,8 +460,8 @@ class LocalWorker:
             self.metrics["rejected"] += 1
             return {
                 "task_id": "", "worker_id": self.config.worker_id, "agent_id": self.config.agent_id,
-                "task_type": "", "status": "REJECTED", "result": {}, "error": "유효하지 않은 작업 형식",
-                "at": iso_now(), "version": WORKER_VERSION,
+                "task_type": "", "attempt": DEFAULT_ATTEMPT, "status": "REJECTED", "result": {},
+                "error": "유효하지 않은 작업 형식", "at": iso_now(), "version": WORKER_VERSION,
             }
         task["worker_id"] = self.config.worker_id
         task["agent_id"] = self.config.agent_id
@@ -549,6 +563,7 @@ class LocalWorker:
             envelope: dict[str, Any] = {
                 "task_id": result.get("task_id", ""),
                 "partial": True,
+                "attempt": _parse_attempt(result.get("attempt")),
                 "changed_fields": sorted(changed.keys()),
                 "unchanged": unchanged,
                 "delta": changed,
@@ -558,6 +573,7 @@ class LocalWorker:
         else:
             envelope = dict(result)
         envelope["worker_id"] = self.config.worker_id
+        envelope["attempt"] = _parse_attempt(envelope.get("attempt", result.get("attempt")))
         sent_bytes = len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         try:
             response = self.transport.submit(self.config.worker_id, envelope)

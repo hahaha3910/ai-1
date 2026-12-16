@@ -17,6 +17,7 @@ from worker.queue import (
     InMemoryQueueTransport,
     QueueAuthError,
     QueueError,
+    normalize_attempt,
     resolve_token,
 )
 
@@ -120,6 +121,20 @@ class ConfigTests(WorkerTestBase):
 
 
 class WhitelistAndHandlersTests(WorkerTestBase):
+    def test_task_attempt_default_and_override(self):
+        default = self.worker.process_task({"task_id": "T-att-0", "task_type": "status_check"})
+        self.assertEqual(default["attempt"], 1)
+        retried = self.worker.process_task({"task_id": "T-att-2", "task_type": "status_check", "attempt": 3})
+        self.assertEqual(retried["attempt"], 3)
+        invalid = self.worker.process_task({"task_id": "T-att-bad", "task_type": "status_check", "attempt": -1})
+        self.assertEqual(invalid["attempt"], 1)
+        pushed = InMemoryQueueTransport()
+        pushed.push({"task_id": "T-q1", "task_type": "status_check"})
+        pushed.push({"task_id": "T-q2", "task_type": "status_check", "attempt": 2})
+        tasks = pushed.poll("win-pc-01", limit=2)
+        self.assertEqual(tasks[0]["attempt"], 1)
+        self.assertEqual(tasks[1]["attempt"], 2)
+
     def test_unknown_task_type_is_rejected(self):
         result = self.worker.process_task({
             "task_id": "T-bad", "task_type": "shell_exec", "payload": {"cmd": "whoami"},
@@ -379,6 +394,15 @@ class StopBudgetCacheTests(WorkerTestBase):
 
 
 class QueueTransportTests(WorkerTestBase):
+    def test_normalize_attempt_validation(self):
+        self.assertEqual(normalize_attempt(None), 1)
+        self.assertEqual(normalize_attempt(""), 1)
+        self.assertEqual(normalize_attempt(4), 4)
+        self.assertEqual(normalize_attempt("2"), 2)
+        for bad in (0, -3, "abc", True, 1.5):
+            with self.assertRaises(QueueError):
+                normalize_attempt(bad)
+
     def test_resolve_token_and_repr_hides_token(self):
         with self.assertRaises(QueueAuthError):
             resolve_token("AI_LAB_WORKER_TOKEN", environ={})
@@ -416,18 +440,46 @@ class QueueTransportTests(WorkerTestBase):
                 "method": request.get_method(),
             })
             if request.get_method() == "GET":
-                return FakeResponse({"tasks": [{"task_id": "T-1", "task_type": "status_check"}]})
+                return FakeResponse({"tasks": [
+                    {"task_id": "T-1", "task_type": "status_check"},
+                    {"task_id": "T-2", "task_type": "status_check", "attempt": 3},
+                ]})
             return FakeResponse({"ok": True})
 
         transport = HttpQueueTransport("https://queue.example/api", "tok-123", opener=opener)
-        tasks = transport.poll("win-pc-01", limit=1)
+        tasks = transport.poll("win-pc-01", limit=2)
         self.assertEqual(tasks[0]["task_id"], "T-1")
+        self.assertEqual(tasks[0]["attempt"], 1)
+        self.assertEqual(tasks[1]["attempt"], 3)
         self.assertEqual(captured[0]["auth"], "Bearer tok-123")
         parsed = urlparse(captured[0]["url"])
         self.assertEqual(parsed.path, "/api/tasks")
         transport.heartbeat("win-pc-01", {"status": "IDLE"})
-        transport.submit("win-pc-01", {"task_id": "T-1"})
+        transport.submit("win-pc-01", {"task_id": "T-2", "attempt": 3})
         self.assertEqual([item["method"] for item in captured], ["GET", "POST", "POST"])
+
+    def test_submit_always_carries_attempt(self):
+        sent = []
+
+        class FakeResponse:
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def opener(request, timeout=None):
+            sent.append(json.loads(request.data.decode("utf-8")))
+            return FakeResponse()
+
+        transport = HttpQueueTransport("https://queue.example/api", "tok", opener=opener)
+        transport.submit("win-pc-01", {"task_id": "T-1"})
+        transport.submit("win-pc-01", {"task_id": "T-2", "attempt": 2})
+        self.assertEqual(sent[0]["attempt"], 1)
+        self.assertEqual(sent[1]["attempt"], 2)
 
     def test_worker_source_never_listens_on_socket(self):
         source = (Path(__file__).resolve().parents[1] / "worker").rglob("*.py")
