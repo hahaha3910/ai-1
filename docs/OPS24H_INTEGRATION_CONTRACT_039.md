@@ -292,5 +292,5 @@ python -m worker.autostart --run      --work-dir <W> --config C [--max-restarts 
 | --- | --- |
 | 코드 변경 | `worker/autostart.py` — ① 살아있는 PID lock 절대 보호(`acquire_lock`) ② `ExecutionTimeLimit=PT0S`+검증 ③ `append_log`/`mask_fields`/`tail_log`(마스킹 JSONL) ④ `status_report` + `--status`(exit 0/3/4) |
 | 테스트 | `tests/test_autostart.py` 11 → **23건**(신규 12: lock 5·실행제한 2·로그/상태 5). 전체 **333/333 PASS** |
-| 커밋·CI | 039 커밋 `<039-COMMIT>` → CI run `<039-CI>` (문서 갱신 후 확정) |
+| 커밋·CI | `e1de27c` → CI run **49784417979 success** (문서 갱신 커밋은 본 문서 §13 갱신 시 추가) |
 | 이전 기준선 | `0938b12`(v0.6.5/v1.4.1) |
