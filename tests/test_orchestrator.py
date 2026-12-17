@@ -8,9 +8,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -570,6 +572,209 @@ class BudgetUnwritablePollTests(TempDirCase):
         self.assertEqual(result["ticks"], 1)
         self.assertEqual(result["action"], "stopped_budget_state_unwritable")
         self.assertTrue((self.dir / "state" / "STOP").is_file())
+
+
+# ---------------------------------------------------------------------------
+# PKL1-RP-P0-04 (REPORT PKL3-RP-006): N2, N3, N4, N5, N6, N7
+# ---------------------------------------------------------------------------
+class BudgetRolloverAndStateWriteTests(TempDirCase):
+    """N2 rollover clamp, N5 damaged witness, N6 snapshot ids, N7 safe export."""
+
+    DAY = 86400.0
+
+    @staticmethod
+    def _day(epoch: float) -> str:
+        return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%d")
+
+    @classmethod
+    def _counter(cls, *, date: str, total: int = 0, agents: dict | None = None) -> dict:
+        return {
+            "date": date,
+            "total_calls": total,
+            "calls_by_agent": agents or {},
+            "blocked_calls": 0,
+            "paid_api_blocked": 0,
+            "cost_krw": 0.0,
+        }
+
+    @classmethod
+    def _witness(cls, *, date: str, total: int) -> dict:
+        return {"schema": 1, "date": date, "total_calls": total, "updated_at": "1970-01-01T00:00:00+00:00"}
+
+    # -- N2: the first check() after a rollover must respect today's witness --
+    def test_previous_day_counter_is_clamped_to_todays_witness_on_first_check(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text(
+            json.dumps(self._counter(date=self._day(self.clock.now() - self.DAY), total=20)), encoding="utf-8"
+        )
+        path.with_name("orchestrator_budget.hw.json").write_text(
+            json.dumps(self._witness(date=self._day(self.clock.now()), total=180)), encoding="utf-8"
+        )
+        guard = BudgetGuard(path, daily_call_limit=200, clock=self.clock.now)
+        decision = guard.check()
+        self.assertTrue(decision["allowed"], decision)
+        # 180 calls were already made today, so 20 remain — not the whole cap.
+        self.assertEqual(decision["remaining"], 20)
+        snapshot = guard.snapshot()
+        self.assertEqual(snapshot["total_calls"], 180)
+        self.assertEqual(snapshot["state_recovery"]["rollover_clamped"]["to"], 180)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["total_calls"], 180)
+
+    def test_rollover_with_an_explicit_moment_is_clamped_too(self):
+        # White box: ``check(now=...)``/``snapshot(now=...)`` can roll the day inside
+        # ``_roll`` without a reload, so the clamp must live there as well.
+        path = self.dir / "orchestrator_budget.json"
+        guard = BudgetGuard(path, daily_call_limit=200, clock=self.clock.now)
+        guard.consume(agent_id="pickle-1")
+        today = self._day(self.clock.now())
+        path.with_name("orchestrator_budget.hw.json").write_text(
+            json.dumps(self._witness(date=today, total=150)), encoding="utf-8"
+        )
+        stale = guard._blank(self._day(self.clock.now() - self.DAY))
+        stale["total_calls"] = 3
+        with mock.patch.object(guard, "_reload", return_value=stale):
+            snapshot = guard.snapshot()
+        self.assertEqual(snapshot["date"], today)
+        self.assertEqual(snapshot["total_calls"], 150)
+        self.assertEqual(snapshot["remaining"], 50)
+        self.assertEqual(snapshot["state_recovery"]["rollover_clamped"]["to"], 150)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["total_calls"], 150)
+
+    def test_next_day_without_a_witness_still_starts_from_zero(self):
+        path = self.dir / "orchestrator_budget.json"
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        for _ in range(3):
+            guard.consume(agent_id="pickle-1")
+        self.clock.advance(self.DAY)
+        snapshot = guard.snapshot()
+        self.assertEqual(snapshot["total_calls"], 0)
+        self.assertEqual(snapshot["remaining"], 5)
+        self.assertNotIn("rollover_clamped", snapshot["state_recovery"])
+
+    # -- N5: a damaged / future-dated witness beside a valid counter ----------
+    def test_corrupt_witness_beside_a_valid_counter_fails_closed(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text(json.dumps(self._counter(date=self._day(self.clock.now()), total=2)), encoding="utf-8")
+        path.with_name("orchestrator_budget.hw.json").write_text("{bad", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"], decision)
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertIn("witness", guard.snapshot()["state_recovery"]["reason"])
+        with self.assertRaises(BudgetError):
+            guard.consume(agent_id="pickle-1")
+
+    def test_future_dated_witness_beside_a_valid_counter_fails_closed(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text(json.dumps(self._counter(date=self._day(self.clock.now()), total=2)), encoding="utf-8")
+        path.with_name("orchestrator_budget.hw.json").write_text(
+            json.dumps(self._witness(date="2026-12-20", total=2)), encoding="utf-8"
+        )
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        decision = guard.check()
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertIn("future", guard.snapshot()["state_recovery"]["reason"])
+
+    # -- N6: restore_skipped entries name the snapshot they came from ---------
+    def test_restore_skipped_records_the_real_snapshot_id(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text("{}", encoding="utf-8")  # parseable, schema damage
+        backup.snapshot(self.dir, now=self.clock.now())
+        backup.snapshot(self.dir, now=self.clock.now() + 10)
+        path.write_text("{broken", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now, backup_dir=self.dir / "backups")
+        recovery = guard.snapshot()["state_recovery"]
+        skipped = recovery["restore_skipped"]
+        self.assertEqual(recovery["status"], "corrupt_fail_closed")
+        self.assertEqual(len(skipped), 2, skipped)
+        real = {item.name for item in backup._snapshot_dirs(self.dir / "backups")}
+        for item in skipped:
+            self.assertTrue(str(item.get("snapshot_id") or ""), item)
+            self.assertIn(item["snapshot_id"], real)
+            self.assertIn("schema", str(item["reason"]))
+
+    # -- N7: a failing budget snapshot must not break the exported state ------
+    def test_budget_snapshot_error_still_exports_the_state(self):
+        orch = self.make_orchestrator()
+        with mock.patch.object(
+            orch.budget, "snapshot", side_effect=BudgetError("BUDGET_STATE_LOCKED", "lock busy")
+        ):
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        self.assertEqual(outcome["action"], "idle")
+        doc = orch.state_adapter.read()
+        MiniAppStateAdapter.validate(doc)
+        self.assertEqual(doc["budget"]["error"], "BUDGET_STATE_LOCKED")
+        self.assertEqual(doc["budget"]["paid_api"], "blocked")
+
+    def test_budget_snapshot_crash_is_contained(self):
+        orch = self.make_orchestrator()
+        with mock.patch.object(orch.budget, "snapshot", side_effect=RuntimeError("boom")):
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        self.assertEqual(outcome["action"], "idle")
+        doc = orch.state_adapter.read()
+        MiniAppStateAdapter.validate(doc)
+        self.assertEqual(doc["budget"]["error"], "RuntimeError")
+
+
+class StateWriteStopTests(TempDirCase):
+    """N3/N4: a read-only state dir ends the loop with a STOP record, never bare OSError."""
+
+    def test_lease_save_error_stops_the_loop_with_stop(self):
+        orch = self.make_orchestrator()
+        orch.enqueue_event(task_type="safe_compute", payload={"x": 1})
+        with mock.patch.object(
+            orch.store, "lease_tasks", side_effect=PermissionError("read-only file system")
+        ):
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        self.assertFalse(outcome["ok"], outcome)
+        self.assertEqual(outcome["action"], "stopped_state_unwritable")
+        self.assertEqual(outcome["code"], "STATE_UNWRITABLE")
+        self.assertTrue(outcome["stop"])
+        self.assertTrue((self.dir / "state" / "STOP").is_file())
+        # the instance remembers the halt even after the file is gone
+        (self.dir / "state" / "STOP").unlink()
+        self.assertEqual(orch.tick(handler=lambda event: {"status": "OK"})["action"], "stopped")
+
+    def test_state_export_error_stops_the_loop_with_stop(self):
+        orch = self.make_orchestrator()
+        with mock.patch.object(
+            orch.state_adapter, "export", side_effect=OSError("read-only file system")
+        ):
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        self.assertEqual(outcome["action"], "stopped_state_unwritable")
+        self.assertEqual(outcome["code"], "STATE_UNWRITABLE")
+        self.assertTrue((self.dir / "state" / "STOP").is_file())
+
+    def test_run_loop_breaks_on_a_state_write_failure(self):
+        orch = self.make_orchestrator()
+        with mock.patch.object(
+            orch.state_adapter, "export", side_effect=PermissionError("read-only file system")
+        ):
+            result = orch.run(max_ticks=5, sleep=lambda seconds: None)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["ticks"], 1)
+        self.assertEqual(result["action"], "stopped_state_unwritable")
+
+    @unittest.skipUnless(hasattr(os, "chmod") and os.name != "nt", "needs a POSIX read-only directory")
+    def test_real_read_only_state_dir_leaves_a_stop_trace_and_does_not_raise(self):
+        orch = self.make_orchestrator()
+        state = self.dir / "state"
+        before = set(Path(tempfile.gettempdir()).glob("ai-lab-STOP-*.json"))
+        os.chmod(state, 0o500)  # r-x: no writes at all
+        try:
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        finally:
+            os.chmod(state, 0o700)
+        traces = sorted(set(Path(tempfile.gettempdir()).glob("ai-lab-STOP-*.json")) - before)
+        self.addCleanup(lambda: [path.unlink() for path in traces if path.exists()])
+        self.assertTrue(str(outcome["action"]).startswith("stopped"), outcome)
+        self.assertTrue(outcome["stop"])
+        self.assertTrue(traces, "a halted loop must leave a trace somewhere")
+        payload = json.loads(traces[-1].read_text(encoding="utf-8"))
+        self.assertEqual(payload["intended_path"], str(state / "STOP"))
+        self.assertEqual(payload["state_dir"], str(state.resolve()))
+        self.assertTrue(outcome["stop_fallback"])
+        self.assertEqual(orch.tick(handler=lambda event: {"status": "OK"})["action"], "stopped")
 
 
 # ---------------------------------------------------------------------------

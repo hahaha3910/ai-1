@@ -16,6 +16,15 @@ not restored (fail-closed or no valid backup).
 
 The backup contains only local state files (queue_state.json, handoff.json,
 checkpoints/, logs/).  No network, no secrets, no personal files.
+
+PKL1-RP-P0-04 (N1): a whole-snapshot recovery repairs the ledger/queue files but
+never rolls ``orchestrator_budget.json`` back on its own.  The live counter is
+kept when it is valid, and the snapshot's copy is used only when the counter is
+missing/damaged *and* it passes the same schema + high-water witness rules the
+``BudgetGuard`` applies (``lab/budget_state.restore_candidate_reason``).  A held
+back counter is reported under ``protected_skipped``; the orchestrator's
+``BudgetGuard`` then either restores it with those rules or fails closed with
+``STOP``.  There is deliberately no CLI flag that turns this protection off.
 """
 from __future__ import annotations
 

@@ -65,6 +65,20 @@ except ImportError:  # pragma: no cover - POSIX
 from worker import autostart as _autostart
 from worker import backup as _backup
 
+from .budget_state import (
+    BUDGET_COUNTER_FIELDS,
+    BUDGET_DATE_RE,
+    BUDGET_HIGH_WATER_SUFFIX,
+    BUDGET_STATE_REQUIRED_KEYS,
+    BudgetStateError,
+    as_budget_counter as _as_budget_counter,
+    check_budget_state,
+    high_water_name as _high_water_name,
+    parse_budget_date as _parse_budget_date,
+    read_high_water as _read_high_water_payload,
+    restore_candidate_reason,
+    validate_budget_state,
+)
 from .queue_server import (
     ALLOWED_RESULT_STATUSES,
     DEFAULT_LEASE_SECONDS,
@@ -75,7 +89,7 @@ from .queue_server import (
     WORKER_ID_RE,
 )
 
-ORCHESTRATOR_VERSION = "0.7.4"
+ORCHESTRATOR_VERSION = "0.7.5"
 KST = timezone(timedelta(hours=9))
 DEFAULT_WORKER_ID = "pickle-1"
 DEFAULT_AGENT_ID = "pickle-1"
@@ -238,114 +252,19 @@ def _append_jsonl(path: Path, event: str, now: float, **fields: Any) -> None:
 # schema is complete.  A bare ``{}`` or a dict with a missing / wrong-typed field
 # used to be merged onto a blank state, which silently handed out a fresh daily
 # cap.  Numbers are never coerced or reset to 0 — that is damage, not a fresh day.
-BUDGET_STATE_REQUIRED_KEYS = (
-    "date",
-    "total_calls",
-    "calls_by_agent",
-    "blocked_calls",
-    "paid_api_blocked",
-    "cost_krw",
-)
-BUDGET_COUNTER_FIELDS = ("total_calls", "blocked_calls", "paid_api_blocked")
-BUDGET_HIGH_WATER_SUFFIX = ".hw.json"
+# The schema, the witness reader and the rollback rule live in
+# ``lab/budget_state.py`` (PKL1-RP-P0-04, N1): ``worker/backup.py`` restores a
+# whole snapshot and must apply exactly the same rules, and it cannot import
+# this module (this module already imports ``worker.backup``).  The names stay
+# available here, unchanged, for every existing caller and test.
 BUDGET_LOCK_SUFFIX = ".lock"
 BUDGET_LOCK_TIMEOUT_SECONDS = 5.0
 # Budget error codes that must halt unattended operation (fail-closed).
 BUDGET_STOP_CODES = ("BUDGET_STATE_CORRUPT", "BUDGET_STATE_UNWRITABLE", "BUDGET_STATE_LOCKED")
-BUDGET_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _parse_budget_date(value: Any) -> str | None:
-    """Return ``value`` when it is a real calendar day in ``YYYY-MM-DD`` form.
-
-    ``PKL3-RP-002`` K3: the regex alone accepted ``2026-13-45`` (no such day) and
-    ``2026-12-20`` (a future day whose rollover handed the cap back).  The regex
-    keeps the shape, ``date.fromisoformat`` proves the day exists, and the
-    isoformat round-trip rejects forms such as ``20261220`` that Python also
-    parses.
-    """
-    if not isinstance(value, str) or not BUDGET_DATE_RE.match(value):
-        return None
-    try:
-        parsed = _Date.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.isoformat() != value:
-        return None
-    return value
-
-
-def _high_water_name(path: Path) -> str:
-    """Witness file name next to the counter (``orchestrator_budget.hw.json``)."""
-    name = path.name
-    stem = name[:-5] if name.endswith(".json") else name
-    return stem + BUDGET_HIGH_WATER_SUFFIX
-
-
-class BudgetStateError(RuntimeError):
-    """The budget counter payload does not satisfy the ledger schema."""
-
-
-def _as_budget_counter(value: Any, field: str) -> int:
-    """Return a non-negative int counter, or raise ``BudgetStateError``.
-
-    Deliberately strict (PKL1-RP-P0-02): ``True`` / ``"5"`` / ``None`` / ``5.5``
-    are schema damage, not something to coerce to 0.  A reset to 0 would lift the
-    daily cap, which is exactly the hole this closes.
-    """
-    if isinstance(value, bool):
-        raise BudgetStateError(field + " must be an integer, got bool")
-    if isinstance(value, int):
-        number = value
-    elif isinstance(value, float) and value.is_integer():
-        number = int(value)
-    else:
-        raise BudgetStateError(field + " must be an integer, got " + type(value).__name__)
-    if number < 0:
-        raise BudgetStateError(field + " must be >= 0, got " + str(number))
-    return number
-
-
-def check_budget_state(payload: Any, *, today: str | None = None) -> None:
-    """Raise ``BudgetStateError`` unless ``payload`` is a complete counter state.
-
-    ``today`` (an ISO day string) adds the K3 future-date rule: a counter dated
-    after today is damage, because ``_roll`` would replace it with a blank
-    counter and hand the whole daily cap back.
-    """
-    if not isinstance(payload, dict):
-        raise BudgetStateError("state is not a JSON object: " + type(payload).__name__)
-    if not payload:
-        raise BudgetStateError("state is an empty object (required keys missing)")
-    missing = [key for key in BUDGET_STATE_REQUIRED_KEYS if key not in payload]
-    if missing:
-        raise BudgetStateError("missing required keys: " + ", ".join(missing))
-    date = _parse_budget_date(payload.get("date"))
-    if date is None:
-        raise BudgetStateError("date must be a real calendar day as a YYYY-MM-DD string")
-    if today is not None and date > today:
-        raise BudgetStateError("date " + date + " is in the future (today is " + today + ")")
-    for field in BUDGET_COUNTER_FIELDS:
-        _as_budget_counter(payload[field], field)
-    agents = payload.get("calls_by_agent")
-    if not isinstance(agents, dict):
-        raise BudgetStateError("calls_by_agent must be a JSON object")
-    for key, value in agents.items():
-        if not isinstance(key, str):
-            raise BudgetStateError("calls_by_agent key must be a string")
-        _as_budget_counter(value, "calls_by_agent[" + str(key) + "]")
-    cost = payload.get("cost_krw")
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or float(cost) != 0.0:
-        raise BudgetStateError("cost_krw must be 0 (0원 원칙)")
-
-
-def validate_budget_state(payload: Any, *, today: str | None = None) -> str | None:
-    """``restore_file()`` validator form: return a reason when the state is invalid."""
-    try:
-        check_budget_state(payload, today=today)
-    except BudgetStateError as exc:
-        return str(exc)
-    return None
+# Non-budget state I/O that must also halt unattended operation with a STOP record
+# (PKL1-RP-P0-04, N3/N4): a read-only state dir raised a bare OSError out of
+# tick()/run() and left no STOP behind.
+STATE_UNWRITABLE_CODE = "STATE_UNWRITABLE"
 
 
 class _BudgetStateLock:
@@ -485,6 +404,23 @@ class BudgetGuard:
     A write that fails (read-only disk, full disk) raises
     ``BUDGET_STATE_UNWRITABLE`` instead of an uncaught ``OSError``, so ``tick()``
     can record ``STOP`` rather than ending the loop silently.
+
+    ``PKL1-RP-P0-04`` (피클 3 `REPORT PKL3-RP-006`) closes the paths that survived
+    that work, and moves the schema/witness rules into ``lab/budget_state.py`` so
+    the backup restore can apply exactly the same ones:
+
+    * **N1** — a whole-snapshot restore (``worker.backup.recover`` /
+      ``scripts/backup_state.py``) no longer puts an older ``orchestrator_budget.json``
+      back: a valid live counter is authoritative, and a missing/damaged one is
+      restored only when the candidate passes the schema and witness rules;
+    * **N2** — rolling over to a new day clamps the blank counter to that day's
+      witness in both ``_reload`` and ``_roll``, so the first ``check()`` after
+      midnight cannot report the whole daily cap while calls were already made;
+    * **N5** — a corrupt or future-dated witness next to a *valid* counter fails
+      closed instead of being ignored;
+    * **N6** — ``restore_skipped`` entries carry the snapshot folder they came from;
+    * **N7** — ``Orchestrator``'s exported snapshot survives a failing
+      ``budget.snapshot()``.
     """
 
     def __init__(
@@ -510,7 +446,6 @@ class BudgetGuard:
         # snapshot cannot roll today's call count backwards.
         self.high_water_path = self.path.with_name(_high_water_name(self.path))
         self.lock = _BudgetStateLock(self.path)
-        self._restore_rejections: list[dict[str, Any]] = []
         self.recovery: dict[str, Any] = {
             "status": "ok",
             "reason": None,
@@ -522,6 +457,7 @@ class BudgetGuard:
             "restore_skipped": [],
         }
         self._fail_closed = False
+        self._rolled_over = False
         self._state = self._load()
 
     def _today(self, now: float) -> str:
@@ -584,29 +520,7 @@ class BudgetGuard:
     # -- monotonic witness -------------------------------------------------
     def _read_high_water(self) -> tuple[str, dict[str, Any] | None, str | None]:
         """Return ``(status, payload, reason)`` with status ``ok|missing|corrupt``."""
-        try:
-            raw = self.high_water_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return "missing", None, None
-        except (OSError, UnicodeDecodeError) as exc:
-            return "corrupt", None, type(exc).__name__ + ": " + str(exc)[:120]
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return "corrupt", None, "JSONDecodeError: " + str(exc)[:120]
-        if not isinstance(data, dict):
-            return "corrupt", None, "high-water state is not a JSON object"
-        date = _parse_budget_date(data.get("date"))
-        if date is None:
-            return "corrupt", None, "high-water date must be a real calendar day as a YYYY-MM-DD string"
-        today = self._today(self.clock())
-        if date > today:
-            return "corrupt", None, "high-water date " + date + " is in the future (today is " + today + ")"
-        try:
-            total = _as_budget_counter(data.get("total_calls"), "high_water.total_calls")
-        except BudgetStateError as exc:
-            return "corrupt", None, str(exc)
-        return "ok", {"date": date, "total_calls": total}, None
+        return _read_high_water_payload(self.high_water_path, today=self._today(self.clock()))
 
     def _advance_high_water(self) -> None:
         """Record the highest ``total_calls`` seen for the current counter day."""
@@ -655,43 +569,23 @@ class BudgetGuard:
 
     def _restore_candidate_reason(self, payload: Any) -> str | None:
         """Reject a backup candidate that is invalid *or* would roll the counter back."""
-        reason = validate_budget_state(payload, today=self._today(self.clock()))
-        if reason is not None:
-            return self._record_rejection(reason)
         status, hw, why = self._read_high_water()
-        if status == "missing":
-            # PKL3-RP-002 K2: a *deleted* witness used to fall through here, so a
-            # previous day's snapshot was restored and the midnight rollover handed
-            # the whole cap back.  Without the witness the rollback cannot be
-            # disproved, so no restore is accepted (the caller fails closed).
-            return self._record_rejection(
-                "high-water witness is missing, cannot prove the candidate does not reset "
-                "today's cap (fail-closed)"
-            )
-        if status != "ok" or hw is None:
-            return self._record_rejection(
-                "high-water witness unreadable, cannot prove the counter does not roll back: " + str(why or "")
-            )
-        if str(payload["date"]) < str(hw["date"]):
-            return self._record_rejection(
-                "backup day "
-                + str(payload["date"])
-                + " is older than the recorded counter day "
-                + str(hw["date"])
-                + " (would reset today's cap)"
-            )
-        return None
-
-    def _record_rejection(self, reason: str) -> str:
-        """Keep why a candidate was rejected even when every candidate fails."""
-        self._restore_rejections.append({"snapshot_id": "", "reason": str(reason)[:200]})
-        return reason
+        return restore_candidate_reason(
+            payload,
+            today=self._today(self.clock()),
+            witness_status=status,
+            witness=hw,
+            witness_reason=str(why or ""),
+        )
 
     def _recover_from_backup(self, reason: str) -> dict[str, Any] | None:
         """Roll the counter file back from the newest verified snapshot, if any."""
         if self.backup_dir is None:
             return None
-        self._restore_rejections = []
+        # N6 (PKL1-RP-P0-04): every skipped candidate carries the snapshot folder it
+        # came from, so a refused restore is traceable even when *no* candidate
+        # qualifies (the rejections used to be recorded with an empty id).
+        skipped: list[dict[str, Any]] = []
         try:
             result = _backup.restore_file(
                 self.backup_dir,
@@ -699,13 +593,14 @@ class BudgetGuard:
                 self.path.parent,
                 now=self.clock(),
                 validator=self._restore_candidate_reason,
+                skipped_sink=skipped,
             )
         except (_backup.BackupError, OSError):
             result = None
         if not result:
             # No candidate qualified: keep the rejection reasons as evidence next to
             # the fail-closed status instead of an empty list.
-            self.recovery["restore_skipped"] = list(self._restore_rejections)
+            self.recovery["restore_skipped"] = list(skipped)
             return None
         status, data, _why = self._read_state()
         if status != "ok":
@@ -762,11 +657,36 @@ class BudgetGuard:
             if restored is None:
                 return self._fail_closed_state(reason or "unreadable budget state")
             data = restored
+        else:
+            # N5 (PKL1-RP-P0-04): a damaged or future-dated witness next to a *valid*
+            # counter used to be ignored silently.  Without a trustworthy witness a
+            # rollback cannot be disproved, so this is damage, not a reason to trust
+            # the counter (same rule the deleted-counter path already follows).
+            hw_status, _hw, hw_reason = self._read_high_water()
+            if hw_status == "corrupt":
+                return self._fail_closed_state(
+                    "high-water witness unreadable while the counter is valid: " + str(hw_reason or "")
+                )
         try:
             merged = self._merge(base, data)
         except BudgetStateError as exc:
             return self._fail_closed_state("schema: " + str(exc))
+        if str(merged.get("date")) != today:
+            # N2 (PKL1-RP-P0-04): a previous day's counter is rolled over *and*
+            # clamped to today's witness here, so the first read after a rollover
+            # never reports a full daily cap while the witness records calls today.
+            # The write is deferred to ``_roll`` (construction stays read-only).
+            rolled = self._rollover_state(today)
+            self._rolled_over = True
+            return rolled
         return self._apply_high_water(merged)
+
+    def _rollover_state(self, today: str) -> dict[str, Any]:
+        """Blank counter for ``today``, clamped up to the same day's witness."""
+        rolled = self._apply_high_water(self._blank(today))
+        if self.recovery.get("high_water_clamped"):
+            self.recovery["rollover_clamped"] = dict(self.recovery["high_water_clamped"])
+        return rolled
 
     def _sync_from_disk(self) -> None:
         """Refresh ``_state`` from disk while the counter lock is held (K4)."""
@@ -802,7 +722,15 @@ class BudgetGuard:
             return
         today = self._today(now)
         if self._state.get("date") != today:
-            self._state = self._blank(today)
+            # N2: the rollover keeps today's witness count instead of starting at 0.
+            self._state = self._rollover_state(today)
+            self._rolled_over = False
+            self._save()
+        elif self._rolled_over:
+            # ``_reload`` rolled the in-memory counter to today; persist it (and the
+            # witness) now that a write is safe, instead of leaving a stale file
+            # behind that a lost witness could turn into a fresh cap.
+            self._rolled_over = False
             self._save()
 
     def check(self, *, cost_krw: Any = 0, agent_id: str = "", now: float | None = None) -> dict[str, Any]:
@@ -1912,7 +1840,15 @@ class LightweightScheduler:
 # Orchestrator
 # ---------------------------------------------------------------------------
 class Orchestrator:
-    """Integrated autonomous-operation orchestrator over ai-1's own modules."""
+    """Integrated autonomous-operation orchestrator over ai-1's own modules.
+
+    ``PKL1-RP-P0-04`` N3/N4: on a read-only or full ``state_dir`` the loop used to
+    end with a bare ``PermissionError``/``OSError`` from ``QueueStore`` saves or the
+    mini-app snapshot export, and the ``STOP`` write failed silently in the same
+    read-only folder.  Now every such failure becomes a ``stopped_state_unwritable``
+    outcome, the halt is remembered in memory, and ``STOP`` falls back to a marker
+    in the OS temp dir when the state dir itself cannot be written.
+    """
 
     def __init__(
         self,
@@ -1952,13 +1888,8 @@ class Orchestrator:
         # Directly reused state modules
         self.store = self._make_store()
         self.interval = AdaptiveInterval(float(base_interval), max_seconds=float(max_interval))
-        self.budget = BudgetGuard(
-            self.state_dir / "orchestrator_budget.json",
-            daily_call_limit=daily_call_limit,
-            max_cost_krw=0.0,
-            clock=self.clock,
-            backup_dir=self.state_dir / BACKUP_DIR_NAME,
-        )
+        self.daily_call_limit = int(daily_call_limit)
+        self.budget = self._make_budget()
         self.events = EventQueue(self.store, ledger_path=self.state_dir / "orchestrator_events.json", clock=self.clock)
         self.assigner = AutoAssigner(self.state_dir / "orchestrator_assignments.json", clock=self.clock)
         self.knowledge = KnowledgeIndex(self.state_dir / "knowledge_index.json", clock=self.clock)
@@ -1992,8 +1923,23 @@ class Orchestrator:
             max_attempts=self.max_attempts,
         )
 
+    def _make_budget(self) -> BudgetGuard:
+        """Build the 0 KRW guard for this state dir (also used after a restore)."""
+        return BudgetGuard(
+            self.state_dir / _backup.BUDGET_COUNTER_KEY,
+            daily_call_limit=self.daily_call_limit,
+            max_cost_krw=0.0,
+            clock=self.clock,
+            backup_dir=self.state_dir / BACKUP_DIR_NAME,
+        )
+
     # ------------------------------------------------------------------
     def is_stopped(self) -> bool:
+        if self.stats.get("stop_requested"):
+            # In-memory stop (PKL1-RP-P0-04 N3): when the state dir is read-only no
+            # STOP file can exist there, so the instance has to remember the halt
+            # itself or every next tick would try again.
+            return True
         if self.store.stop_requested():
             return True
         if _autostart.stop_present(self.state_dir):
@@ -2107,7 +2053,13 @@ class Orchestrator:
         return result
 
     def recover_state(self, *, fail_closed: bool = False) -> dict[str, Any]:
-        """Detect corrupt state and restore the latest verified snapshot (reused)."""
+        """Detect corrupt state and restore the latest verified snapshot (reused).
+
+        The whole-snapshot restore holds back ``orchestrator_budget.json`` unless it
+        passes the witness/schema rules (N1), so the in-memory ``BudgetGuard`` is
+        rebuilt only when that counter was actually put back: the counter on disk is
+        the authority and no valid counter is ever rolled back here.
+        """
         result = _backup.recover(
             self.state_dir, worker_dir=None, fail_closed=fail_closed, keep=self.backup_keep, now=self.clock()
         )
@@ -2116,7 +2068,17 @@ class Orchestrator:
             self.store = self._make_store()
             self.events.store = self.store
             self.interval.reset()
-            self._log("state_restored", snapshot_id=result.get("snapshot_id"))
+            counter_key = _backup.BUDGET_COUNTER_KEY
+            if counter_key in (result.get("restored_files") or []):
+                # Only possible when the counter was missing/damaged and the
+                # candidate passed the witness rules: reload the guard from disk.
+                self.budget = self._make_budget()
+            self._log(
+                "state_restored",
+                snapshot_id=result.get("snapshot_id"),
+                budget_counter_restored=counter_key in (result.get("restored_files") or []),
+                protected_skipped=[item.get("key") for item in result.get("protected_skipped") or []],
+            )
         elif not result.get("ok"):
             self._log("state_recover_stopped", status=result.get("status"))
         return result
@@ -2150,15 +2112,35 @@ class Orchestrator:
         poll.update(extra)
         return poll
 
-    def _export_snapshot(self, outcome: str | None = None) -> dict[str, Any]:
+    def _export_snapshot(self, outcome: str | None = None, *, strict: bool = False) -> dict[str, Any]:
+        """Build and write the mini-app state snapshot.
+
+        Neither the budget snapshot nor the queue status may break the export
+        (PKL1-RP-P0-04, N7): a guard that cannot read its own counter, or a queue
+        file that just became unreadable, still deserves a snapshot that says so.
+        The write itself raises ``OSError`` only when ``strict`` is set, so a
+        read-only state dir is turned into a STOP outcome by ``tick()`` instead of
+        escaping the loop (N3/N4).
+        """
         now = self.clock()
-        status = self.store.status()
-        queue = {
-            "tasks": int(status.get("tasks", 0)),
-            "counts": dict(status.get("counts") or {}),
-            "leases": int(status.get("leases", 0)),
-            "handoffs_pending": int(status.get("handoffs_pending", 0)),
-        }
+        try:
+            status = self.store.status()
+        except (QueueError, OSError) as exc:
+            self._log("queue_status_failed", error=type(exc).__name__ + ": " + str(exc)[:120])
+            queue: dict[str, Any] = {
+                "tasks": 0,
+                "counts": {},
+                "leases": 0,
+                "handoffs_pending": 0,
+                "error": type(exc).__name__ + ": " + str(exc)[:120],
+            }
+        else:
+            queue = {
+                "tasks": int(status.get("tasks", 0)),
+                "counts": dict(status.get("counts") or {}),
+                "leases": int(status.get("leases", 0)),
+                "handoffs_pending": int(status.get("handoffs_pending", 0)),
+            }
         adapters = {
             "official_api_scheduled": self.official_adapter.describe(),
             "manual_handoff": self.manual_adapter.describe(),
@@ -2168,16 +2150,82 @@ class Orchestrator:
             generated_at=_iso(now) or "",
             stop=self.is_stopped(),
             queue=queue,
-            budget=self.budget.snapshot(now=now),
+            budget=self._budget_snapshot_safe(now),
             poll=self._poll_snapshot(str(outcome or self.stats.get("last_outcome") or "unknown")),
             adapters=adapters,
             knowledge=self.knowledge.summary(),
             manual_queue={"pending": self.manual_adapter.pending_count()},
             assignments={"assigned": len(self.assigner.assigned())},
         )
-        self.state_adapter.export(doc)
+        try:
+            self.state_adapter.export(doc)
+        except OSError as exc:
+            self.stats["last_export_error"] = type(exc).__name__ + ": " + str(exc)[:160]
+            self._log("state_export_failed", error=self.stats["last_export_error"])
+            if strict:
+                raise
+        else:
+            self.stats.pop("last_export_error", None)
         self._last_snapshot = doc
         return doc
+
+    def _budget_snapshot_safe(self, now: float) -> dict[str, Any]:
+        """``BudgetGuard.snapshot()`` that never breaks the exported snapshot (N7)."""
+        try:
+            return self.budget.snapshot(now=now)
+        except BudgetError as exc:
+            self._log("budget_snapshot_failed", code=exc.code)
+            return {
+                "error": exc.code,
+                "message": str(exc)[:200],
+                "daily_call_limit": self.budget.daily_call_limit,
+                "max_cost_krw": 0.0,
+                "paid_api": "blocked",
+                "state_recovery": dict(getattr(self.budget, "recovery", {}) or {}),
+            }
+        except Exception as exc:  # noqa: BLE001 - a snapshot must never kill the export
+            self._log("budget_snapshot_crashed", error=type(exc).__name__)
+            return {
+                "error": type(exc).__name__,
+                "message": str(exc)[:200],
+                "max_cost_krw": 0.0,
+                "paid_api": "blocked",
+                "state_recovery": {"status": "error", "reason": type(exc).__name__},
+            }
+
+    def _export_or_stop(self, outcome: str) -> dict[str, Any] | None:
+        """Export the snapshot; a read-only/unwritable state dir becomes a STOP.
+
+        Returns ``None`` when the export succeeded, or the ``stopped_*`` outcome the
+        caller must return (PKL1-RP-P0-04, N3/N4).
+        """
+        try:
+            self._export_snapshot(outcome, strict=True)
+        except OSError as exc:
+            return self._state_write_stop_outcome("state_export", exc)
+        return None
+
+    def _stop_outcome(self, action: str, code: str, reason: str, **extra: Any) -> dict[str, Any]:
+        """Write ``STOP`` (with a temp-dir fallback) and report a fail-closed halt."""
+        stops = _backup.write_stop_files(self.state_dir, reason)
+        self.stats["last_outcome"] = action
+        self.stats["stop_requested"] = True
+        self.stats["stop_reason"] = reason[:200]
+        self.stats["stop_files"] = list(stops)
+        fallback = [path for path in stops if Path(path).name.startswith(_backup.STOP_FALLBACK_PREFIX)]
+        self._log(action, code=code, stop_files=len(stops), stop_fallback=bool(fallback))
+        outcome = {
+            "ok": False,
+            "action": action,
+            "code": code,
+            "message": reason,
+            "stop": True,
+            "stop_files": stops,
+            "stop_fallback": bool(fallback),
+            "ticks": int(self.stats["ticks"]),
+        }
+        outcome.update(extra)
+        return outcome
 
     def _budget_stop_outcome(self, code: str, message: str = "") -> dict[str, Any]:
         """Write ``STOP`` and report the poll loop as stopped (fail-closed budget)."""
@@ -2187,20 +2235,32 @@ class Orchestrator:
             "BUDGET_STATE_LOCKED": "budget counter lock unavailable (fail-closed)",
         }
         action = "stopped_budget_state_corrupt" if code == "BUDGET_STATE_CORRUPT" else "stopped_budget_state_unwritable"
-        stops = _backup.write_stop_files(self.state_dir, reasons.get(code, "budget stopped (fail-closed)"))
-        self.stats["last_outcome"] = action
-        self._log(action, code=code, stop_files=len(stops))
-        return {
-            "ok": False,
-            "action": action,
-            "code": code,
-            "message": message,
-            "stop": True,
-            "stop_files": stops,
-            "ticks": int(self.stats["ticks"]),
-        }
+        return self._stop_outcome(action, code, reasons.get(code, "budget stopped (fail-closed)"), detail=message)
+
+    def _state_write_stop_outcome(self, where: str, exc: BaseException | None = None) -> dict[str, Any]:
+        """A state-dir write failed: halt with ``stopped_state_unwritable``.
+
+        PKL1-RP-P0-04 N3/N4: ``QueueStore`` saves and the mini-app snapshot export
+        used to raise a bare ``OSError``/``PermissionError`` out of ``tick()`` and
+        ``run()``, leaving no STOP record anywhere on a read-only state dir.
+        """
+        detail = (type(exc).__name__ + ": " + str(exc)[:160]) if exc is not None else ""
+        reason = "state dir write failed in " + str(where) + (" — " + detail if detail else "")
+        return self._stop_outcome("stopped_state_unwritable", STATE_UNWRITABLE_CODE, reason, where=where)
 
     def tick(self, *, handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, Any]:
+        """One poll iteration, never leaking a state-dir ``OSError``.
+
+        PKL1-RP-P0-04 N3/N4: a read-only ``state_dir`` used to end ``tick()``/``run()``
+        with a bare ``PermissionError``/``OSError`` and no STOP record.  Every such
+        failure is turned into a ``stopped_*`` outcome that says where it happened.
+        """
+        try:
+            return self._tick(handler=handler)
+        except OSError as exc:
+            return self._state_write_stop_outcome("tick", exc)
+
+    def _tick(self, *, handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, Any]:
         """One poll iteration: STOP check → scheduled jobs → budget → lease → process → snapshot."""
         now = self.clock()
         self.stats["ticks"] = int(self.stats["ticks"]) + 1
@@ -2208,8 +2268,7 @@ class Orchestrator:
 
         if self.is_stopped():
             outcome = {"ok": True, "action": "stopped", "stop": True, "ticks": int(self.stats["ticks"])}
-            self._export_snapshot("stopped")
-            return outcome
+            return self._export_or_stop("stopped") or outcome
 
         try:
             ran_jobs = self.scheduler.run_pending(now)
@@ -2230,7 +2289,9 @@ class Orchestrator:
                 # unattended operation, not continue with a fresh daily cap.
                 return self._budget_stop_outcome(decision["code"], decision.get("reason", ""))
             self._log("budget_blocked", code=decision["code"])
-            self._export_snapshot("budget_blocked")
+            stop = self._export_or_stop("budget_blocked")
+            if stop is not None:
+                return stop
             return {
                 "ok": False,
                 "action": "budget_blocked",
@@ -2242,11 +2303,16 @@ class Orchestrator:
 
         try:
             leased = self.store.lease_tasks(self.worker_id, limit=1, agent_id=self.agent_id)
+        except OSError as exc:
+            # N4: the lease save (queue_state.json) hit a read-only/full state dir.
+            return self._state_write_stop_outcome("lease_tasks", exc)
         except QueueError as exc:
             if exc.status == 429 or exc.code == "RATE_LIMITED":
                 interval = self.interval.on_rate_limited()
                 self._log("rate_limited", code=exc.code, interval_seconds=interval)
-                self._export_snapshot("rate_limited")
+                stop = self._export_or_stop("rate_limited")
+                if stop is not None:
+                    return stop
                 return {
                     "ok": False,
                     "action": "rate_limited",
@@ -2258,14 +2324,15 @@ class Orchestrator:
 
         if leased.get("stop"):
             outcome = {"ok": True, "action": "stopped", "stop": True, "ticks": int(self.stats["ticks"])}
-            self._export_snapshot("stopped")
-            return outcome
+            return self._export_or_stop("stopped") or outcome
 
         tasks = leased.get("tasks") or []
         if not tasks:
             self.interval.on_success()
             self._maybe_snapshot()
-            self._export_snapshot("idle")
+            stop = self._export_or_stop("idle")
+            if stop is not None:
+                return stop
             return {
                 "ok": True,
                 "action": "idle",
@@ -2279,7 +2346,14 @@ class Orchestrator:
         outcome = self._process_task(task, handler=handler)
         if outcome.get("action") != "circuit_open":
             self._maybe_snapshot()
-        self._export_snapshot(outcome.get("action"))
+        if str(outcome.get("action") or "").startswith("stopped"):
+            # The task path already halted fail-closed (budget/state write): keep the
+            # STOP outcome instead of replacing it with a snapshot write failure.
+            outcome.setdefault("ticks", int(self.stats["ticks"]))
+            return outcome
+        stop = self._export_or_stop(outcome.get("action"))
+        if stop is not None:
+            return stop
         outcome.setdefault("ticks", int(self.stats["ticks"]))
         outcome.setdefault("interval_seconds", self.interval.current)
         return outcome

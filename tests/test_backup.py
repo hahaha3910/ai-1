@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -266,6 +267,152 @@ class OrchestratorLedgerProtectionTests(unittest.TestCase):
         self.assertFalse(result["validated"])
 
 
+class BudgetCounterSnapshotProtectionTests(unittest.TestCase):
+    """PKL1-RP-P0-04 N1: a whole-snapshot restore never rolls the 0 KRW counter back.
+
+    ``restore_snapshot()``/``recover()`` used to copy every file back, including
+    ``orchestrator_budget.json``, with no schema or high-water witness check, so an
+    earlier snapshot of the same day restored calls that had already been spent.
+    """
+
+    TODAY = "1970-01-01"  # ``now=1000.0``
+    YESTERDAY = "1969-12-31"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state = Path(self._tmp.name) / "state"
+        self.state.mkdir(parents=True)
+        self.counter = self.state / "orchestrator_budget.json"
+        self.witness = self.state / "orchestrator_budget.hw.json"
+        (self.state / "queue_state.json").write_text(json.dumps({"version": 1, "tasks": {}}), encoding="utf-8")
+        self._counter(self.TODAY, 1)
+        self._witness(self.TODAY, 1)
+
+    def _counter(self, date, total):
+        self.counter.write_text(
+            json.dumps(
+                {
+                    "date": date,
+                    "total_calls": total,
+                    "calls_by_agent": {"pickle-1": total},
+                    "blocked_calls": 0,
+                    "paid_api_blocked": 0,
+                    "cost_krw": 0.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _witness(self, date, total):
+        self.witness.write_text(
+            json.dumps({"schema": 1, "date": date, "total_calls": total, "updated_at": "1970-01-01T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+
+    def _damage_queue(self):
+        (self.state / "queue_state.json").write_text("{broken", encoding="utf-8")
+
+    def test_valid_live_counter_is_not_rolled_back(self):
+        backup.snapshot(self.state, now=1000.0)  # snapshot holds total=1
+        self._counter(self.TODAY, 3)
+        self._witness(self.TODAY, 3)
+        self._damage_queue()
+
+        result = backup.recover(self.state, now=1010.0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "restored")
+        self.assertEqual(json.loads(self.counter.read_text(encoding="utf-8"))["total_calls"], 3)
+        self.assertNotIn("orchestrator_budget.json", result["restored_files"])
+        self.assertEqual([item["key"] for item in result["protected_skipped"]], ["orchestrator_budget.json"])
+        self.assertIn("valid", result["protected_skipped"][0]["reason"])
+        self.assertEqual(backup.detect_corrupt(self.state), [])
+
+    def test_stale_snapshot_counter_is_held_back_when_the_live_counter_is_damaged(self):
+        self._counter(self.YESTERDAY, 7)
+        backup.snapshot(self.state, now=1000.0)  # snapshot holds *yesterday's* counter
+        self._witness(self.TODAY, 3)
+        self.counter.write_text("{broken", encoding="utf-8")
+
+        result = backup.recover(self.state, now=1010.0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.counter.read_text(encoding="utf-8"), "{broken")
+        self.assertIn("older than the recorded counter day", result["protected_skipped"][0]["reason"])
+        self.assertEqual(
+            [item["key"] for item in result["unresolved_protected"]], ["orchestrator_budget.json"]
+        )
+
+    def test_damaged_counter_is_restored_when_the_witness_allows_it(self):
+        self._counter(self.TODAY, 2)
+        self._witness(self.TODAY, 2)
+        backup.snapshot(self.state, now=1000.0)
+        self.counter.write_text("{broken", encoding="utf-8")
+
+        result = backup.recover(self.state, now=1010.0)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("orchestrator_budget.json", result["restored_files"])
+        self.assertEqual(result["protected_skipped"], [])
+        self.assertEqual(json.loads(self.counter.read_text(encoding="utf-8"))["total_calls"], 2)
+        self.assertEqual(backup.detect_corrupt(self.state), [])
+
+    def test_missing_witness_blocks_the_counter_restore(self):
+        self._counter(self.TODAY, 2)
+        self._witness(self.TODAY, 2)
+        backup.snapshot(self.state, now=1000.0)
+        self.witness.unlink()
+        self.counter.write_text("{broken", encoding="utf-8")
+
+        result = backup.recover(self.state, now=1010.0)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.counter.read_text(encoding="utf-8"), "{broken")
+        self.assertIn("witness is missing", result["protected_skipped"][0]["reason"])
+
+    def test_protect_budget_false_keeps_the_old_rollback_for_probes(self):
+        backup.snapshot(self.state, now=1000.0)
+        self._counter(self.TODAY, 3)
+        self._witness(self.TODAY, 3)
+        self._damage_queue()
+        result = backup.recover(self.state, now=1010.0, protect_budget=False)
+        self.assertEqual(json.loads(self.counter.read_text(encoding="utf-8"))["total_calls"], 1)
+        self.assertEqual(result["protected_skipped"], [])
+
+    def test_restore_file_skipped_sink_receives_rejections(self):
+        backup.snapshot(self.state, now=1000.0)
+        self.counter.write_text("{broken", encoding="utf-8")
+        sink: list[dict] = []
+        result = backup.restore_file(
+            self.state / "backups",
+            "orchestrator_budget.json",
+            self.state,
+            now=1010.0,
+            validator=lambda payload: "nope",
+            skipped_sink=sink,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(len(sink), 1)
+        self.assertTrue(sink[0]["snapshot_id"].startswith("snap-"))
+        self.assertIn("schema: nope", sink[0]["reason"])
+        self.assertEqual(self.counter.read_text(encoding="utf-8"), "{broken")
+
+    @unittest.skipUnless(hasattr(os, "chmod") and os.name != "nt", "needs a POSIX read-only directory")
+    def test_write_stop_files_falls_back_to_the_temp_dir(self):
+        os.chmod(self.state, 0o500)
+        try:
+            written = backup.write_stop_files(self.state, "state dir unwritable")
+        finally:
+            os.chmod(self.state, 0o700)
+        self.assertEqual(len(written), 1)
+        fallback = Path(written[0])
+        self.addCleanup(lambda: fallback.unlink() if fallback.exists() else None)
+        self.assertEqual(fallback.parent, Path(tempfile.gettempdir()))
+        self.assertTrue(fallback.name.startswith(backup.STOP_FALLBACK_PREFIX))
+        payload = json.loads(fallback.read_text(encoding="utf-8"))
+        self.assertEqual(payload["intended_path"], str(self.state / "STOP"))
+        self.assertEqual(payload["state_dir"], str(self.state.resolve()))
+        self.assertEqual(payload["source"], "backup_fail_closed_fallback")
+        self.assertFalse((self.state / "STOP").exists())
+
+
 class BackupStateCliTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -318,6 +465,35 @@ class BackupStateCliTests(unittest.TestCase):
         data = json.loads(out)
         self.assertTrue(data["recover"]["restored"])
         self.assertTrue(data["snapshot"]["ok"])
+
+    def test_default_pass_does_not_roll_the_budget_counter_back(self):
+        # PKL1-RP-P0-04 N1: the CLI's combined pass used to restore the counter from
+        # the snapshot like any other file, bypassing the guard's witness rules.
+        counter = self.state / "orchestrator_budget.json"
+        counter.write_text(
+            json.dumps(
+                {
+                    "date": "1970-01-01",
+                    "total_calls": 1,
+                    "calls_by_agent": {},
+                    "blocked_calls": 0,
+                    "paid_api_blocked": 0,
+                    "cost_krw": 0.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._run("--snapshot")
+        counter.write_text(json.dumps(json.loads(counter.read_text(encoding="utf-8")) | {"total_calls": 4}), encoding="utf-8")
+        (self.state / "queue_state.json").write_text("{broken", encoding="utf-8")
+        code, out = self._run()
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertTrue(data["recover"]["restored"])
+        self.assertEqual(json.loads(counter.read_text(encoding="utf-8"))["total_calls"], 4)
+        self.assertIn(
+            "orchestrator_budget.json", [item["key"] for item in data["recover"]["protected_skipped"]]
+        )
 
 
 if __name__ == "__main__":

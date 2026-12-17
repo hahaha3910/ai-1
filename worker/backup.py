@@ -39,6 +39,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from lab.budget_state import (
+    high_water_name,
+    read_high_water,
+    restore_candidate_reason,
+    validate_budget_state,
+)
+
 # ``validator(payload) -> reason | None``: a caller-supplied schema check used by
 # ``restore_file()`` so a snapshot that only *parses* (for example ``{}`` or a
 # dict missing every required key) is not accepted as a valid recovery copy.
@@ -65,6 +72,13 @@ ORCHESTRATOR_LEDGER_JSON = (
 PROTECTED_ROOT_JSON = ("queue_state.json", "handoff.json") + ORCHESTRATOR_LEDGER_JSON
 CHECKPOINT_DIR = "checkpoints"
 LOG_DIR = "logs"
+# The 0 KRW budget counter is the one protected file whose *content* decides how
+# much work may still run, so a whole-snapshot restore may not simply put an older
+# copy back (PKL1-RP-P0-04, N1).  It is held back unless the candidate passes the
+# same schema + high-water witness rules ``BudgetGuard`` applies to a single-file
+# restore (``lab/budget_state.restore_candidate_reason``).
+BUDGET_COUNTER_KEY = "orchestrator_budget.json"
+STOP_FALLBACK_PREFIX = "ai-lab-STOP-"
 
 
 class BackupError(RuntimeError):
@@ -298,6 +312,7 @@ def restore_file(
     *,
     now: float | None = None,
     validator: Validator | None = None,
+    skipped_sink: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Restore one protected root JSON file from the newest verified snapshot.
 
@@ -312,6 +327,10 @@ def restore_file(
     a snapshot holding ``{}`` or a wrong-shaped ledger can never be restored as
     if it were healthy.  A rejected candidate is skipped and older snapshots
     are tried; nothing is written when none qualifies.
+
+    ``skipped_sink`` (PKL1-RP-P0-04, N6) receives every skipped candidate while
+    the search runs, so a caller that gets ``None`` back still has the per
+    snapshot reasons — each with the snapshot folder it came from.
     """
     if key not in PROTECTED_ROOT_JSON:
         raise BackupError("not a protected root state file: " + str(key)[:80])
@@ -319,26 +338,32 @@ def restore_file(
     backups = Path(backup_dir)
     epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
     skipped: list[dict[str, Any]] = []
+
+    def _skip(entry: dict[str, Any]) -> None:
+        skipped.append(entry)
+        if skipped_sink is not None:
+            skipped_sink.append(dict(entry))
+
     for snap in reversed(_snapshot_dirs(backups)):
         check = verify_snapshot(snap)
         if not check.get("ok"):
-            skipped.append({"snapshot_id": snap.name, "reason": "snapshot verification failed"})
+            _skip({"snapshot_id": snap.name, "reason": "snapshot verification failed"})
             continue
         source = snap / key
         if not source.is_file():
-            skipped.append({"snapshot_id": snap.name, "reason": "file not in snapshot"})
+            _skip({"snapshot_id": snap.name, "reason": "file not in snapshot"})
             continue
         # A snapshot taken *after* the damage holds the same broken bytes; skip it
         # and keep looking for an older snapshot that still parses.
         try:
             payload = json.loads(source.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            skipped.append({"snapshot_id": snap.name, "reason": "unparseable: " + type(exc).__name__})
+            _skip({"snapshot_id": snap.name, "reason": "unparseable: " + type(exc).__name__})
             continue
         # PKL1-RP-P0-02: parsing is not enough — the caller's schema must pass too.
         rejection = _run_validator(validator, payload)
         if rejection is not None:
-            skipped.append({"snapshot_id": snap.name, "reason": "schema: " + rejection})
+            _skip({"snapshot_id": snap.name, "reason": "schema: " + rejection})
             continue
         kept: str | None = None
         if target.is_file():
@@ -359,6 +384,68 @@ def restore_file(
     return None
 
 
+def _iso_day(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%d")
+
+
+def budget_counter_hold_back_reason(
+    snapshot_dir: str | os.PathLike,
+    state_dir: str | os.PathLike,
+    *,
+    now: float | None = None,
+) -> str | None:
+    """Return why a whole-snapshot restore must leave the live counter alone.
+
+    ``recover()``/``restore_snapshot()`` used to copy every file of the snapshot
+    back, including ``orchestrator_budget.json``, with no schema or witness check
+    (PKL1-RP-P0-04, N1).  A snapshot from earlier the same day therefore restored
+    calls already spent, and ``BudgetGuard``'s K2 rules (witness, date, schema)
+    never ran.  One rule set now covers both paths through
+    ``lab.budget_state.restore_candidate_reason``:
+
+    * a *valid* live counter is authoritative — a whole-snapshot rollback of it
+      could reset today's count, so it is never overwritten;
+    * when the live counter is missing or damaged, the snapshot's copy may be
+      restored only if it passes the schema (not future-dated) *and* the
+      high-water witness proves it does not roll the day back;
+    * a missing/corrupt witness leaves the rollback unprovable, so the counter is
+      held back and the guard decides (it fails closed).
+    """
+    state = Path(state_dir)
+    live_path = state / BUDGET_COUNTER_KEY
+    today = _iso_day(float(now if now is not None else datetime.now(timezone.utc).timestamp()))
+    try:
+        live_payload: Any = json.loads(live_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        live_status = "missing"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        live_status = "corrupt"
+    else:
+        live_status = "ok" if validate_budget_state(live_payload, today=today) is None else "corrupt"
+    if live_status == "ok":
+        return (
+            "live counter is valid and authoritative; a whole-snapshot rollback could "
+            "reset today's calls (kept as is)"
+        )
+    candidate_path = Path(snapshot_dir) / BUDGET_COUNTER_KEY
+    if not candidate_path.is_file():
+        return "snapshot holds no budget counter to restore"
+    try:
+        candidate: Any = json.loads(candidate_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return "snapshot counter is unparseable: " + type(exc).__name__
+    witness_status, witness, witness_reason = read_high_water(
+        state / high_water_name(live_path), today=today
+    )
+    return restore_candidate_reason(
+        candidate,
+        today=today,
+        witness_status=witness_status,
+        witness=witness,
+        witness_reason=str(witness_reason or ""),
+    )
+
+
 def restore_snapshot(
     snapshot_dir: str | os.PathLike,
     state_dir: str | os.PathLike,
@@ -366,8 +453,14 @@ def restore_snapshot(
     worker_dir: str | os.PathLike | None = None,
     backup_dir: str | os.PathLike | None = None,
     now: float | None = None,
+    protect_budget: bool = True,
 ) -> dict[str, Any]:
-    """Restore every file of a verified snapshot.  Existing files are kept aside first."""
+    """Restore every file of a verified snapshot.  Existing files are kept aside first.
+
+    ``protect_budget`` (PKL1-RP-P0-04, N1) holds ``orchestrator_budget.json`` back
+    unless ``budget_counter_hold_back_reason()`` allows it; the held back key and
+    the reason are returned in ``held_back``.
+    """
     snap = Path(snapshot_dir)
     check = verify_snapshot(snap)
     if not check.get("ok"):
@@ -378,10 +471,16 @@ def restore_snapshot(
     manifest = json.loads((snap / MANIFEST_NAME).read_text(encoding="utf-8"))
     files = manifest.get("files") or {}
 
+    hold_reason = budget_counter_hold_back_reason(snap, state, now=epoch) if protect_budget else None
+    held_back: list[dict[str, str]] = []
+
     keep_dir = backups / (PRE_RESTORE_PREFIX + datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     kept: list[str] = []
     restored: list[str] = []
     for key in files:
+        if key == BUDGET_COUNTER_KEY and hold_reason is not None:
+            held_back.append({"key": key, "reason": hold_reason})
+            continue
         target = _target_for_key(key, state, worker_dir)
         if target is None:
             continue
@@ -392,7 +491,13 @@ def restore_snapshot(
             kept.append(str(aside))
         _copy_file_atomic(snap / key, target)
         restored.append(key)
-    return {"ok": True, "snapshot_id": check.get("snapshot_id"), "restored_files": restored, "kept_originals": kept}
+    return {
+        "ok": True,
+        "snapshot_id": check.get("snapshot_id"),
+        "restored_files": restored,
+        "kept_originals": kept,
+        "held_back": held_back,
+    }
 
 
 def _target_for_key(key: str, state: Path, worker_dir: Path | None) -> Path | None:
@@ -409,11 +514,30 @@ def _target_for_key(key: str, state: Path, worker_dir: Path | None) -> Path | No
     return None
 
 
+def stop_fallback_path(state_dir: str | os.PathLike) -> Path:
+    """Temp-dir STOP marker used when the state dir itself is unwritable.
+
+    PKL1-RP-P0-04 N3: on a read-only state dir the ``STOP`` write failed and
+    ``stop_files`` came back empty, so nothing at all recorded that the loop had
+    been halted.  The name is derived from the state dir path so the trace can be
+    traced back to it, and it stays inside the OS temp dir (no personal data).
+    """
+    resolved = str(Path(state_dir).resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / (STOP_FALLBACK_PREFIX + digest + ".json")
+
+
 def write_stop_files(state_dir: str | os.PathLike, reason: str, worker_dir: str | os.PathLike | None = None) -> list[str]:
-    """Write STOP marker file(s) so both the queue server and the worker halt."""
+    """Write STOP marker file(s) so both the queue server and the worker halt.
+
+    When the state dir's own ``STOP`` cannot be written (read-only or full disk),
+    a fallback marker is written under the OS temp dir instead and returned in the
+    list, so the halt always leaves a trace somewhere (PKL1-RP-P0-04 N3).
+    """
     written: list[str] = []
     payload = {"at": _iso_utc(datetime.now(timezone.utc).timestamp()), "reason": str(reason)[:200], "source": "backup_fail_closed"}
-    targets = [Path(state_dir) / "STOP"]
+    state_target = Path(state_dir) / "STOP"
+    targets = [state_target]
     if worker_dir is not None:
         targets.append(Path(worker_dir) / "STOP")
     for target in targets:
@@ -422,6 +546,22 @@ def write_stop_files(state_dir: str | os.PathLike, reason: str, worker_dir: str 
             written.append(str(target))
         except OSError:
             continue
+    if str(state_target) not in written:
+        fallback = stop_fallback_path(state_dir)
+        try:
+            _atomic_json(
+                fallback,
+                {
+                    **payload,
+                    "source": "backup_fail_closed_fallback",
+                    "intended_path": str(state_target),
+                    "state_dir": str(Path(state_dir).resolve()),
+                    "attempted": [str(item) for item in targets],
+                },
+            )
+            written.append(str(fallback))
+        except OSError:
+            pass
     return written
 
 
@@ -433,8 +573,16 @@ def recover(
     fail_closed: bool = False,
     keep: int = DEFAULT_KEEP,
     now: float | None = None,
+    protect_budget: bool = True,
 ) -> dict[str, Any]:
-    """Detect corrupt JSON and either restore the latest good snapshot or STOP (fail-closed)."""
+    """Detect corrupt JSON and either restore the latest good snapshot or STOP (fail-closed).
+
+    A corrupt ``orchestrator_budget.json`` does **not** make the whole restore fail
+    when it was deliberately held back (``protect_budget``): the other files are
+    repaired, the counter is left for ``BudgetGuard`` (which applies the witness
+    rules and fails closed), and the reason is returned in ``protected_skipped``
+    (PKL1-RP-P0-04, N1).
+    """
     state = Path(state_dir)
     backups = Path(backup_dir) if backup_dir is not None else state / "backups"
     epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
@@ -448,12 +596,17 @@ def recover(
     if snap is None:
         stops = write_stop_files(state, "state corruption with no valid backup", worker_dir)
         return {"ok": False, "status": "stopped_no_backup", "corrupted": corrupt, "restored": False, "stop_files": stops}
-    result = restore_snapshot(snap, state, worker_dir=worker_dir, backup_dir=backups, now=epoch)
+    result = restore_snapshot(
+        snap, state, worker_dir=worker_dir, backup_dir=backups, now=epoch, protect_budget=protect_budget
+    )
+    held_back = list(result.get("held_back") or [])
+    held_keys = {str(item.get("key")) for item in held_back}
     remaining = detect_corrupt(state, worker_dir)
-    if remaining:
+    unresolved = [item for item in remaining if str(item.get("key")) not in held_keys]
+    if unresolved:
         stops = write_stop_files(state, "restore did not clear corruption", worker_dir)
-        return {"ok": False, "status": "stopped_restore_failed", "corrupted": remaining, "restored": False,
-                "snapshot_id": result.get("snapshot_id"), "stop_files": stops}
+        return {"ok": False, "status": "stopped_restore_failed", "corrupted": unresolved, "restored": False,
+                "snapshot_id": result.get("snapshot_id"), "stop_files": stops, "protected_skipped": held_back}
     return {
         "ok": True,
         "status": "restored",
@@ -462,4 +615,6 @@ def recover(
         "snapshot_id": result.get("snapshot_id"),
         "restored_files": result.get("restored_files", []),
         "kept_originals": result.get("kept_originals", []),
+        "protected_skipped": held_back,
+        "unresolved_protected": remaining,
     }

@@ -123,7 +123,9 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59
   GPT-DEV-043: `lab/orchestrator.py` v0.7.0 — 외부 프레임워크 0개(표준 라이브러리) 통합 오케스트레이터,
   `docs/ORCHESTRATOR_043.md`(엔진 검토·재사용 매핑·어댑터 계약·미니앱 스냅샷 계약·실패 주입 F1~F15), 498 unittest PASS
   (0.7.2에서 P0 원장·예산 복구 보강 +13 → 483, 0.7.3에서 예산 상태 스키마·되돌림 방지 +15 → 498,
-  0.7.4에서 PKL3-RP-002 K1~K4·저장 실패 보강 +9 → 507). 구현 커밋 `eba08dd`, CI run 49788625413 success.
+  0.7.4에서 PKL3-RP-002 K1~K4·저장 실패 보강 +9 → 507, 0.7.5에서 PKL3-RP-006 N1~N7 보강 +20 → 527).
+- **PKL1-RP-P0-04 (v0.7.5)**: 피클 3 `REPORT PKL3-RP-006`의 N1~N7(전체 스냅샷 복구의 예산 카운터 우회·롤오버 클램프 누락·읽기전용 `state_dir`에서 STOP 미기록/`OSError` 전파·손상 증인 무시·빈 `snapshot_id`·`budget.snapshot` 실패 전파) 보강.
+  검증: unittest **527/527 PASS**(+20), 비밀 스캔 0건, `work/pkl1-p0-04/probe_n1_n7.py` **0/8 → 8/8**. 실제 배포·PC 실행·원격 `--once`·STOP 해제 없음(0원). 상세 `docs/ORCHESTRATOR_043.md` §12.
 - **P0 #2**: 워커 실행 `task_type` 은 공용 키로 투입 불가(`WORKER_ENQUEUE_FORBIDDEN`, `LAB_ENQUEUE_API_KEY` 신설),
   TASK `update_row` 는 신원 고정 키만(`CALLER_IDENTITY_REQUIRED`), 핵심 필드 불변(`TASK_CORE_FIELD_IMMUTABLE`).
 - **P0 #3**: handoff accept 가 STOP(`WORKER_STOPPED`)·종료(`WORKER_TASK_TERMINAL`)·활성 lease

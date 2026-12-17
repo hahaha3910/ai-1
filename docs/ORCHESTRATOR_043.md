@@ -374,3 +374,68 @@ ChatGPT의 15시 독립 정적 검증(`GPT-TEST-1217-15`)이 `PKL-P0-01`(커밋 
 | 격리 재현 | `work/pkl1-p0-03/probe_budget_edges.py`: 보강 전 `0e84a6c` 2/10 PASS → 보강 후 10/10 PASS |
 | 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·미니앱 스냅샷 계약, `restore_file(..., validator=None)` 계약, 스키마 필수 키 6종은 변경 없음 |
 | 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `PKL3-RP-002`의 LOW 나머지 5건과 `GAP-043-03`·`04`는 그대로 남아 있다. 카운터와 증인을 **둘 다** 지우면 최초 실행으로 보는 기존 한계도 그대로다(백업 스냅샷에는 증인이 포함되지 않는다). |
+
+---
+
+## 12. 교차검증 신규 결함 N1~N7 보강 (v0.7.5, `PKL1-RP-P0-04`)
+
+피클 3의 독립 교차검증(`REPORT PKL3-RP-006`, 2026-12-17)은 `0074287`(v0.7.4)이 K1~K4를 실제로 닫았다고 확인하면서도, 작성자 테스트에 없던 경로 7건(N1~N7)을 격리 실행으로 재현했다. 이 절은 그 7건을 닫은 내용이다. 원격 실행·배포·PC 실행·STOP 해제·유료 API는 여전히 하지 않는다(0원).
+
+### ① N1 — 전체 스냅샷 복구가 예산 카운터를 증인 검증 없이 되돌리던 문제 (중요)
+
+`worker.backup.recover()`/`restore_snapshot()`과 `scripts/backup_state.py`의 기본 패스는 보호 목록의 모든 파일을 그대로 복사했고, `orchestrator_budget.json`도 그중 하나였다. 그래서 같은 날 더 이른 스냅샷이 이미 소비한 호출 수를 되돌렸고, `BudgetGuard`의 증인·날짜·스키마 검증(K1~K4)은 이 경로에서 전혀 실행되지 않았다.
+
+| 항목 | 내용 |
+| --- | --- |
+| 단일 규칙 | 예산 스키마·증인 리더·되돌림 규칙을 `lab/budget_state.py`로 옮기고(`check_budget_state`, `validate_budget_state`, `read_high_water`, `restore_candidate_reason`), `BudgetGuard`와 `worker/backup.py`가 **같은 코드**를 쓴다. 규칙 이중 구현이 N1의 원인이었으므로 두 벌을 만들지 않았다. `lab/orchestrator.py`의 기존 공개 이름은 그대로 유지된다. |
+| 유효 카운터 보존 | 라이브 카운터가 스키마를 통과하면 전체 복구에서 **건드리지 않는다**(권위 있는 값). `protected_skipped`에 `key`/`reason`을 남긴다. |
+| 조건부 복원 | 카운터가 없거나 손상된 경우에만 스냅샷의 사본을 쓰되, ① 스키마(미래 날짜 포함) ② 증인 존재 ③ 후보 날짜 ≥ 증인 날짜 를 모두 통과해야 한다(불통과 시 복구 제외). |
+| 거부 시 | 복구 거부는 사유와 함께 `protected_skipped`로 보고되고, 다른 파일은 정상 복구된다. 카운터 판단은 `BudgetGuard`가 이어받아 `restore_file`(validator) 복구 또는 fail-closed(`BUDGET_STATE_CORRUPT` + `STOP`)로 끝낸다. |
+| CLI | `scripts/backup_state.py` 기본 패스도 같은 보호를 받는다. 보호를 끄는 플래그는 의도적으로 두지 않았다(테스트·탐침용 `protect_budget=False` 인자만 있다). |
+| 실측 | 보강 전: 유효 카운터 3회가 스냅샷 1회로 되돌아감 / 보강 후: 3회 유지 + `held_back`. 손상 카운터 + 어제 스냅샷: 보강 전 어제 값(7회) 설치 → 보강 후 파일 보존·거부. |
+
+### ② N2 — 날짜 롤오버가 클램프를 건너뛰어 첫 `check()`가 상한 전액을 보고하던 문제
+
+카운터는 어제 날짜·20회, 증인은 오늘 날짜·180회인 상태에서 `_reload`→`_roll`이 빈 카운터로 갈아버려 `remaining=200`(상한 전액)을 돌려줬다.
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_rollover_state()`를 추가해 롤오버 시 `_apply_high_water()`로 그날 증인 값까지 클램프한다. `_reload`의 롤오버 경로와 `_roll`(명시적 `now`로 하루를 넘기는 경로) 모두 같은 헬퍼를 쓴다. 클램프는 `state_recovery.rollover_clamped`로 남는다. |
+| 영속화 | `_reload`는 읽기 전용 생성 경로에서도 호출되므로 쓰지 않고, `_rolled_over` 플래그로 다음 `_roll`에서 한 번만 저장한다(카운터 파일이 어제 날짜로 남아 증인 유실 시 상한이 되살아나는 2차 구멍도 함께 막는다). |
+| 실측 | 보강 전 `remaining=200` → 보강 후 `remaining=20`, 디스크 `total_calls=180`. |
+
+### ③ N3/N4 — 실제 읽기전용 `state_dir`에서 `tick`/`run`이 맨 `OSError`로 끝나던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| ① STOP 기록 실패 | `write_stop_files()`가 상태 디렉터리에 쓰지 못하면 `tempfile.gettempdir()`의 `ai-lab-STOP-<sha256(state_dir)[:16]>.json`에 `intended_path`·`state_dir`·`attempted`·`reason`을 남긴다. 반환 목록에 실제로 쓴 경로가 들어가므로 `stop_files=[]`이 될 수 없다. 중지 사실은 인스턴스 메모리(`stats["stop_requested"]`, `is_stopped()`)에도 남아, STOP 파일을 만들 수 없는 디렉터리에서 다음 `tick()`이 계속 재시도하지 않고 `stopped`로 끝난다. |
+| ② 저장 `OSError` 전파 | `QueueStore.lease_tasks` 저장(`queue_state.json`)과 `state_adapter.export`의 `OSError`를 `tick()`이 `stopped_state_unwritable`(`STATE_UNWRITABLE`) STOP으로 바꾼다. `_export_snapshot(strict=True)`는 쓰기 실패를 조용히 넘기지 않고 `_export_or_stop()`이 STOP 결과로 변환하며, `tick()` 전체가 `OSError` 안전망으로 감싸여 있어 다른 저장 경로(체크포인트·완료 ACK·스냅샷·백업) 실패도 루프를 깨지 않는다. `run()`은 `stopped*`에서 루프를 멈춘다. |
+
+### ④ N5 — 유효 카운터 옆의 손상/미래 날짜 증인을 조용히 무시하던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_reload`가 카운터를 유효하게 읽은 뒤에도 증인을 검사한다. 증인이 손상되었거나 미래 날짜면 되돌림을 증명할 수 없으므로 `corrupt_fail_closed`(`BUDGET_STATE_CORRUPT`)로 전환한다(카운터 파일은 증거로 보존, 증인이 없을 때는 기존대로 정상). |
+
+### ⑤ N6 — `restore_skipped[].snapshot_id`가 빈 문자열이던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `restore_file(..., skipped_sink=None)` 추가. 검색 중 건너뛴 후보(`snapshot_id`, `reason`)를 호출자 목록에 그대로 쌓으므로, 하나도 통과하지 못해 `None`을 돌려주는 경우에도 `BudgetGuard`가 `state_recovery.restore_skipped`에 실제 스냅샷 폴더명을 남긴다. |
+
+### ⑥ N7 — `_export_snapshot` 안의 `budget.snapshot` 실패가 스냅샷 전체를 깨뜨리던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_budget_snapshot_safe()`가 `BudgetError`와 예상 밖 예외를 모두 `budget.error`(+ `state_recovery`)로 기록하고 내보내기를 계속한다. `QueueStore.status()` 실패도 `queue.error`로 기록한다. 미니앱 스냅샷 스키마(`orchestrator-state/1`)·금지 키 규칙은 그대로다. |
+
+### 검증
+
+| 항목 | 내용 |
+| --- | --- |
+| 신규 테스트 | `tests/test_orchestrator.py` +12 — N2(어제 카운터+오늘 증인 클램프·`_roll` 클램프·증인 없는 다음 날 0), N5(손상 증인·미래 증인), N6(실제 스냅샷 ID), N7(BudgetError·RuntimeError 내성), 읽기전용 디렉터리 STOP 대체 흔적 1, lease 저장·export·`run()` OSError 정지 3 |
+| 신규 테스트(백업) | `tests/test_backup.py` +8 — N1(유효 카운터 보존·어제 카운터 거부·증인 허용 복원·증인 부재 거부·`protect_budget=False`), `skipped_sink`, `STOP` 대체 경로, CLI 기본 패스 카운터 보존 |
+| 전체 | `python3 -m unittest discover -s tests` **527/527 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
+| 격리 재현 | `work/pkl1-p0-04/probe_n1_n7.py`: `0074287` 0/8 PASS → 보강 후 8/8 PASS |
+| 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·미니앱 스냅샷 계약, `restore_file(..., validator=None)` 계약, 보호 파일 목록(`PROTECTED_ROOT_JSON`)·스키마 필수 키 6종은 변경 없음 |
+| 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `PKL3-RP-002`의 LOW 나머지와 `GAP-043-03`·`04`는 그대로다. 카운터와 증인을 **둘 다** 지우면 최초 실행으로 보는 한계, 백업 스냅샷에 증인 파일이 포함되지 않는 점도 그대로다(그래서 N1은 증인을 스냅샷에서 읽지 않고 라이브 증인과 비교한다). |

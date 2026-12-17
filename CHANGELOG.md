@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.5
+- 피클 3 독립 교차검증(`REPORT PKL3-RP-006`)의 신규 결함 N1~N7 보강(`PKL1-RP-P0-04`). 범위는 지적 7건과 그 수정에 필요한 테스트뿐이며 실제 배포·PC 실행·원격 `--once`·`STOP` 해제·유료 API는 하지 않았다(0원).
+  - **N1 전체 스냅샷 복구가 예산 카운터를 되돌리던 문제(중요)**: `worker.backup.recover()`/`restore_snapshot()`과 `scripts/backup_state.py` 기본 패스가 `orchestrator_budget.json`까지 증인·스키마 검증 없이 복원해 `BudgetGuard`의 K2를 우회했다. 이제 전체 복구에서도 카운터를 별도 보호한다 — 유효한 라이브 카운터는 항상 보존하고, 없거나 손상된 경우에만 후보가 스키마·미래 날짜·고수위 증인 규칙을 모두 통과해야 복원한다(`lab/budget_state.restore_candidate_reason`). 거부되면 `protected_skipped`에 이유를 남기고 판단은 `BudgetGuard`에 넘긴다(불통과 시 복구 제외). 보호를 끄는 CLI 플래그는 두지 않았다.
+  - **N2 날짜 롤오버 클램프**: 카운터가 어제 · 증인이 오늘(180회)인 상황에서 롤오버가 빈 카운터를 만들어 첫 `check()`가 상한 전액을 보고하던 문제를 닫았다. `_reload`의 롤오버와 `_roll` 모두 `_apply_high_water()`로 클램프하고(`rollover_clamped` 기록), `_reload`의 롤오버는 다음 쓰기에서 파일로 영속화된다. 실측: `remaining=200` → `20`.
+  - **N3/N4 읽기전용 `state_dir`**: ① `STOP` 기록이 같은 디렉터리에 쓰려다 실패해 `stop_files=[]`이던 문제 → `tempfile.gettempdir()`의 `ai-lab-STOP-<hash>.json` 대체 경로에 `intended_path`·`state_dir`를 남기고, 중지 사실을 인스턴스 메모리에도 보존(`is_stopped()` 참조). ② `QueueStore.lease_tasks` 저장·`state_adapter.export`의 `OSError`가 `tick`/`run` 밖으로 전파되던 문제 → `stopped_state_unwritable`(`STATE_UNWRITABLE`) STOP으로 종료하고 `tick` 전체를 안전망으로 감쌈.
+  - **N5 손상/미래 증인**: 유효 카운터 옆 증인이 손상·미래 날짜면 조용히 무시하지 않고 `BUDGET_STATE_CORRUPT`로 fail-closed.
+  - **N6 복구 거부 추적**: `restore_file(..., skipped_sink=)`를 추가해 후보가 모두 거부되어 `None`을 돌려줄 때도 `restore_skipped[].snapshot_id`가 실제 스냅샷 폴더명을 담는다(기존에는 빈 문자열).
+  - **N7 스냅샷 내성**: `_export_snapshot`이 `budget.snapshot()` 예외를 `budget.error`로 기록하고 계속 내보내며(아니면 상태 파일을 읽지 못함), 큐 status 실패도 같은 방식으로 기록한다.
+  - Tests: **+20** (`tests/test_orchestrator.py` 12: N2 3·N5 2·N6 1·N7 2·읽기전용 디렉터리 1·lease·export·run 3, `tests/test_backup.py` 8: N1 5·skipped_sink·STOP 대체·CLI) → 전체 **527/527 PASS**, 비밀 스캔 0건.
+  - 격리 재현: `work/pkl1-p0-04/probe_n1_n7.py` — `0074287`에서 **0/8** → 보강 후 **8/8**.
+  - 문서: `docs/ORCHESTRATOR_043.md` §12 추가, README 버전·테스트 수, HANDOVER 증거 갱신. 039~043 계약·보호 목록 무변경.
+  - 정리: 예산 스키마·증인·되돌림 규칙을 `lab/budget_state.py`로 옮겨 `BudgetGuard`와 `worker/backup.py`가 같은 코드를 쓴다(규칙 이중 구현 해소). `lab/orchestrator.py`의 기존 공개 이름은 그대로 유지.
+  - 남은 것(정직): 실제 배포·PC 실행·원격 `--once`·`STOP` 해제·유료 API 없음(0원). `PKL3-RP-002` LOW 나머지와 `GAP-043-03`·`04`는 그대로다. 카운터와 증인을 **둘 다** 지우면 최초 실행으로 보는 한계도 그대로다.
+
 ## 0.7.4
 - 피클 3 독립 교차검증(`PKL3-RP-002`)이 `0e84a6c`에서 재현한 예산 카운터 잔여 결함 K1~K4와 저장 실패 `OSError` 1건을 fail-closed로 닫았다(`PKL1-RP-P0-03`). 범위는 지적 5건 + 문서 잔재 1건이며 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API는 없음(0원).
   - **K1 카운터 파일만 삭제**: `_load()`의 missing 조기 반환이 `_apply_high_water()`를 건너뛰어 상한을 전액 다시 주고 증인까지 오염시키던 경로를 닫았다. 이제 카운터가 없어도 같은 날짜 증인이 있으면 그 값으로 클램프하고(삭제 후 추가 소비 180→10), 증인이 손상이면 fail-closed.
