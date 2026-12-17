@@ -437,5 +437,6 @@ ChatGPT의 15시 독립 정적 검증(`GPT-TEST-1217-15`)이 `PKL-P0-01`(커밋 
 | 신규 테스트(백업) | `tests/test_backup.py` +8 — N1(유효 카운터 보존·어제 카운터 거부·증인 허용 복원·증인 부재 거부·`protect_budget=False`), `skipped_sink`, `STOP` 대체 경로, CLI 기본 패스 카운터 보존 |
 | 전체 | `python3 -m unittest discover -s tests` **527/527 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
 | 격리 재현 | `work/pkl1-p0-04/probe_n1_n7.py`: `0074287` 0/8 PASS → 보강 후 8/8 PASS |
+| 커밋·CI | 구현 커밋 `114b4ea` → CI run **50009416175 success**(secret scan 2 OK + 527 unittest). 시트 보고 `REPORT!A67:I67`(`PKL1-RP-P0-04`), `MESSAGES!A257:I257`(`MSG-PKL-P0-04-1217`). 이후 커밋은 이 표·링크의 증거 문구만 갱신하는 문서 전용 커밋이다(기능 변경 없음). |
 | 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·미니앱 스냅샷 계약, `restore_file(..., validator=None)` 계약, 보호 파일 목록(`PROTECTED_ROOT_JSON`)·스키마 필수 키 6종은 변경 없음 |
 | 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `PKL3-RP-002`의 LOW 나머지와 `GAP-043-03`·`04`는 그대로다. 카운터와 증인을 **둘 다** 지우면 최초 실행으로 보는 한계, 백업 스냅샷에 증인 파일이 포함되지 않는 점도 그대로다(그래서 N1은 증인을 스냅샷에서 읽지 않고 라이브 증인과 비교한다). |
