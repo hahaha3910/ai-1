@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lab import orchestrator as orch_mod
 from lab.orchestrator import (
@@ -398,6 +399,114 @@ class BudgetGuardTests(TempDirCase):
         self.assertEqual(guard.check()["remaining"], 2)
         self.assertEqual(guard.snapshot()["calls_by_agent"], {"pickle-1": 2})
 
+    # -- PKL3-RP-002 K1: deleting only the counter must not hand the cap back --
+    def test_deleted_counter_is_clamped_to_the_same_day_witness(self):
+        path = self.dir / "orchestrator_budget.json"
+        writer = BudgetGuard(path, daily_call_limit=4, clock=self.clock.now)
+        for _ in range(3):
+            writer.consume(agent_id="pickle-1")
+        path.unlink()  # the counter is gone, the witness (3 calls today) is not
+        guard = BudgetGuard(path, daily_call_limit=4, clock=self.clock.now)
+        snapshot = guard.snapshot()
+        self.assertEqual(snapshot["total_calls"], 3)
+        self.assertEqual(
+            snapshot["state_recovery"]["high_water_clamped"],
+            {"from": 0, "to": 3, "date": "1970-01-01", "source": "high_water_witness"},
+        )
+        guard.consume(agent_id="pickle-1")  # the 4th and last call of the day
+        with self.assertRaises(BudgetError) as ctx:
+            guard.consume(agent_id="pickle-1")
+        self.assertEqual(ctx.exception.code, "DAILY_CALL_LIMIT")
+        # the witness follows the real count instead of being pushed upwards
+        witness = json.loads(guard.high_water_path.read_text(encoding="utf-8"))
+        self.assertEqual(witness["total_calls"], 4)
+
+    def test_deleted_counter_with_a_corrupt_witness_fails_closed(self):
+        path = self.dir / "orchestrator_budget.json"
+        writer = BudgetGuard(path, daily_call_limit=4, clock=self.clock.now)
+        writer.consume(agent_id="pickle-1")
+        path.unlink()
+        writer.high_water_path.write_text("{bad", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=4, clock=self.clock.now)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "corrupt_fail_closed")
+
+    # -- PKL3-RP-002 K2: a deleted witness must not allow a backup restore ----
+    def test_deleted_witness_blocks_a_previous_day_restore(self):
+        path = self.dir / "orchestrator_budget.json"
+        writer = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now)
+        writer.consume(agent_id="pickle-1")
+        writer.consume(agent_id="pickle-1")
+        snapshot = backup.snapshot(self.dir, now=self.clock.now())
+        self.assertTrue(snapshot["ok"])
+        self.clock.advance(86400)  # the snapshot now holds *yesterday*
+        writer.high_water_path.unlink()  # witness deleted, not corrupted
+        path.write_text("{broken", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now, backup_dir=self.dir / "backups")
+        decision = guard.check(agent_id="pickle-1")
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "corrupt_fail_closed")
+        skipped = guard.snapshot()["state_recovery"]["restore_skipped"]
+        self.assertTrue(any("witness is missing" in str(item.get("reason")) for item in skipped), skipped)
+        # the damaged file is left as evidence and no fresh cap is handed out
+        self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+    # -- PKL3-RP-002 K3: the date must be a real day and not in the future ----
+    def test_impossible_calendar_date_is_corrupt(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text(json.dumps(self.state(date="2026-13-45")), encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertIn("calendar", guard.snapshot()["state_recovery"]["reason"])
+
+    def test_future_date_is_corrupt_and_never_rolls_into_a_fresh_cap(self):
+        path = self.dir / "orchestrator_budget.json"
+        # clock 1000.0 is 1970-01-01 UTC, so 2026-12-20 is in the future here
+        path.write_text(json.dumps(self.state(date="2026-12-20", total_calls=2)), encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertIn("future", guard.snapshot()["state_recovery"]["reason"])
+        self.assertNotIn("remaining", decision)
+        # a day rollover must not replace the future-dated file with a blank cap
+        self.clock.advance(86400)
+        self.assertEqual(guard.check()["code"], "BUDGET_STATE_CORRUPT")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["date"], "2026-12-20")
+
+    # -- PKL3-RP-002 K4: two instances on one state_dir share one cap ---------
+    def test_two_instances_share_one_daily_cap(self):
+        path = self.dir / "orchestrator_budget.json"
+        first = BudgetGuard(path, daily_call_limit=3, clock=self.clock.now)
+        second = BudgetGuard(path, daily_call_limit=3, clock=self.clock.now)
+        first.consume(agent_id="pickle-1")
+        self.assertEqual(second.snapshot()["total_calls"], 1)
+        second.consume(agent_id="pickle-2")
+        self.assertEqual(first.snapshot()["total_calls"], 2)
+        first.consume(agent_id="pickle-1")
+        with self.assertRaises(BudgetError) as ctx:
+            second.consume(agent_id="pickle-2")
+        self.assertEqual(ctx.exception.code, "DAILY_CALL_LIMIT")
+        on_disk = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["total_calls"], 3)
+        self.assertEqual(on_disk["calls_by_agent"], {"pickle-1": 2, "pickle-2": 1})
+        self.assertTrue(path.with_name(path.name + ".lock").exists())
+
+    # -- PKL3-RP-002 LOW #1: an unwritable counter is a budget error ----------
+    def test_unwritable_counter_raises_budget_state_unwritable(self):
+        path = self.dir / "orchestrator_budget.json"
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        with mock.patch.object(orch_mod, "_atomic_json", side_effect=OSError("No space left on device")):
+            with self.assertRaises(BudgetError) as ctx:
+                guard.consume(agent_id="pickle-1")
+        self.assertEqual(ctx.exception.code, "BUDGET_STATE_UNWRITABLE")
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "state_unwritable")
+
 
 class BudgetFailClosedPollTests(TempDirCase):
     """P0 ① GAP-043-02: a corrupt counter with no backup stops the poll loop."""
@@ -432,6 +541,35 @@ class BudgetFailClosedPollTests(TempDirCase):
         self.assertEqual(outcome["code"], "BUDGET_STATE_CORRUPT")
         self.assertTrue((state / "STOP").is_file())
         self.assertEqual((state / "orchestrator_budget.json").read_text(encoding="utf-8"), "{}")
+
+
+class BudgetUnwritablePollTests(TempDirCase):
+    """PKL3-RP-002 LOW #1: a save failure stops the loop with a STOP record."""
+
+    def test_poll_stops_when_the_counter_cannot_be_written(self):
+        state = self.dir / "state"
+        orch = self.make_orchestrator()
+        orch.enqueue_event(task_type="safe_compute", payload={"x": 1})
+        failure = BudgetError("BUDGET_STATE_UNWRITABLE", "No space left on device")
+        with mock.patch.object(orch.budget, "consume", side_effect=failure), mock.patch.object(
+            orch.budget, "check", return_value={"allowed": True, "code": "OK", "remaining": 49}
+        ):
+            outcome = orch.tick(handler=lambda event: {"status": "OK"})
+        self.assertFalse(outcome["ok"], outcome)
+        self.assertEqual(outcome["action"], "stopped_budget_state_unwritable")
+        self.assertEqual(outcome["code"], "BUDGET_STATE_UNWRITABLE")
+        self.assertTrue(outcome["stop"])
+        self.assertTrue((state / "STOP").is_file())
+
+    def test_run_loop_breaks_on_an_unwritable_counter(self):
+        orch = self.make_orchestrator()
+        failure = BudgetError("BUDGET_STATE_UNWRITABLE", "read-only file system")
+        with mock.patch.object(orch.budget, "check", side_effect=failure):
+            result = orch.run(max_ticks=5, sleep=lambda seconds: None)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["ticks"], 1)
+        self.assertEqual(result["action"], "stopped_budget_state_unwritable")
+        self.assertTrue((self.dir / "state" / "STOP").is_file())
 
 
 # ---------------------------------------------------------------------------

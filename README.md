@@ -113,7 +113,7 @@ lab/
   server.py            loopback HTTP server + routes
   static/index.html    dashboard
   cli.py               v0.1 local planning CLI (preserved)
-  orchestrator.py      integrated autonomous-operation orchestrator v0.7.3 (stdio-only: EventQueue, BudgetGuard,
+  orchestrator.py      integrated autonomous-operation orchestrator v0.7.4 (stdio-only: EventQueue, BudgetGuard,
                        AutoAssigner, KnowledgeIndex, Official/Manual/MiniApp adapters, LightweightScheduler)
 worker/                Windows local worker MVP (guard, queue, local_worker, handoff, autostart, backup, config.example.json)
   handoff.py           Pickle-1 ↔ Pickle-2 lease/checkpoint handoff
@@ -127,7 +127,7 @@ docs/                  REALTIME_FEASIBILITY.md, LOCAL_WORKER.md, RESOURCE_OPTIMI
 bridge/                Apps Script Worker Bridge v1.4.1 (Code.gs, README.md) — secrets only in Script Properties
 .github/workflows/ci.yml  GitHub Actions CI (secret scan + unittest)
 README_WINDOWS.md      minimum one-time Windows install steps
-tests/                 unittest suite (498 tests in v0.7.3)
+tests/                 unittest suite (507 tests in v0.7.4)
 ```
 
 ## Security notes

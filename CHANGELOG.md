@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.4
+- 피클 3 독립 교차검증(`PKL3-RP-002`)이 `0e84a6c`에서 재현한 예산 카운터 잔여 결함 K1~K4와 저장 실패 `OSError` 1건을 fail-closed로 닫았다(`PKL1-RP-P0-03`). 범위는 지적 5건 + 문서 잔재 1건이며 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API는 없음(0원).
+  - **K1 카운터 파일만 삭제**: `_load()`의 missing 조기 반환이 `_apply_high_water()`를 건너뛰어 상한을 전액 다시 주고 증인까지 오염시키던 경로를 닫았다. 이제 카운터가 없어도 같은 날짜 증인이 있으면 그 값으로 클램프하고(삭제 후 추가 소비 180→10), 증인이 손상이면 fail-closed.
+  - **K2 증인 파일 삭제**: 증인이 "파싱 불가"가 아니라 "없음"일 때 복구를 통과시켜 이전 날짜 스냅샷 복구 → 날짜 롤오버로 상한이 재개되던 fail-open을 닫았다. 증인 부재는 되돌림 없음을 증명할 수 없으므로 복구본으로 인정하지 않고 `BUDGET_STATE_CORRUPT` + `STOP`. 거부 사유는 `state_recovery.restore_skipped`에 남긴다.
+  - **K3 날짜 검증**: 정규식만 보던 것을 `date.fromisoformat` + isoformat 왕복 + `date > today` 손상 판정으로 바꿨다(`2026-13-45`, `2026-12-20` 차단). 미래 날짜 파일은 `_roll`이 빈 카운터로 갈아 상한을 되살리지 못한다(손상 파일 보존).
+  - **K4 파일 잠금**: `fcntl.flock`(POSIX)/`msvcrt.locking`(Windows) 기반 `_BudgetStateLock`을 두고 `check()`·`consume()`·`snapshot()`의 읽기→판정→증가→쓰기를 한 임계구역으로 묶었다. 소비 직전 디스크를 다시 읽어(`_sync_from_disk`) 다른 인스턴스의 증가분을 덮어쓰지 않는다. 잠금 획득은 5초 상한, 실패 시 `BUDGET_STATE_LOCKED`.
+  - **저장 실패 `OSError`**: `_save()`가 `OSError`를 `BUDGET_STATE_UNWRITABLE`로 감싸고, `tick()`/`run()`이 `STOP`을 쓴 뒤 `stopped_budget_state_unwritable`로 멈춘다(기존에는 예외로 루프가 그냥 끝났다).
+  - Tests: **+9** (`tests/test_orchestrator.py` 9: K1 2·K2 1·K3 2·K4 1·저장 실패 1·poll 정지 2) → 전체 **507/507 PASS**, 비밀 스캔 0건.
+  - 문서: `docs/ORCHESTRATOR_043.md` §11 추가, `HANDOVER.md`의 `388 unittest PASS` 잔재를 최신 수치로 정리, README 버전·테스트 수 갱신. 039~043 계약·보호 목록·`restore_file` 계약 무변경.
+  - 남긴 것(정직): `PKL3-RP-002`의 LOW 나머지 5건(fail-closed 스냅샷의 `remaining` 표시, 같은 시계 복구 시 pre-restore 덮임, `calls_by_agent` 합계 vs `total_calls` 불일치 허용, `DEFAULT_DAILY_CALL_LIMIT=200`의 사용자 몫 강제 없음, validator `True` 반환 수용·dangling symlink)는 이번 범위 밖이다.
+
 ## 0.7.3
 - P0 잔여 위험 3건 보강 — 예산 상태 스키마·되돌림 방지·복구본 스키마 검증 (`PKL1-RP-P0-02`, ChatGPT 독립 검증 `GPT-TEST-1217-15`). 범위는 지적된 3건만이며 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원).
   - **① 빈/불완전 예산 상태**: `{}`, 필수 키 누락, 문자열·`bool`·소수 카운터가 정상 통과해 상한이 새로 발급되던 경로를 닫았다. 신규 `check_budget_state()`/`validate_budget_state()`가 필수 키 6종·`YYYY-MM-DD`·비음수 정수·`calls_by_agent` 맵·`cost_krw == 0`을 검사하고, 실패는 손상으로 판정해 백업 복구 → 실패 시 `BUDGET_STATE_CORRUPT` + `STOP`.

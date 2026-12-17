@@ -45,12 +45,22 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date as _Date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+try:  # POSIX advisory lock, used by the budget counter (PKL3-RP-002 K4)
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
+try:  # Windows advisory lock, used by the budget counter (PKL3-RP-002 K4)
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None
 
 from worker import autostart as _autostart
 from worker import backup as _backup
@@ -65,7 +75,7 @@ from .queue_server import (
     WORKER_ID_RE,
 )
 
-ORCHESTRATOR_VERSION = "0.7.3"
+ORCHESTRATOR_VERSION = "0.7.4"
 KST = timezone(timedelta(hours=9))
 DEFAULT_WORKER_ID = "pickle-1"
 DEFAULT_AGENT_ID = "pickle-1"
@@ -238,7 +248,31 @@ BUDGET_STATE_REQUIRED_KEYS = (
 )
 BUDGET_COUNTER_FIELDS = ("total_calls", "blocked_calls", "paid_api_blocked")
 BUDGET_HIGH_WATER_SUFFIX = ".hw.json"
+BUDGET_LOCK_SUFFIX = ".lock"
+BUDGET_LOCK_TIMEOUT_SECONDS = 5.0
+# Budget error codes that must halt unattended operation (fail-closed).
+BUDGET_STOP_CODES = ("BUDGET_STATE_CORRUPT", "BUDGET_STATE_UNWRITABLE", "BUDGET_STATE_LOCKED")
 BUDGET_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_budget_date(value: Any) -> str | None:
+    """Return ``value`` when it is a real calendar day in ``YYYY-MM-DD`` form.
+
+    ``PKL3-RP-002`` K3: the regex alone accepted ``2026-13-45`` (no such day) and
+    ``2026-12-20`` (a future day whose rollover handed the cap back).  The regex
+    keeps the shape, ``date.fromisoformat`` proves the day exists, and the
+    isoformat round-trip rejects forms such as ``20261220`` that Python also
+    parses.
+    """
+    if not isinstance(value, str) or not BUDGET_DATE_RE.match(value):
+        return None
+    try:
+        parsed = _Date.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.isoformat() != value:
+        return None
+    return value
 
 
 def _high_water_name(path: Path) -> str:
@@ -272,8 +306,13 @@ def _as_budget_counter(value: Any, field: str) -> int:
     return number
 
 
-def check_budget_state(payload: Any) -> None:
-    """Raise ``BudgetStateError`` unless ``payload`` is a complete counter state."""
+def check_budget_state(payload: Any, *, today: str | None = None) -> None:
+    """Raise ``BudgetStateError`` unless ``payload`` is a complete counter state.
+
+    ``today`` (an ISO day string) adds the K3 future-date rule: a counter dated
+    after today is damage, because ``_roll`` would replace it with a blank
+    counter and hand the whole daily cap back.
+    """
     if not isinstance(payload, dict):
         raise BudgetStateError("state is not a JSON object: " + type(payload).__name__)
     if not payload:
@@ -281,9 +320,11 @@ def check_budget_state(payload: Any) -> None:
     missing = [key for key in BUDGET_STATE_REQUIRED_KEYS if key not in payload]
     if missing:
         raise BudgetStateError("missing required keys: " + ", ".join(missing))
-    date = payload.get("date")
-    if not isinstance(date, str) or not BUDGET_DATE_RE.match(date):
-        raise BudgetStateError("date must be a YYYY-MM-DD string")
+    date = _parse_budget_date(payload.get("date"))
+    if date is None:
+        raise BudgetStateError("date must be a real calendar day as a YYYY-MM-DD string")
+    if today is not None and date > today:
+        raise BudgetStateError("date " + date + " is in the future (today is " + today + ")")
     for field in BUDGET_COUNTER_FIELDS:
         _as_budget_counter(payload[field], field)
     agents = payload.get("calls_by_agent")
@@ -298,13 +339,113 @@ def check_budget_state(payload: Any) -> None:
         raise BudgetStateError("cost_krw must be 0 (0원 원칙)")
 
 
-def validate_budget_state(payload: Any) -> str | None:
+def validate_budget_state(payload: Any, *, today: str | None = None) -> str | None:
     """``restore_file()`` validator form: return a reason when the state is invalid."""
     try:
-        check_budget_state(payload)
+        check_budget_state(payload, today=today)
     except BudgetStateError as exc:
         return str(exc)
     return None
+
+
+class _BudgetStateLock:
+    """Cross-process advisory lock around one budget counter (``PKL3-RP-002`` K4).
+
+    ``BudgetGuard`` re-reads the counter, decides, increments and writes inside
+    this lock, so two workers sharing one ``state_dir`` cannot each spend the
+    full daily cap and then overwrite each other's counter.  POSIX uses
+    ``fcntl.flock`` and Windows uses ``msvcrt.locking``; both are advisory OS
+    locks on a sidecar ``<counter>.lock`` file.  Acquiring is re-entrant inside
+    one instance/thread (the CLI path nests ``check()`` inside ``consume()``) and
+    bounded by ``BUDGET_LOCK_TIMEOUT_SECONDS`` so a stuck holder cannot hang the
+    poll loop forever; a timeout becomes ``BUDGET_STATE_LOCKED``.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.with_name(path.name + BUDGET_LOCK_SUFFIX)
+        self._depth = 0
+        self._handle: Any = None
+        self._thread_lock = threading.RLock()
+
+    @staticmethod
+    def supported() -> bool:
+        return _fcntl is not None or _msvcrt is not None
+
+    def __enter__(self) -> "_BudgetStateLock":
+        self._thread_lock.acquire()
+        try:
+            if self._depth == 0:
+                self._acquire_file()
+            self._depth += 1
+        except BaseException:
+            self._thread_lock.release()
+            raise
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        self._depth -= 1
+        try:
+            if self._depth == 0:
+                self._release_file()
+        finally:
+            self._thread_lock.release()
+        return False
+
+    def _acquire_file(self) -> None:
+        if not self.supported():
+            return  # no locking primitive on this platform: degrade, never fail the guard
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self.path, "a+b")
+        except OSError as exc:
+            raise BudgetError(
+                "BUDGET_STATE_LOCKED", "예산 카운터 잠금 파일을 열지 못했습니다: " + str(exc)[:120]
+            )
+        deadline = time.monotonic() + BUDGET_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._try_lock(handle)
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                    raise BudgetError(
+                        "BUDGET_STATE_LOCKED",
+                        "예산 카운터 잠금을 " + str(BUDGET_LOCK_TIMEOUT_SECONDS) + "초 안에 얻지 못했습니다: " + str(exc)[:120],
+                    )
+                time.sleep(0.05)
+                continue
+            self._handle = handle
+            return
+
+    @staticmethod
+    def _try_lock(handle: Any) -> None:
+        if _fcntl is not None:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return
+        if _msvcrt is not None:
+            handle.seek(0)
+            _msvcrt.locking(handle.fileno(), _msvcrt.LK_NBLCK, 1)
+
+    def _release_file(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is None:
+            return
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+            elif _msvcrt is not None:
+                handle.seek(0)
+                _msvcrt.locking(handle.fileno(), _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
 
 
 class BudgetGuard:
@@ -326,6 +467,24 @@ class BudgetGuard:
        day's count backwards;
     3. a backup candidate must pass the same schema (and the rollback check)
        before ``restore_file()`` accepts it as a recovery copy.
+
+    ``PKL3-RP-002`` K1~K4 close the four paths that survived that work:
+
+    * **K1** — a *missing* counter no longer skips the witness: when the witness
+      records the same day, the fresh counter starts clamped to it (the deleted
+      counter used to hand the whole cap back and pollute the witness upwards);
+    * **K2** — a *missing* (not merely unreadable) witness no longer allows a
+      backup restore: without it the rollback cannot be disproved, so the guard
+      fails closed instead of restoring a previous-day snapshot and rolling over;
+    * **K3** — the date must be a real calendar day (``date.fromisoformat``) and
+      may not be in the future; a future date is damage, not a rollover;
+    * **K4** — read → decide → increment → write runs under an OS file lock
+      (``fcntl.flock`` / ``msvcrt.locking``), so two instances sharing one
+      ``state_dir`` cannot both spend the full cap.
+
+    A write that fails (read-only disk, full disk) raises
+    ``BUDGET_STATE_UNWRITABLE`` instead of an uncaught ``OSError``, so ``tick()``
+    can record ``STOP`` rather than ending the loop silently.
     """
 
     def __init__(
@@ -350,6 +509,8 @@ class BudgetGuard:
         # Monotonic witness (PKL1-RP-P0-02): written next to the counter so a stale
         # snapshot cannot roll today's call count backwards.
         self.high_water_path = self.path.with_name(_high_water_name(self.path))
+        self.lock = _BudgetStateLock(self.path)
+        self._restore_rejections: list[dict[str, Any]] = []
         self.recovery: dict[str, Any] = {
             "status": "ok",
             "reason": None,
@@ -395,7 +556,7 @@ class BudgetGuard:
         # PKL1-RP-P0-02: ``{}`` / missing key / wrong-typed number is damage, not a
         # fresh counter — it must not reach ``_merge`` and be merged onto a blank.
         try:
-            check_budget_state(data)
+            check_budget_state(data, today=self._today(self.clock()))
         except BudgetStateError as exc:
             return "corrupt", None, "schema: " + str(exc)[:160]
         return "ok", data, None
@@ -435,9 +596,12 @@ class BudgetGuard:
             return "corrupt", None, "JSONDecodeError: " + str(exc)[:120]
         if not isinstance(data, dict):
             return "corrupt", None, "high-water state is not a JSON object"
-        date = data.get("date")
-        if not isinstance(date, str) or not BUDGET_DATE_RE.match(date):
-            return "corrupt", None, "high-water date must be a YYYY-MM-DD string"
+        date = _parse_budget_date(data.get("date"))
+        if date is None:
+            return "corrupt", None, "high-water date must be a real calendar day as a YYYY-MM-DD string"
+        today = self._today(self.clock())
+        if date > today:
+            return "corrupt", None, "high-water date " + date + " is in the future (today is " + today + ")"
         try:
             total = _as_budget_counter(data.get("total_calls"), "high_water.total_calls")
         except BudgetStateError as exc:
@@ -491,16 +655,25 @@ class BudgetGuard:
 
     def _restore_candidate_reason(self, payload: Any) -> str | None:
         """Reject a backup candidate that is invalid *or* would roll the counter back."""
-        reason = validate_budget_state(payload)
+        reason = validate_budget_state(payload, today=self._today(self.clock()))
         if reason is not None:
-            return reason
+            return self._record_rejection(reason)
         status, hw, why = self._read_high_water()
         if status == "missing":
-            return None
+            # PKL3-RP-002 K2: a *deleted* witness used to fall through here, so a
+            # previous day's snapshot was restored and the midnight rollover handed
+            # the whole cap back.  Without the witness the rollback cannot be
+            # disproved, so no restore is accepted (the caller fails closed).
+            return self._record_rejection(
+                "high-water witness is missing, cannot prove the candidate does not reset "
+                "today's cap (fail-closed)"
+            )
         if status != "ok" or hw is None:
-            return "high-water witness unreadable, cannot prove the counter does not roll back: " + str(why or "")
+            return self._record_rejection(
+                "high-water witness unreadable, cannot prove the counter does not roll back: " + str(why or "")
+            )
         if str(payload["date"]) < str(hw["date"]):
-            return (
+            return self._record_rejection(
                 "backup day "
                 + str(payload["date"])
                 + " is older than the recorded counter day "
@@ -509,10 +682,16 @@ class BudgetGuard:
             )
         return None
 
+    def _record_rejection(self, reason: str) -> str:
+        """Keep why a candidate was rejected even when every candidate fails."""
+        self._restore_rejections.append({"snapshot_id": "", "reason": str(reason)[:200]})
+        return reason
+
     def _recover_from_backup(self, reason: str) -> dict[str, Any] | None:
         """Roll the counter file back from the newest verified snapshot, if any."""
         if self.backup_dir is None:
             return None
+        self._restore_rejections = []
         try:
             result = _backup.restore_file(
                 self.backup_dir,
@@ -522,8 +701,11 @@ class BudgetGuard:
                 validator=self._restore_candidate_reason,
             )
         except (_backup.BackupError, OSError):
-            return None
+            result = None
         if not result:
+            # No candidate qualified: keep the rejection reasons as evidence next to
+            # the fail-closed status instead of an empty list.
+            self.recovery["restore_skipped"] = list(self._restore_rejections)
             return None
         status, data, _why = self._read_state()
         if status != "ok":
@@ -553,12 +735,28 @@ class BudgetGuard:
         return self._blank(self._today(self.clock()))
 
     def _load(self) -> dict[str, Any]:
+        return self._reload()
+
+    def _reload(self) -> dict[str, Any]:
+        """Read the counter from disk into a fresh in-memory state.
+
+        Used at construction and again before every locked read-modify-write, so
+        an increment written by another instance is never overwritten (K4).
+        """
         today = self._today(self.clock())
         base = self._blank(today)
         status, data, reason = self._read_state()
         if status == "missing":
             # First run (or a deliberately cleared state dir): an empty counter.
-            return base
+            # K1 (PKL3-RP-002): a witness that records *this* day proves calls were
+            # already spent today, so the fresh counter starts clamped to it instead
+            # of handing the whole daily cap back.
+            hw_status, _hw, hw_reason = self._read_high_water()
+            if hw_status == "corrupt":
+                return self._fail_closed_state(
+                    "high-water witness unreadable while the counter is missing: " + str(hw_reason or "")
+                )
+            return self._apply_high_water(base)
         if status == "corrupt":
             restored = self._recover_from_backup(reason or "unreadable budget state")
             if restored is None:
@@ -570,11 +768,33 @@ class BudgetGuard:
             return self._fail_closed_state("schema: " + str(exc))
         return self._apply_high_water(merged)
 
+    def _sync_from_disk(self) -> None:
+        """Refresh ``_state`` from disk while the counter lock is held (K4)."""
+        if self._fail_closed:
+            return
+        self._state = self._reload()
+
     def _save(self) -> None:
         if self._fail_closed:
             # Never overwrite the damaged file: it is the evidence a human needs.
             return
-        _atomic_json(self.path, self._state)
+        try:
+            _atomic_json(self.path, self._state)
+        except OSError as exc:
+            # PKL3-RP-002 LOW #1: an unwritable counter (full or read-only disk)
+            # used to escape as a bare OSError and end tick()/run() with no STOP
+            # record.  It becomes a budget error the loop can act on.
+            self.recovery.update(
+                {
+                    "status": "state_unwritable",
+                    "reason": "OSError: " + str(exc)[:160],
+                    "fail_closed_at": _iso(self.clock()),
+                }
+            )
+            raise BudgetError(
+                "BUDGET_STATE_UNWRITABLE",
+                "예산 카운터를 저장하지 못했습니다 (상한 확인 불가, fail-closed): " + str(exc)[:160],
+            )
         self._advance_high_water()
 
     def _roll(self, now: float) -> None:
@@ -587,6 +807,13 @@ class BudgetGuard:
 
     def check(self, *, cost_krw: Any = 0, agent_id: str = "", now: float | None = None) -> dict[str, Any]:
         """Return ``{allowed, code, reason}`` without consuming a call."""
+        # K4 (PKL3-RP-002): the counter is read and possibly written under the
+        # shared OS lock, so two instances agree on one daily count.
+        with self.lock:
+            self._sync_from_disk()
+            return self._check(cost_krw=cost_krw, agent_id=agent_id, now=now)
+
+    def _check(self, *, cost_krw: Any = 0, agent_id: str = "", now: float | None = None) -> dict[str, Any]:
         moment = self.clock() if now is None else float(now)
         self._roll(moment)
         if self._fail_closed:
@@ -627,19 +854,25 @@ class BudgetGuard:
 
     def consume(self, *, agent_id: str = "", cost_krw: Any = 0, now: float | None = None) -> dict[str, Any]:
         """Reserve one call; raises ``BudgetError`` when the guard blocks it."""
-        decision = self.check(cost_krw=cost_krw, agent_id=agent_id, now=now)
-        if not decision["allowed"]:
-            raise BudgetError(decision["code"], decision["reason"])
-        self._state["total_calls"] = int(self._state.get("total_calls") or 0) + 1
-        calls = self._state.setdefault("calls_by_agent", {})
-        calls[str(agent_id or "unknown")] = int(calls.get(str(agent_id or "unknown"), 0)) + 1
-        self._state["cost_krw"] = 0.0
-        self._save()
-        return self.snapshot(now=now)
+        # K4: read → check → increment → write is one critical section, so two
+        # instances sharing this counter cannot each spend the full cap.
+        with self.lock:
+            self._sync_from_disk()
+            decision = self._check(cost_krw=cost_krw, agent_id=agent_id, now=now)
+            if not decision["allowed"]:
+                raise BudgetError(decision["code"], decision["reason"])
+            self._state["total_calls"] = int(self._state.get("total_calls") or 0) + 1
+            calls = self._state.setdefault("calls_by_agent", {})
+            calls[str(agent_id or "unknown")] = int(calls.get(str(agent_id or "unknown"), 0)) + 1
+            self._state["cost_krw"] = 0.0
+            self._save()
+            return self.snapshot(now=now)
 
     def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
-        moment = self.clock() if now is None else float(now)
-        self._roll(moment)
+        with self.lock:
+            self._sync_from_disk()
+            moment = self.clock() if now is None else float(now)
+            self._roll(moment)
         total = int(self._state.get("total_calls") or 0)
         return {
             "date": self._state.get("date"),
@@ -1946,6 +2179,27 @@ class Orchestrator:
         self._last_snapshot = doc
         return doc
 
+    def _budget_stop_outcome(self, code: str, message: str = "") -> dict[str, Any]:
+        """Write ``STOP`` and report the poll loop as stopped (fail-closed budget)."""
+        reasons = {
+            "BUDGET_STATE_CORRUPT": "budget state corrupt (fail-closed)",
+            "BUDGET_STATE_UNWRITABLE": "budget state unwritable (fail-closed)",
+            "BUDGET_STATE_LOCKED": "budget counter lock unavailable (fail-closed)",
+        }
+        action = "stopped_budget_state_corrupt" if code == "BUDGET_STATE_CORRUPT" else "stopped_budget_state_unwritable"
+        stops = _backup.write_stop_files(self.state_dir, reasons.get(code, "budget stopped (fail-closed)"))
+        self.stats["last_outcome"] = action
+        self._log(action, code=code, stop_files=len(stops))
+        return {
+            "ok": False,
+            "action": action,
+            "code": code,
+            "message": message,
+            "stop": True,
+            "stop_files": stops,
+            "ticks": int(self.stats["ticks"]),
+        }
+
     def tick(self, *, handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, Any]:
         """One poll iteration: STOP check → scheduled jobs → budget → lease → process → snapshot."""
         now = self.clock()
@@ -1964,23 +2218,17 @@ class Orchestrator:
         if ran_jobs:
             self._log("scheduled_jobs_ran", jobs=[item.get("job_id") for item in ran_jobs])
 
-        decision = self.budget.check(agent_id=self.agent_id, now=now)
+        try:
+            decision = self.budget.check(agent_id=self.agent_id, now=now)
+        except BudgetError as exc:
+            # PKL3-RP-002 LOW #1: an unwritable counter (or an unavailable lock) is
+            # a fail-closed stop, not an exception that silently ends the loop.
+            return self._budget_stop_outcome(exc.code, str(exc))
         if not decision["allowed"]:
-            if decision["code"] == "BUDGET_STATE_CORRUPT":
+            if decision["code"] in BUDGET_STOP_CODES:
                 # Fail-closed: an unreadable counter with no valid backup must stop
                 # unattended operation, not continue with a fresh daily cap.
-                stops = _backup.write_stop_files(self.state_dir, "budget state corrupt (fail-closed)")
-                self.stats["last_outcome"] = "stopped_budget_state_corrupt"
-                self._log("stopped_budget_state_corrupt", code=decision["code"], stop_files=len(stops))
-                return {
-                    "ok": False,
-                    "action": "stopped_budget_state_corrupt",
-                    "code": decision["code"],
-                    "message": decision.get("reason", ""),
-                    "stop": True,
-                    "stop_files": stops,
-                    "ticks": int(self.stats["ticks"]),
-                }
+                return self._budget_stop_outcome(decision["code"], decision.get("reason", ""))
             self._log("budget_blocked", code=decision["code"])
             self._export_snapshot("budget_blocked")
             return {
@@ -2081,6 +2329,11 @@ class Orchestrator:
         try:
             self.budget.consume(agent_id=self.agent_id, cost_krw=outcome_raw.get("cost_krw", 0), now=now)
         except BudgetError as exc:
+            if exc.code in BUDGET_STOP_CODES:
+                # The counter could not be read, locked or written: stop the loop
+                # with a STOP record instead of finishing without one.
+                self._log("budget_stop_on_consume", code=exc.code, task_id=task_id)
+                return self._budget_stop_outcome(exc.code, str(exc))
             self._log("budget_blocked_on_consume", code=exc.code, task_id=task_id)
             outcome_raw = {"status": "ERROR", "error": f"{exc.code}: {exc}"}
 
@@ -2210,7 +2463,7 @@ class Orchestrator:
             outcome = self.tick(handler=handler)
             results.append(outcome)
             ticks += 1
-            if outcome.get("action") in ("stopped", "circuit_open"):
+            if str(outcome.get("action") or "").startswith("stopped") or outcome.get("action") == "circuit_open":
                 break
             if max_ticks is not None and ticks >= max_ticks:
                 break

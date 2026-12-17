@@ -320,3 +320,57 @@ ChatGPT의 15시 독립 정적 검증(`GPT-TEST-1217-15`)이 `PKL-P0-01`(커밋 
 | 전체 | `python3 -m unittest discover -s tests` **498/498 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
 | 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·스냅샷 계약, `restore_file`의 `pre-restore-<UTC>` 보존은 변경 없음 |
 | 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `GAP-043-03`·`04`는 그대로 남아 있다. |
+
+---
+
+## 11. 교차검증 잔여 결함 K1~K4 + 저장 실패 보강 (v0.7.4, `PKL1-RP-P0-03`)
+
+피클 3의 독립 교차검증(`REPORT PKL3-RP-002`, 2026-12-17 16:28 KST)은 `0e84a6c`가 지적 3건을 실제로 닫았다고 확인하면서도, 작성자 테스트에 없던 경로 4건을 격리 실행으로 재현했다. 이 절은 그 4건과 LOW 중 중요한 1건을 닫은 내용이다. 범위는 지적된 5건(+문서 잔재 1건)이며 원격 실행·배포·STOP 해제·유료 API는 여전히 하지 않는다(0원).
+
+### ① K1 — 카운터 파일만 삭제하면 상한이 전액 되살아나던 문제 (HIGH)
+
+`_load()`는 카운터가 없으면 곧바로 빈 상태를 돌려줬다. 그래서 같은 날짜 증인(`<카운터>.hw.json`, 170회)이 남아 있어도 무시됐고, 상한 180회를 다시 전부 쓸 수 있었으며 그 과정에서 증인도 180으로 오염됐다.
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_reload()`의 missing 경로가 `_apply_high_water()`를 거친다. 같은 날짜 증인이 있으면 빈 카운터를 증인 값으로 클램프하고, 증인이 손상이면 `BUDGET_STATE_CORRUPT`로 fail-closed. |
+| 실측 | 보강 전: 삭제 후 추가 소비 180회 / 보강 후: 추가 소비 10회, 최종 total 180. 증인도 180에서 더 오르지 않는다. |
+
+### ② K2 — 증인 파일을 \"삭제\"하면 이전 날짜 백업 복구로 상한이 재개되던 문제 (HIGH)
+
+`_restore_candidate_reason()`은 증인이 `missing`이면 `None`(통과)을 돌려줬다. 그래서 어제 스냅샷(3회)이 복구되고 자정 롤오버가 오늘 빈 카운터를 만들어 상한이 다시 열렸다(v0.7.3의 \"증인 손상 시 거부\"는 파싱 불가에만 해당).
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | 증인 부재는 \"되돌림 없음을 증명할 수 없음\"으로 보고 복구본을 거부한다. 쓸 수 있는 후보가 없으면 fail-closed(`BUDGET_STATE_CORRUPT` + `STOP`), 손상 원본은 그대로 보존. |
+| 증거 보존 | 모든 후보가 거부되면 `state_recovery.restore_skipped`에 후보별 거부 사유를 남긴다(기존에는 빈 배열). |
+
+### ③ K3 — 날짜가 정규식만 통과하던 문제 (MEDIUM)
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_parse_budget_date()`가 정규식 + `date.fromisoformat` + isoformat 왕복으로 실제 달력 날짜만 인정하고, `check_budget_state(..., today=...)`가 `date > today`를 손상으로 판정한다. 증인 날짜도 같은 규칙을 쓴다. |
+| 실측 | 보강 전 `2026-13-45`·`2026-12-20`이 `OK`로 통과하고 미래 날짜 파일은 롤오버로 `1970-01-02` 빈 카운터가 됐다. 보강 후 둘 다 `BUDGET_STATE_CORRUPT`, 롤오버 후에도 손상 판정·파일 날짜 보존. |
+
+### ④ K4 — 잠금이 없어 두 인스턴스가 상한을 2배(3배) 소비하던 문제 (MEDIUM)
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_BudgetStateLock`(POSIX `fcntl.flock` / Windows `msvcrt.locking`, 사이드카 `<카운터>.lock`)을 도입하고 `check()`·`consume()`·`snapshot()`이 잠금 안에서 디스크를 다시 읽고(`_sync_from_disk`) 판정·증가·저장한다. 같은 인스턴스/스레드에서는 재진입(`consume`→`check`), 대기 상한 5초, 획득 실패는 `BUDGET_STATE_LOCKED`(fail-closed). |
+| 실측(3프로세스, 상한 180, 각 200회 시도) | 보강 전: 성공 180/180/180 합계 540, 디스크 기록 180(3배 소비). 보강 후: 40/50/90 합계 180, 디스크 180(일치). |
+
+### ⑤ 저장 실패 `OSError`가 루프를 STOP 없이 끝내던 문제 (LOW 중 중요)
+
+| 항목 | 내용 |
+| --- | --- |
+| 수정 | `_save()`가 `OSError`를 `BUDGET_STATE_UNWRITABLE`(`BudgetError`)로 감싸고 `state_recovery.status = state_unwritable`을 남긴다. `tick()`은 `check()`/`consume()` 어느 쪽에서든 이 코드를 받으면 `_budget_stop_outcome()`으로 `STOP`을 쓰고 `stopped_budget_state_unwritable`을 돌려주며, `run()`은 `action`이 `stopped*`이면 루프를 멈춘다. |
+
+### 검증
+
+| 항목 | 내용 |
+| --- | --- |
+| 신규 테스트 | `tests/test_orchestrator.py` +9 — K1(클램프·증인 오염), K1(증인 손상 시 fail-closed), K2(이전 날짜 복구 거부·원본 보존·거부 사유), K3(불가능 날짜·미래 날짜+롤오버), K4(두 인스턴스가 상한 공유), 저장 실패→`BUDGET_STATE_UNWRITABLE`, poll 정지·`run()` 중단 |
+| 전체 | `python3 -m unittest discover -s tests` **507/507 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
+| 격리 재현 | `work/pkl1-p0-03/probe_budget_edges.py`: 보강 전 `0e84a6c` 2/10 PASS → 보강 후 10/10 PASS |
+| 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·미니앱 스냅샷 계약, `restore_file(..., validator=None)` 계약, 스키마 필수 키 6종은 변경 없음 |
+| 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `PKL3-RP-002`의 LOW 나머지 5건과 `GAP-043-03`·`04`는 그대로 남아 있다. 카운터와 증인을 **둘 다** 지우면 최초 실행으로 보는 기존 한계도 그대로다(백업 스냅샷에는 증인이 포함되지 않는다). |
