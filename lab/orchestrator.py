@@ -65,7 +65,7 @@ from .queue_server import (
     WORKER_ID_RE,
 )
 
-ORCHESTRATOR_VERSION = "0.7.0"
+ORCHESTRATOR_VERSION = "0.7.2"
 KST = timezone(timedelta(hours=9))
 DEFAULT_WORKER_ID = "pickle-1"
 DEFAULT_AGENT_ID = "pickle-1"
@@ -76,6 +76,7 @@ DEFAULT_CIRCUIT_MAX_RESTARTS = 5
 DEFAULT_CIRCUIT_WINDOW_SECONDS = 3600.0
 DEFAULT_SNAPSHOT_EVERY_TICKS = 10
 DEFAULT_BACKUP_KEEP = 5
+BACKUP_DIR_NAME = "backups"
 BACKOFF_SECONDS = tuple(float(v) for v in _autostart.DEFAULT_BACKOFF_SECONDS)  # (5, 15, 45)
 
 # Engine review captured 2026-12-16 from official repositories / PyPI / docs.
@@ -224,7 +225,14 @@ def _append_jsonl(path: Path, event: str, now: float, **fields: Any) -> None:
 # Availability / budget guard (0 KRW, paid API blocked, daily call cap)
 # ---------------------------------------------------------------------------
 class BudgetGuard:
-    """0 KRW guard: any non-zero cost is blocked and daily calls are capped."""
+    """0 KRW guard: any non-zero cost is blocked and daily calls are capped.
+
+    The counter file is fail-closed (PKL2-RP-013 GAP-043-02): a missing file is
+    a normal first run, but an unreadable/undecodable file is *not* silently
+    reset to zero.  The guard first tries to roll the file back from the newest
+    verified ``worker.backup`` snapshot and, when that fails, refuses every call
+    with ``BUDGET_STATE_CORRUPT`` instead of handing out a fresh call budget.
+    """
 
     def __init__(
         self,
@@ -233,6 +241,7 @@ class BudgetGuard:
         daily_call_limit: int = DEFAULT_DAILY_CALL_LIMIT,
         max_cost_krw: float = 0.0,
         clock: Callable[[], float] | None = None,
+        backup_dir: str | os.PathLike | None = None,
     ) -> None:
         if isinstance(daily_call_limit, bool) or int(daily_call_limit) < 0:
             raise ValueError("daily_call_limit must be a non-negative integer")
@@ -242,6 +251,16 @@ class BudgetGuard:
         self.clock = clock or time.time
         self.daily_call_limit = int(daily_call_limit)
         self.max_cost_krw = 0.0
+        self.backup_dir = Path(backup_dir) if backup_dir is not None else None
+        self.state_key = self.path.name
+        self.recovery: dict[str, Any] = {
+            "status": "ok",
+            "reason": None,
+            "backup_snapshot_id": None,
+            "kept_original": None,
+            "fail_closed_at": None,
+        }
+        self._fail_closed = False
         self._state = self._load()
 
     def _today(self, now: float) -> str:
@@ -257,29 +276,90 @@ class BudgetGuard:
             "cost_krw": 0.0,
         }
 
-    def _load(self) -> dict[str, Any]:
-        today = self._today(self.clock())
-        data: Any = None
+    def _read_state(self) -> tuple[str, Any, str | None]:
+        """Return ``(status, data, reason)`` with status ``ok|missing|corrupt``."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = None
-        base = self._blank(today)
-        if isinstance(data, dict):
-            base.update({k: v for k, v in data.items() if k in base})
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "missing", None, None
+        except OSError as exc:
+            return "corrupt", None, "OSError: " + str(exc)[:120]
+        except UnicodeDecodeError as exc:
+            return "corrupt", None, "UnicodeDecodeError: " + str(exc)[:120]
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return "corrupt", None, type(exc).__name__ + ": " + str(exc)[:120]
+        if not isinstance(data, dict):
+            return "corrupt", None, "state is not a JSON object: " + type(data).__name__
+        return "ok", data, None
+
+    def _merge(self, base: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        base.update({k: v for k, v in data.items() if k in base})
         if not isinstance(base.get("calls_by_agent"), dict):
             base["calls_by_agent"] = {}
         try:
-            base["total_calls"] = int(base.get("total_calls") or 0)
+            base["total_calls"] = max(0, int(base.get("total_calls") or 0))
         except (TypeError, ValueError):
             base["total_calls"] = 0
         base["cost_krw"] = 0.0
         return base
 
+    def _recover_from_backup(self, reason: str) -> dict[str, Any] | None:
+        """Roll the counter file back from the newest verified snapshot, if any."""
+        if self.backup_dir is None:
+            return None
+        try:
+            result = _backup.restore_file(self.backup_dir, self.state_key, self.path.parent, now=self.clock())
+        except (_backup.BackupError, OSError):
+            return None
+        if not result:
+            return None
+        status, data, _why = self._read_state()
+        if status != "ok":
+            return None
+        self.recovery.update(
+            {
+                "status": "restored_from_backup",
+                "reason": reason,
+                "backup_snapshot_id": result.get("snapshot_id"),
+                "kept_original": result.get("kept_original"),
+                "fail_closed_at": None,
+            }
+        )
+        return data
+
+    def _load(self) -> dict[str, Any]:
+        today = self._today(self.clock())
+        base = self._blank(today)
+        status, data, reason = self._read_state()
+        if status == "missing":
+            # First run (or a deliberately cleared state dir): an empty counter.
+            return base
+        if status == "corrupt":
+            restored = self._recover_from_backup(reason or "unreadable budget state")
+            if restored is None:
+                self._fail_closed = True
+                self.recovery.update(
+                    {
+                        "status": "corrupt_fail_closed",
+                        "reason": reason,
+                        "fail_closed_at": _iso(self.clock()),
+                    }
+                )
+                return base
+            data = restored
+        return self._merge(base, data)
+
     def _save(self) -> None:
+        if self._fail_closed:
+            # Never overwrite the damaged file: it is the evidence a human needs.
+            return
         _atomic_json(self.path, self._state)
 
     def _roll(self, now: float) -> None:
+        if self._fail_closed:
+            return
         today = self._today(now)
         if self._state.get("date") != today:
             self._state = self._blank(today)
@@ -289,6 +369,14 @@ class BudgetGuard:
         """Return ``{allowed, code, reason}`` without consuming a call."""
         moment = self.clock() if now is None else float(now)
         self._roll(moment)
+        if self._fail_closed:
+            return {
+                "allowed": False,
+                "code": "BUDGET_STATE_CORRUPT",
+                "reason": "예산 상태 파일이 손상되었고 복구할 백업이 없어 호출을 차단합니다 (fail-closed): "
+                + str(self.recovery.get("reason") or ""),
+                "state": "fail_closed",
+            }
         try:
             cost = float(cost_krw if cost_krw is not None else 0)
         except (TypeError, ValueError):
@@ -344,6 +432,7 @@ class BudgetGuard:
             "paid_api": "blocked",
             "blocked_calls": int(self._state.get("blocked_calls") or 0),
             "paid_api_blocked": int(self._state.get("paid_api_blocked") or 0),
+            "state_recovery": dict(self.recovery),
         }
 
 
@@ -1415,6 +1504,7 @@ class Orchestrator:
             daily_call_limit=daily_call_limit,
             max_cost_krw=0.0,
             clock=self.clock,
+            backup_dir=self.state_dir / BACKUP_DIR_NAME,
         )
         self.events = EventQueue(self.store, ledger_path=self.state_dir / "orchestrator_events.json", clock=self.clock)
         self.assigner = AutoAssigner(self.state_dir / "orchestrator_assignments.json", clock=self.clock)
@@ -1656,6 +1746,21 @@ class Orchestrator:
 
         decision = self.budget.check(agent_id=self.agent_id, now=now)
         if not decision["allowed"]:
+            if decision["code"] == "BUDGET_STATE_CORRUPT":
+                # Fail-closed: an unreadable counter with no valid backup must stop
+                # unattended operation, not continue with a fresh daily cap.
+                stops = _backup.write_stop_files(self.state_dir, "budget state corrupt (fail-closed)")
+                self.stats["last_outcome"] = "stopped_budget_state_corrupt"
+                self._log("stopped_budget_state_corrupt", code=decision["code"], stop_files=len(stops))
+                return {
+                    "ok": False,
+                    "action": "stopped_budget_state_corrupt",
+                    "code": decision["code"],
+                    "message": decision.get("reason", ""),
+                    "stop": True,
+                    "stop_files": stops,
+                    "ticks": int(self.stats["ticks"]),
+                }
             self._log("budget_blocked", code=decision["code"])
             self._export_snapshot("budget_blocked")
             return {

@@ -33,6 +33,7 @@ from lab.orchestrator import (
     RateLimitedError,
 )
 from lab.queue_server import QueueError, QueueStore
+from worker import backup
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -191,6 +192,96 @@ class BudgetGuardTests(TempDirCase):
         guard.consume(agent_id="pickle-1")
         reloaded = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
         self.assertEqual(reloaded.snapshot()["total_calls"], 1)
+
+    # -- P0 ① PKL2-RP-013 GAP-043-02: corruption must not reset the cap ----
+    def test_missing_counter_file_is_a_fresh_start(self):
+        guard = BudgetGuard(self.dir / "orchestrator_budget.json", daily_call_limit=5, clock=self.clock.now,
+                            backup_dir=self.dir / "backups")
+        self.assertTrue(guard.check()["allowed"])
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "ok")
+
+    def test_corrupt_counter_without_backup_fails_closed(self):
+        path = self.dir / "orchestrator_budget.json"
+        writer = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now)
+        writer.consume(agent_id="pickle-1")
+        writer.consume(agent_id="pickle-1")
+        path.write_text("{truncated", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now, backup_dir=self.dir / "backups")
+        decision = guard.check(agent_id="pickle-1")
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertEqual(decision["state"], "fail_closed")
+        with self.assertRaises(BudgetError) as ctx:
+            guard.consume(agent_id="pickle-1")
+        self.assertEqual(ctx.exception.code, "BUDGET_STATE_CORRUPT")
+        snapshot = guard.snapshot()
+        self.assertEqual(snapshot["state_recovery"]["status"], "corrupt_fail_closed")
+        self.assertEqual(snapshot["total_calls"], 0)
+        # the damaged file is evidence, not something to overwrite
+        self.assertEqual(path.read_text(encoding="utf-8"), "{truncated")
+        # a day rollover must not hand out a fresh budget either
+        self.clock.advance(86400)
+        self.assertFalse(guard.check()["allowed"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "{truncated")
+
+    def test_non_object_counter_state_is_corrupt(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_text("[]", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        self.assertFalse(guard.check()["allowed"])
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "corrupt_fail_closed")
+
+    def test_undecodable_counter_file_is_corrupt(self):
+        path = self.dir / "orchestrator_budget.json"
+        path.write_bytes(b"\xff\xfe\x00state")
+        guard = BudgetGuard(path, daily_call_limit=5, clock=self.clock.now)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        self.assertIn("UnicodeDecodeError", guard.snapshot()["state_recovery"]["reason"])
+
+    def test_corrupt_counter_is_restored_from_the_newest_snapshot(self):
+        path = self.dir / "orchestrator_budget.json"
+        writer = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now)
+        writer.consume(agent_id="pickle-1")
+        writer.consume(agent_id="pickle-1")
+        snapshot = backup.snapshot(self.dir, now=self.clock.now())
+        self.assertTrue(snapshot["ok"])
+        path.write_text("not json at all", encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=2, clock=self.clock.now, backup_dir=self.dir / "backups")
+        self.assertEqual(guard.snapshot()["total_calls"], 2)
+        self.assertEqual(guard.snapshot()["state_recovery"]["status"], "restored_from_backup")
+        self.assertTrue(guard.snapshot()["state_recovery"]["backup_snapshot_id"])
+        blocked = guard.check(agent_id="pickle-1")
+        self.assertFalse(blocked["allowed"])
+        self.assertEqual(blocked["code"], "DAILY_CALL_LIMIT")
+
+    def test_negative_counter_is_clamped(self):
+        path = self.dir / "budget.json"
+        path.write_text(json.dumps({"date": "1970-01-01", "total_calls": -5}), encoding="utf-8")
+        guard = BudgetGuard(path, daily_call_limit=3, clock=self.clock.now)
+        self.assertEqual(guard.snapshot()["total_calls"], 0)
+        self.assertEqual(guard.check()["remaining"], 3)
+
+
+class BudgetFailClosedPollTests(TempDirCase):
+    """P0 ① GAP-043-02: a corrupt counter with no backup stops the poll loop."""
+
+    def test_poll_stops_when_budget_state_is_corrupt(self):
+        state = self.dir / "state"
+        orch = self.make_orchestrator()
+        self.assertTrue(orch.tick(handler=lambda event: {"status": "OK"})["ok"])
+        self.assertFalse((state / "STOP").exists())
+        (state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        restarted = self.make_orchestrator()
+        outcome = restarted.tick(handler=lambda event: {"status": "OK"})
+        self.assertFalse(outcome["ok"], outcome)
+        self.assertEqual(outcome["action"], "stopped_budget_state_corrupt")
+        self.assertEqual(outcome["code"], "BUDGET_STATE_CORRUPT")
+        self.assertTrue(outcome["stop"])
+        self.assertTrue((state / "STOP").is_file())
+        # the loop stays stopped instead of handing out a fresh daily budget
+        self.assertEqual(restarted.tick(handler=lambda event: {"status": "OK"})["action"], "stopped")
 
 
 # ---------------------------------------------------------------------------

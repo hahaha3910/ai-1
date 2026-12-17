@@ -234,7 +234,45 @@ CLI에는 **실제 폴링 루프 실행 명령이 없다**(조사·상태 확인
 
 | 항목 | 내용 |
 | --- | --- |
-| 구현 | `lab/orchestrator.py` v0.7.0 신규 — BudgetGuard·AdaptiveInterval·EventQueue·KnowledgeIndex·AutoAssigner·OfficialAPIScheduledAdapter·ManualHandoffAdapter·MiniAppStateAdapter·LightweightScheduler·Orchestrator·CLI. 기존 `lab/queue_server.py`·`worker/autostart.py`·`worker/backup.py` 무변경 재사용 |
+| 구현 | `lab/orchestrator.py` v0.7.0 신규 — BudgetGuard·AdaptiveInterval·EventQueue·KnowledgeIndex·AutoAssigner·OfficialAPIScheduledAdapter·ManualHandoffAdapter·MiniAppStateAdapter·LightweightScheduler·Orchestrator·CLI. 기존 `lab/queue_server.py`·`worker/autostart.py`·`worker/backup.py` 무변경 재사용 (이후 v0.7.2에서 `worker/backup.py`의 보호 목록만 §9대로 보강) |
 | 테스트 | `tests/test_orchestrator.py` 신규(§6 F1~F15 + 보조 확인) |
 | 검증 | `python3 -m unittest discover -s tests` **388/388 PASS**(+55), `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
 | 커밋·CI | 구현·문서 커밋 `eba08dd` → CI run **49788625413 success**(secret scan + 388 unittest). 이후 커밋은 이 표·링크의 증거 문구만 갱신하는 문서 전용 커밋이다(기능 변경 없음). |
+
+---
+
+## 9. P0 보강 — 원장·예산 복구 (v0.7.2, GAP-043-01·02)
+
+피클 2의 독립 실패 주입 검증(`PKL2-RP-013`)이 찾은 4개 GAP 중 P0 2건만 보강했다. `GAP-043-03`(스냅샷 금지 키 정규식 경계)·`GAP-043-04`(tarball 환경 검증 지침)는 이번 범위가 아니며 그대로 남아 있다.
+
+### GAP-043-01 — 원장·카운터 파일을 백업 보호 목록에 추가
+
+이전에는 `worker/backup.py`의 보호 목록이 `queue_state.json`·`handoff.json` 뿐이라 오케스트레이터 원장이 손상되어도 `detect_corrupt()`·`recover()`가 `healthy`로 답했다.
+
+| 항목 | 내용 |
+| --- | --- |
+| 추가된 보호 파일 | `orchestrator_events.json`(이벤트 원장) · `orchestrator_budget.json`(예산 카운터) · `orchestrator_assignments.json`(배정 원장) · `manual_handoff_queue.json`(수동 인계 큐) · `knowledge_index.json`(지식 인덱스) · `orchestrator_schedule.json`(예약 원장) — `ORCHESTRATOR_LEDGER_JSON` 상수로 묶어 `PROTECTED_ROOT_JSON`에 합쳤다. |
+| 자동 복구 | `detect_corrupt()`가 이제 이 6종을 검사하므로 `recover()`가 손상 원장을 최신 검증 스냅샷에서 되돌린다. |
+| 부분 복구 | 신규 `restore_file(backup_dir, key, state_dir)` — 전체 스냅샷 복원 대신 **한 파일만** 최신 검증 스냅샷에서 되돌린다. 손상 원본은 `<backup_dir>/pre-restore-<UTC>/`에 그대로 보존하고, 보호 목록 밖의 key는 `BackupError`로 거부한다. |
+
+### GAP-043-02 — 예산 카운터 손상 시 백업 복구 → 실패하면 fail-closed
+
+이전 `BudgetGuard._load()`는 `OSError`·`JSONDecodeError`를 모두 삼키고 0으로 리셋해, 파일이 깨지면 일일 호출 상한이 초기화됐다.
+
+| 상태 | 처리 |
+| --- | --- |
+| 파일 없음 | 정상 최초 실행으로 보고 빈 카운터로 시작(기존과 동일) |
+| 읽기/파싱 실패 또는 JSON 객체 아님 | 먼저 `backup.restore_file()`로 최신 검증 스냅샷에서 복구 시도 → 성공하면 복구된 카운터로 계속 |
+| 복구 실패(스냅샷 없음·검증 실패) | **fail-closed**: `check()`가 `allowed=false, code=BUDGET_STATE_CORRUPT`, `consume()`은 `BudgetError`를 던진다. 손상 파일은 덮어쓰지 않고, 날짜가 바뀌어도 새 예산을 주지 않는다. |
+| 폴링 루프 | `tick()`이 `BUDGET_STATE_CORRUPT`를 받으면 `worker.backup.write_stop_files()`로 `STOP`을 쓰고 `action=stopped_budget_state_corrupt`로 멈춘다(다음 tick부터는 `stopped`). |
+
+추가로 카운터가 음수로 기록된 경우 0으로 클램프한다(음수면 상한을 넘겨 통과하는 우회가 된다). `BudgetGuard.snapshot()`에는 `state_recovery`(`ok`/`restored_from_backup`/`corrupt_fail_closed`, `backup_snapshot_id`, `reason`)가 붙어 미니앱 스냅샷에서 상태를 그대로 볼 수 있다.
+
+### 검증
+
+| 항목 | 내용 |
+| --- | --- |
+| 신규 테스트 | `tests/test_backup.py` +6(`OrchestratorLedgerProtectionTests`), `tests/test_orchestrator.py` +7(`BudgetGuardTests` 6 + `BudgetFailClosedPollTests` 1) |
+| 전체 | `python3 -m unittest discover -s tests` **483/483 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
+| 유지된 계약 | 039~041의 STOP·lease·fencing·dedup·retry·checkpoint 경로와 기존 `queue_state.json`·`handoff.json` 보호는 변경 없음(기존 470 테스트 그대로 통과) |
+| 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원) |

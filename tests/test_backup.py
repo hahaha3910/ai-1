@@ -120,6 +120,91 @@ class BackupTests(unittest.TestCase):
         self.assertTrue(any("unsafe_path" in e for e in verified["errors"]), verified["errors"])
 
 
+class OrchestratorLedgerProtectionTests(unittest.TestCase):
+    """P0 ① PKL2-RP-013 GAP-043-01: orchestrator ledgers are backup-protected."""
+
+    LEDGERS = (
+        "orchestrator_events.json",
+        "orchestrator_budget.json",
+        "orchestrator_assignments.json",
+        "manual_handoff_queue.json",
+        "knowledge_index.json",
+        "orchestrator_schedule.json",
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state = Path(self._tmp.name) / "state"
+        self.state.mkdir(parents=True)
+        (self.state / "queue_state.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+        for name in self.LEDGERS:
+            (self.state / name).write_text(json.dumps({"schema": 1, "marker": "v1"}), encoding="utf-8")
+
+    def test_ledger_files_are_in_the_protected_list(self):
+        for name in self.LEDGERS:
+            self.assertIn(name, backup.PROTECTED_ROOT_JSON, name)
+        self.assertEqual(len(set(backup.PROTECTED_ROOT_JSON)), len(backup.PROTECTED_ROOT_JSON))
+        # the two pre-existing protected files stay protected
+        self.assertIn("queue_state.json", backup.PROTECTED_ROOT_JSON)
+        self.assertIn("handoff.json", backup.PROTECTED_ROOT_JSON)
+
+    def test_snapshot_includes_ledgers_and_detects_their_corruption(self):
+        result = backup.snapshot(self.state, now=1000.0)
+        snap = Path(result["path"])
+        for name in self.LEDGERS:
+            self.assertTrue((snap / name).is_file(), name)
+        self.assertEqual(result["files"], 1 + len(self.LEDGERS))
+        self.assertEqual(backup.detect_corrupt(self.state), [])
+        (self.state / "orchestrator_events.json").write_text("{truncated", encoding="utf-8")
+        corrupt = backup.detect_corrupt(self.state)
+        self.assertEqual([c["key"] for c in corrupt], ["orchestrator_events.json"])
+        # GAP-043-01: an unprotected ledger used to answer "healthy" here
+        recovered = backup.recover(self.state, now=2000.0)
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["status"], "restored")
+        self.assertEqual(backup.detect_corrupt(self.state), [])
+
+    def test_restore_file_repairs_one_ledger_and_keeps_the_damaged_copy(self):
+        backup.snapshot(self.state, now=1000.0)
+        for name in self.LEDGERS:
+            (self.state / name).write_text(json.dumps({"schema": 1, "marker": "v2"}), encoding="utf-8")
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        result = backup.restore_file(self.state / "backups", "orchestrator_budget.json", self.state, now=2000.0)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            json.loads((self.state / "orchestrator_budget.json").read_text(encoding="utf-8"))["marker"], "v1"
+        )
+        self.assertTrue(result["kept_original"])
+        self.assertTrue(Path(result["kept_original"]).is_file())
+        self.assertEqual(Path(result["kept_original"]).read_text(encoding="utf-8"), "{broken")
+        # only the named file is rolled back; other ledgers keep their newer content
+        self.assertEqual(
+            json.loads((self.state / "orchestrator_events.json").read_text(encoding="utf-8"))["marker"], "v2"
+        )
+
+    def test_restore_file_returns_none_without_a_snapshot(self):
+        self.assertIsNone(
+            backup.restore_file(self.state / "backups", "orchestrator_budget.json", self.state, now=1000.0)
+        )
+
+    def test_restore_file_skips_a_snapshot_taken_after_the_damage(self):
+        backup.snapshot(self.state, now=1000.0)  # verified-good copy (marker v1)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        backup.snapshot(self.state, now=2000.0)  # newest snapshot holds the broken bytes
+        result = backup.restore_file(self.state / "backups", "orchestrator_budget.json", self.state, now=3000.0)
+        self.assertIsNotNone(result, "must fall back to the older parseable snapshot")
+        self.assertEqual(
+            json.loads((self.state / "orchestrator_budget.json").read_text(encoding="utf-8"))["marker"], "v1"
+        )
+
+    def test_restore_file_rejects_an_unprotected_key(self):
+        backup.snapshot(self.state, now=1000.0)
+        with self.assertRaises(backup.BackupError):
+            backup.restore_file(self.state / "backups", "../escape.json", self.state, now=2000.0)
+
+
 class BackupStateCliTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

@@ -5,6 +5,10 @@ survive a crash or a truncated write:
 
 * ``queue_state.json`` (``lab/queue_server.py`` state dir)
 * ``handoff.json`` (``worker/handoff.py`` store)
+* the orchestrator ledger / counter files written by ``lab/orchestrator.py``
+  (``orchestrator_events.json``, ``orchestrator_budget.json``,
+  ``orchestrator_assignments.json``, ``manual_handoff_queue.json``,
+  ``knowledge_index.json``, ``orchestrator_schedule.json``)
 * ``checkpoints/`` (``lab/checkpoints.py`` checkpoint JSON files)
 * ``logs/`` (worker JSONL logs — ``<state_dir>/logs`` and ``<worker_dir>/logs``)
 
@@ -40,7 +44,19 @@ PRE_RESTORE_PREFIX = "pre-restore-"
 MANIFEST_NAME = "manifest.json"
 SCHEMA_VERSION = 1
 DEFAULT_KEEP = 10
-PROTECTED_ROOT_JSON = ("queue_state.json", "handoff.json")
+# Ledger / counter files of the integrated orchestrator (GPT-DEV-043).
+# PKL2-RP-013 GAP-043-01: these used to sit outside the protected list, so a
+# corrupted ledger was reported as "healthy" and the daily budget cap could be
+# lost.  They are small JSON files in the state dir, exactly like the two below.
+ORCHESTRATOR_LEDGER_JSON = (
+    "orchestrator_events.json",
+    "orchestrator_budget.json",
+    "orchestrator_assignments.json",
+    "manual_handoff_queue.json",
+    "knowledge_index.json",
+    "orchestrator_schedule.json",
+)
+PROTECTED_ROOT_JSON = ("queue_state.json", "handoff.json") + ORCHESTRATOR_LEDGER_JSON
 CHECKPOINT_DIR = "checkpoints"
 LOG_DIR = "logs"
 
@@ -254,6 +270,56 @@ def detect_corrupt(state_dir: str | os.PathLike, worker_dir: str | os.PathLike |
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             corrupt.append({"path": str(source), "key": key, "error": type(exc).__name__ + ": " + str(exc)[:120]})
     return corrupt
+
+
+def restore_file(
+    backup_dir: str | os.PathLike,
+    key: str,
+    state_dir: str | os.PathLike,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Restore one protected root JSON file from the newest verified snapshot.
+
+    ``recover()`` rolls the whole state directory back; this narrower helper is
+    for the case where a single ledger/counter file is unreadable (for example
+    ``orchestrator_budget.json`` in ``BudgetGuard``).  The damaged file is
+    copied to ``<backup_dir>/pre-restore-<UTC>/`` first, and ``None`` is
+    returned when no verified snapshot holds the file.
+    """
+    if key not in PROTECTED_ROOT_JSON:
+        raise BackupError("not a protected root state file: " + str(key)[:80])
+    target = Path(state_dir) / key
+    backups = Path(backup_dir)
+    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    for snap in reversed(_snapshot_dirs(backups)):
+        check = verify_snapshot(snap)
+        if not check.get("ok"):
+            continue
+        source = snap / key
+        if not source.is_file():
+            continue
+        # A snapshot taken *after* the damage holds the same broken bytes; skip it
+        # and keep looking for an older snapshot that still parses.
+        try:
+            json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        kept: str | None = None
+        if target.is_file():
+            aside = backups / (PRE_RESTORE_PREFIX + datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")) / key
+            aside.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, aside)
+            kept = str(aside)
+        _copy_file_atomic(source, target)
+        return {
+            "ok": True,
+            "key": key,
+            "snapshot_id": check.get("snapshot_id") or snap.name,
+            "target": str(target),
+            "kept_original": kept,
+        }
+    return None
 
 
 def restore_snapshot(

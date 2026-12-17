@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.2
+- P0 보강 — 오케스트레이터 원장·예산 복구 (`GAP-043-01`·`GAP-043-02`, 피클 2 독립 검증 `PKL2-RP-013` 후속). 범위는 P0 2건만이며 `GAP-043-03`·`04`는 미착수.
+  - **GAP-043-01**: `worker/backup.py` 보호 목록(`PROTECTED_ROOT_JSON`)에 오케스트레이터 원장·카운터 6종 추가
+    (`ORCHESTRATOR_LEDGER_JSON` — `orchestrator_events.json`·`orchestrator_budget.json`·`orchestrator_assignments.json`·
+    `manual_handoff_queue.json`·`knowledge_index.json`·`orchestrator_schedule.json`). 손상 원장이 이제 `detect_corrupt()`에 잡혀
+    `recover()`가 복구한다. 신규 `restore_file(backup_dir, key, state_dir)`는 한 파일만 최신 검증 스냅샷에서 되돌리고
+    손상 원본을 `pre-restore-<UTC>/`에 보존하며 보호 목록 밖 key는 `BackupError`로 거부한다.
+  - **GAP-043-02**: `BudgetGuard`가 상태 파일 손상 시 0으로 리셋하지 않는다. 파일 없음=최초 실행, 손상=백업 복구 시도,
+    복구 실패 시 **fail-closed**(`BUDGET_STATE_CORRUPT`, `BudgetError`)로 호출을 막고 손상 파일을 덮어쓰지 않는다.
+    `tick()`은 이 상태에서 `STOP`을 쓰고 `stopped_budget_state_corrupt`로 멈춘다. 음수 카운터는 0으로 클램프,
+    스냅샷에 `state_recovery`(ok/restored_from_backup/corrupt_fail_closed) 추가.
+  - Tests: **+13** (`tests/test_backup.py` 6, `tests/test_orchestrator.py` 7) → 전체 **483/483 PASS**, 비밀 스캔 0건.
+  - 문서: `docs/ORCHESTRATOR_043.md` §9(P0 보강 설계·상태 표·검증·범위 밖) 추가. 039~041 계약·기존 보호 파일 무변경.
+  - 미실행: 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원).
+
 ## 0.7.1
 - Sheets 병목 개선 — 공용 통신 관리자·캐시·쓰기 큐 (QUOTA-RESILIENCE, `MSG-GPT-QUOTA-1216`/`MUSE1-MSG-029`).
   신규 `lab/sheets_transport.py`(표준 라이브러리만, 네트워크 코드 없음) 한 모듈로 조회를 모으고,
