@@ -276,3 +276,47 @@ CLI에는 **실제 폴링 루프 실행 명령이 없다**(조사·상태 확인
 | 전체 | `python3 -m unittest discover -s tests` **483/483 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
 | 유지된 계약 | 039~041의 STOP·lease·fencing·dedup·retry·checkpoint 경로와 기존 `queue_state.json`·`handoff.json` 보호는 변경 없음(기존 470 테스트 그대로 통과) |
 | 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원) |
+
+---
+
+## 10. P0 잔여 위험 3건 보강 — 예산 상태 스키마·되돌림 방지 (v0.7.3, `PKL1-RP-P0-02`)
+
+ChatGPT의 15시 독립 정적 검증(`GPT-TEST-1217-15`)이 `PKL-P0-01`(커밋 `e904740`) 범위에서 찾은 P0 잔여 위험 3건을 모두 fail-closed로 닫았다. 범위는 이 3건뿐이며 원격 실행·배포·STOP 해제·유료 API는 여전히 하지 않는다(0원).
+
+### ① `{}`·필수 키 누락·잘못된 타입의 예산 상태가 정상 통과하던 문제
+
+이전 `_read_state()`는 JSON 파싱과 "dict 인지"만 확인했다. 그래서 `{}`, `{"total_calls": 3}`, `{"total_calls": "abc"}` 같은 파일이 `ok`로 통과해 `_merge()`가 빈 상태 위에 얹혔고, 일일 상한이 그대로 새로 발급됐다.
+
+| 항목 | 내용 |
+| --- | --- |
+| 신규 스키마 검사 | `check_budget_state(payload)` / `validate_budget_state(payload)`(`lab/orchestrator.py`). 필수 키 6종(`date`, `total_calls`, `calls_by_agent`, `blocked_calls`, `paid_api_blocked`, `cost_krw`)을 모두 요구하고 `date`는 `YYYY-MM-DD`, 카운터는 음수 아닌 정수(`bool`·문자열·소수·`None` 거부), `calls_by_agent`는 문자열 키의 같은 정수 맵, `cost_krw`는 반드시 `0.0`이어야 한다. |
+| 손상 판정 | 스키마 실패는 `corrupt`로 판정되어 백업 복구를 시도하고, 복구본도 없으면 `BUDGET_STATE_CORRUPT` + `tick()`이 `STOP`을 쓴다. 손상 파일은 덮어쓰지 않는다. |
+| 정수 변환 실패 | `_merge()`는 더 이상 `total_calls`를 `0`으로 되돌리지 않는다. 검증을 통과한 값만 옮기고, 실패하면 `BudgetStateError` → fail-closed. |
+| 음수 카운터 | 기존 "0으로 클램프"를 폐기하고 손상으로 처리한다(0으로 되돌리면 상한이 다시 열린다). |
+
+### ② 오래된 백업으로 카운터가 감소(rollback)하던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| 고수위 증인 | `BudgetGuard`가 카운터 옆에 `<카운터>.hw.json`(예: `orchestrator_budget.hw.json`)을 `_save()` 때마다 원자적으로 갱신한다. `{schema, date, total_calls, updated_at}`만 담고, 같은 날짜면 **최댓값만** 올라간다(단조 증가). |
+| 복구 후 클램프 | 복구본의 같은 날짜 `total_calls`가 증인보다 작으면 증인 값으로 올린다(예: 스냅샷 1회 vs 증인 3회 → 3회). `state_recovery.high_water_clamped = {from, to, date, source}`로 남는다. `calls_by_agent`는 스냅샷 값을 유지하므로 클램프분은 귀속되지 않을 수 있고, 상한 판정은 `total_calls`가 기준이다. |
+| 이전 날짜 백업 거부 | 스냅샷 날짜가 증인의 날짜보다 이전이면 그 스냅샷은 복구본으로 쓰지 않는다(어제 파일로 오늘 상한을 새로 받는 경로 차단). 쓸 수 있는 스냅샷이 없으면 fail-closed. |
+| 증인 손상 | `<카운터>.hw.json`이 읽히지 않거나 스키마가 깨졌으면 되돌림 없음을 증명할 수 없으므로 복구를 거부하고 fail-closed(손상 카운터는 그대로 보존). |
+| 수동 초기화 | 카운터 파일만 지우고 증인을 남기면 그날의 상한은 되살아나지 않는다(상태 디렉터리를 통째로 비우면 둘 다 사라져 정상 최초 실행이 된다). |
+
+### ③ `restore_file()`이 JSON 문법만 보고 복구본으로 인정하던 문제
+
+| 항목 | 내용 |
+| --- | --- |
+| validator 콜백 | `worker/backup.py::restore_file(..., validator=None)` 추가. `validator(payload)`는 통과 시 `None`(또는 `True`), 거부 시 사유 문자열을 돌려주며 예외도 거부로 본다. 파싱 후 스키마까지 확인한다. `BudgetGuard`는 `_restore_candidate_reason`(스키마 + 되돌림 검사)을 넘긴다. |
+| 후보 건너뛰기 | 스키마를 통과하지 못하는 스냅샷은 건너뛰고 더 오래된 스냅샷을 계속 찾는다. 하나도 통과하지 못하면 아무것도 쓰지 않고 `None`을 돌려준다(손상 원본 보존). 결과에 `validated`, `skipped`(`snapshot_id`, `reason`)가 붙는다. |
+| 하위 호환 | `validator`를 주지 않으면 기존과 같이 JSON 파싱만 본다(`validated: False`). `recover()`·`restore_snapshot()`·보호 목록·`detect_corrupt()` 계약은 변경 없음. |
+
+### 검증
+
+| 항목 | 내용 |
+| --- | --- |
+| 신규 테스트 | `tests/test_orchestrator.py` +11(`{}`, 필수 키 누락, 문자열/`bool`/소수/`None` 카운터, `cost_krw != 0`, 스키마 깨진 최신 스냅샷 건너뛰기, 되돌림 클램프, 이전 날짜 백업 거부, 증인 손상, 정상 스키마 로드, `{}`에서 `STOP`), `tests/test_backup.py` +4(validator 통과/전체 거부/예외/미지정) |
+| 전체 | `python3 -m unittest discover -s tests` **498/498 PASS**, `python3 -m unittest tests.test_security -v` PASS(비밀 0건) |
+| 유지된 계약 | 039~041 STOP·lease·fencing·dedup·retry·checkpoint, 043 어댑터·스냅샷 계약, `restore_file`의 `pre-restore-<UTC>` 보존은 변경 없음 |
+| 범위 밖 | 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원). `GAP-043-03`·`04`는 그대로 남아 있다. |

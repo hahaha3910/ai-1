@@ -121,7 +121,7 @@ python3 work/ai-lab-bridge/tests/test_bridge.py  # Code.gs v1.4 모의 실행 59
   lock·복구·STOP·로그 마스킹·실패 주입 인터페이스-F1~F12), `worker/autostart.py` 는 살아있는 PID lock 을
   나이와 무관하게 보호하고 `ExecutionTimeLimit=PT0S` 를 쓴다(커밋 `e1de27c`·`fe42440`, CI 49784417979·49784624501).
   GPT-DEV-043: `lab/orchestrator.py` v0.7.0 — 외부 프레임워크 0개(표준 라이브러리) 통합 오케스트레이터,
-  `docs/ORCHESTRATOR_043.md`(엔진 검토·재사용 매핑·어댑터 계약·미니앱 스냅샷 계약·실패 주입 F1~F15), 388 unittest PASS(0.7.2에서 P0 원장·예산 복구 보강 +13 → 483).
+  `docs/ORCHESTRATOR_043.md`(엔진 검토·재사용 매핑·어댑터 계약·미니앱 스냅샷 계약·실패 주입 F1~F15), 388 unittest PASS(0.7.2에서 P0 원장·예산 복구 보강 +13 → 483, 0.7.3에서 예산 상태 스키마·되돌림 방지 +15 → 498).
   구현 커밋 `eba08dd`, CI run 49788625413 success.
 - **P0 #2**: 워커 실행 `task_type` 은 공용 키로 투입 불가(`WORKER_ENQUEUE_FORBIDDEN`, `LAB_ENQUEUE_API_KEY` 신설),
   TASK `update_row` 는 신원 고정 키만(`CALLER_IDENTITY_REQUIRED`), 핵심 필드 불변(`TASK_CORE_FIELD_IMMUTABLE`).

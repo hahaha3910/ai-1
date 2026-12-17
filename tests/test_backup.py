@@ -204,6 +204,67 @@ class OrchestratorLedgerProtectionTests(unittest.TestCase):
         with self.assertRaises(backup.BackupError):
             backup.restore_file(self.state / "backups", "../escape.json", self.state, now=2000.0)
 
+    # -- PKL1-RP-P0-02: a recovery copy must pass the caller's schema ---------
+    def test_restore_file_applies_a_validator_callback(self):
+        # newest snapshot parses but fails the schema, older one satisfies it
+        backup.snapshot(self.state, now=1000.0)  # marker v1
+        (self.state / "orchestrator_budget.json").write_text(json.dumps({"schema": 2}), encoding="utf-8")
+        backup.snapshot(self.state, now=1500.0)  # parseable, schema 2 -> rejected
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        seen: list[dict] = []
+
+        def validator(payload):
+            seen.append(payload)
+            if not isinstance(payload, dict) or payload.get("schema") != 1:
+                return "schema must be 1"
+            return None
+
+        result = backup.restore_file(
+            self.state / "backups", "orchestrator_budget.json", self.state, now=2000.0, validator=validator
+        )
+        self.assertIsNotNone(result)
+        self.assertTrue(result["validated"])
+        restored = json.loads((self.state / "orchestrator_budget.json").read_text(encoding="utf-8"))
+        self.assertEqual(restored["marker"], "v1")
+        self.assertEqual([item["reason"] for item in result["skipped"] if item["snapshot_id"] == result["snapshot_id"]], [])
+        self.assertTrue(any("schema: schema must be 1" in str(item.get("reason")) for item in result["skipped"]))
+        self.assertTrue(seen)
+
+    def test_restore_file_returns_none_when_no_snapshot_passes_the_validator(self):
+        backup.snapshot(self.state, now=1000.0)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        result = backup.restore_file(
+            self.state / "backups",
+            "orchestrator_budget.json",
+            self.state,
+            now=2000.0,
+            validator=lambda payload: "always invalid",
+        )
+        self.assertIsNone(result)
+        # nothing was written: the damaged file is still the evidence
+        self.assertEqual((self.state / "orchestrator_budget.json").read_text(encoding="utf-8"), "{broken")
+
+    def test_restore_file_treats_a_validator_exception_as_a_rejection(self):
+        backup.snapshot(self.state, now=1000.0)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+
+        def boom(payload):
+            raise ValueError("cannot judge")
+
+        self.assertIsNone(
+            backup.restore_file(
+                self.state / "backups", "orchestrator_budget.json", self.state, now=2000.0, validator=boom
+            )
+        )
+        self.assertEqual((self.state / "orchestrator_budget.json").read_text(encoding="utf-8"), "{broken")
+
+    def test_restore_file_without_a_validator_keeps_the_parse_only_contract(self):
+        backup.snapshot(self.state, now=1000.0)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        result = backup.restore_file(self.state / "backups", "orchestrator_budget.json", self.state, now=2000.0)
+        self.assertIsNotNone(result)
+        self.assertFalse(result["validated"])
+
 
 class BackupStateCliTests(unittest.TestCase):
     def setUp(self):

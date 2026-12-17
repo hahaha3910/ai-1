@@ -65,7 +65,7 @@ from .queue_server import (
     WORKER_ID_RE,
 )
 
-ORCHESTRATOR_VERSION = "0.7.2"
+ORCHESTRATOR_VERSION = "0.7.3"
 KST = timezone(timedelta(hours=9))
 DEFAULT_WORKER_ID = "pickle-1"
 DEFAULT_AGENT_ID = "pickle-1"
@@ -224,6 +224,89 @@ def _append_jsonl(path: Path, event: str, now: float, **fields: Any) -> None:
 # ---------------------------------------------------------------------------
 # Availability / budget guard (0 KRW, paid API blocked, daily call cap)
 # ---------------------------------------------------------------------------
+# PKL1-RP-P0-02 (GPT-TEST-1217-15): the counter file is only accepted when its
+# schema is complete.  A bare ``{}`` or a dict with a missing / wrong-typed field
+# used to be merged onto a blank state, which silently handed out a fresh daily
+# cap.  Numbers are never coerced or reset to 0 — that is damage, not a fresh day.
+BUDGET_STATE_REQUIRED_KEYS = (
+    "date",
+    "total_calls",
+    "calls_by_agent",
+    "blocked_calls",
+    "paid_api_blocked",
+    "cost_krw",
+)
+BUDGET_COUNTER_FIELDS = ("total_calls", "blocked_calls", "paid_api_blocked")
+BUDGET_HIGH_WATER_SUFFIX = ".hw.json"
+BUDGET_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _high_water_name(path: Path) -> str:
+    """Witness file name next to the counter (``orchestrator_budget.hw.json``)."""
+    name = path.name
+    stem = name[:-5] if name.endswith(".json") else name
+    return stem + BUDGET_HIGH_WATER_SUFFIX
+
+
+class BudgetStateError(RuntimeError):
+    """The budget counter payload does not satisfy the ledger schema."""
+
+
+def _as_budget_counter(value: Any, field: str) -> int:
+    """Return a non-negative int counter, or raise ``BudgetStateError``.
+
+    Deliberately strict (PKL1-RP-P0-02): ``True`` / ``"5"`` / ``None`` / ``5.5``
+    are schema damage, not something to coerce to 0.  A reset to 0 would lift the
+    daily cap, which is exactly the hole this closes.
+    """
+    if isinstance(value, bool):
+        raise BudgetStateError(field + " must be an integer, got bool")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    else:
+        raise BudgetStateError(field + " must be an integer, got " + type(value).__name__)
+    if number < 0:
+        raise BudgetStateError(field + " must be >= 0, got " + str(number))
+    return number
+
+
+def check_budget_state(payload: Any) -> None:
+    """Raise ``BudgetStateError`` unless ``payload`` is a complete counter state."""
+    if not isinstance(payload, dict):
+        raise BudgetStateError("state is not a JSON object: " + type(payload).__name__)
+    if not payload:
+        raise BudgetStateError("state is an empty object (required keys missing)")
+    missing = [key for key in BUDGET_STATE_REQUIRED_KEYS if key not in payload]
+    if missing:
+        raise BudgetStateError("missing required keys: " + ", ".join(missing))
+    date = payload.get("date")
+    if not isinstance(date, str) or not BUDGET_DATE_RE.match(date):
+        raise BudgetStateError("date must be a YYYY-MM-DD string")
+    for field in BUDGET_COUNTER_FIELDS:
+        _as_budget_counter(payload[field], field)
+    agents = payload.get("calls_by_agent")
+    if not isinstance(agents, dict):
+        raise BudgetStateError("calls_by_agent must be a JSON object")
+    for key, value in agents.items():
+        if not isinstance(key, str):
+            raise BudgetStateError("calls_by_agent key must be a string")
+        _as_budget_counter(value, "calls_by_agent[" + str(key) + "]")
+    cost = payload.get("cost_krw")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or float(cost) != 0.0:
+        raise BudgetStateError("cost_krw must be 0 (0원 원칙)")
+
+
+def validate_budget_state(payload: Any) -> str | None:
+    """``restore_file()`` validator form: return a reason when the state is invalid."""
+    try:
+        check_budget_state(payload)
+    except BudgetStateError as exc:
+        return str(exc)
+    return None
+
+
 class BudgetGuard:
     """0 KRW guard: any non-zero cost is blocked and daily calls are capped.
 
@@ -232,6 +315,17 @@ class BudgetGuard:
     reset to zero.  The guard first tries to roll the file back from the newest
     verified ``worker.backup`` snapshot and, when that fails, refuses every call
     with ``BUDGET_STATE_CORRUPT`` instead of handing out a fresh call budget.
+
+    ``PKL1-RP-P0-02`` (GPT-TEST-1217-15) closes the three remaining holes:
+
+    1. a *parseable* but wrong-shaped file (``{}``, missing keys, ``"total_calls":
+       "abc"``) is schema-checked and treated as corruption, never merged onto a
+       blank counter;
+    2. numbers are never coerced or reset to 0, and a monotonic high-water
+       witness (``<counter>.hw.json``) stops an older snapshot from rolling the
+       day's count backwards;
+    3. a backup candidate must pass the same schema (and the rollback check)
+       before ``restore_file()`` accepts it as a recovery copy.
     """
 
     def __init__(
@@ -253,12 +347,18 @@ class BudgetGuard:
         self.max_cost_krw = 0.0
         self.backup_dir = Path(backup_dir) if backup_dir is not None else None
         self.state_key = self.path.name
+        # Monotonic witness (PKL1-RP-P0-02): written next to the counter so a stale
+        # snapshot cannot roll today's call count backwards.
+        self.high_water_path = self.path.with_name(_high_water_name(self.path))
         self.recovery: dict[str, Any] = {
             "status": "ok",
             "reason": None,
             "backup_snapshot_id": None,
             "kept_original": None,
             "fail_closed_at": None,
+            "high_water": None,
+            "high_water_clamped": None,
+            "restore_skipped": [],
         }
         self._fail_closed = False
         self._state = self._load()
@@ -292,25 +392,135 @@ class BudgetGuard:
             return "corrupt", None, type(exc).__name__ + ": " + str(exc)[:120]
         if not isinstance(data, dict):
             return "corrupt", None, "state is not a JSON object: " + type(data).__name__
+        # PKL1-RP-P0-02: ``{}`` / missing key / wrong-typed number is damage, not a
+        # fresh counter — it must not reach ``_merge`` and be merged onto a blank.
+        try:
+            check_budget_state(data)
+        except BudgetStateError as exc:
+            return "corrupt", None, "schema: " + str(exc)[:160]
         return "ok", data, None
 
     def _merge(self, base: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
-        base.update({k: v for k, v in data.items() if k in base})
-        if not isinstance(base.get("calls_by_agent"), dict):
-            base["calls_by_agent"] = {}
+        """Merge a *schema-valid* state onto the blank template.
+
+        No field is coerced and nothing falls back to 0: an invalid payload raises
+        ``BudgetStateError`` so the caller can fail closed instead of granting a
+        fresh daily budget (PKL1-RP-P0-02).
+        """
+        check_budget_state(data)
+        merged = dict(base)
+        merged["date"] = data["date"]
+        merged["total_calls"] = _as_budget_counter(data["total_calls"], "total_calls")
+        merged["calls_by_agent"] = {
+            str(key): _as_budget_counter(value, "calls_by_agent[" + str(key) + "]")
+            for key, value in data["calls_by_agent"].items()
+        }
+        merged["blocked_calls"] = _as_budget_counter(data["blocked_calls"], "blocked_calls")
+        merged["paid_api_blocked"] = _as_budget_counter(data["paid_api_blocked"], "paid_api_blocked")
+        merged["cost_krw"] = 0.0
+        return merged
+
+    # -- monotonic witness -------------------------------------------------
+    def _read_high_water(self) -> tuple[str, dict[str, Any] | None, str | None]:
+        """Return ``(status, payload, reason)`` with status ``ok|missing|corrupt``."""
         try:
-            base["total_calls"] = max(0, int(base.get("total_calls") or 0))
-        except (TypeError, ValueError):
-            base["total_calls"] = 0
-        base["cost_krw"] = 0.0
-        return base
+            raw = self.high_water_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "missing", None, None
+        except (OSError, UnicodeDecodeError) as exc:
+            return "corrupt", None, type(exc).__name__ + ": " + str(exc)[:120]
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return "corrupt", None, "JSONDecodeError: " + str(exc)[:120]
+        if not isinstance(data, dict):
+            return "corrupt", None, "high-water state is not a JSON object"
+        date = data.get("date")
+        if not isinstance(date, str) or not BUDGET_DATE_RE.match(date):
+            return "corrupt", None, "high-water date must be a YYYY-MM-DD string"
+        try:
+            total = _as_budget_counter(data.get("total_calls"), "high_water.total_calls")
+        except BudgetStateError as exc:
+            return "corrupt", None, str(exc)
+        return "ok", {"date": date, "total_calls": total}, None
+
+    def _advance_high_water(self) -> None:
+        """Record the highest ``total_calls`` seen for the current counter day."""
+        date = self._state.get("date")
+        total = int(self._state.get("total_calls") or 0)
+        status, hw, _why = self._read_high_water()
+        if status == "ok" and hw is not None and hw["date"] == date:
+            total = max(total, int(hw["total_calls"]))
+        payload = {
+            "schema": 1,
+            "date": date,
+            "total_calls": total,
+            "updated_at": _iso(self.clock()),
+        }
+        try:
+            _atomic_json(self.high_water_path, payload)
+        except OSError as exc:
+            # Protect the live counter over the witness: never crash the guard here.
+            self.recovery["high_water"] = "write_failed: " + type(exc).__name__
+            return
+        self.recovery["high_water"] = {"date": date, "total_calls": total, "path": str(self.high_water_path)}
+
+    def _apply_high_water(self, merged: dict[str, Any]) -> dict[str, Any]:
+        """Clamp a restored counter up to the witness so it cannot decrease."""
+        status, hw, _why = self._read_high_water()
+        if status != "ok" or hw is None:
+            return merged
+        self.recovery["high_water"] = {
+            "date": hw["date"],
+            "total_calls": hw["total_calls"],
+            "path": str(self.high_water_path),
+        }
+        if merged.get("date") != hw["date"]:
+            return merged
+        if int(merged.get("total_calls") or 0) >= int(hw["total_calls"]):
+            return merged
+        before = int(merged.get("total_calls") or 0)
+        merged["total_calls"] = int(hw["total_calls"])
+        self.recovery["high_water_clamped"] = {
+            "from": before,
+            "to": int(hw["total_calls"]),
+            "date": hw["date"],
+            "source": "high_water_witness",
+        }
+        return merged
+
+    def _restore_candidate_reason(self, payload: Any) -> str | None:
+        """Reject a backup candidate that is invalid *or* would roll the counter back."""
+        reason = validate_budget_state(payload)
+        if reason is not None:
+            return reason
+        status, hw, why = self._read_high_water()
+        if status == "missing":
+            return None
+        if status != "ok" or hw is None:
+            return "high-water witness unreadable, cannot prove the counter does not roll back: " + str(why or "")
+        if str(payload["date"]) < str(hw["date"]):
+            return (
+                "backup day "
+                + str(payload["date"])
+                + " is older than the recorded counter day "
+                + str(hw["date"])
+                + " (would reset today's cap)"
+            )
+        return None
 
     def _recover_from_backup(self, reason: str) -> dict[str, Any] | None:
         """Roll the counter file back from the newest verified snapshot, if any."""
         if self.backup_dir is None:
             return None
         try:
-            result = _backup.restore_file(self.backup_dir, self.state_key, self.path.parent, now=self.clock())
+            result = _backup.restore_file(
+                self.backup_dir,
+                self.state_key,
+                self.path.parent,
+                now=self.clock(),
+                validator=self._restore_candidate_reason,
+            )
         except (_backup.BackupError, OSError):
             return None
         if not result:
@@ -325,9 +535,22 @@ class BudgetGuard:
                 "backup_snapshot_id": result.get("snapshot_id"),
                 "kept_original": result.get("kept_original"),
                 "fail_closed_at": None,
+                "restore_skipped": list(result.get("skipped") or []),
             }
         )
         return data
+
+    def _fail_closed_state(self, reason: str) -> dict[str, Any]:
+        """Freeze the day's budget and keep the damaged file as evidence."""
+        self._fail_closed = True
+        self.recovery.update(
+            {
+                "status": "corrupt_fail_closed",
+                "reason": reason,
+                "fail_closed_at": _iso(self.clock()),
+            }
+        )
+        return self._blank(self._today(self.clock()))
 
     def _load(self) -> dict[str, Any]:
         today = self._today(self.clock())
@@ -339,23 +562,20 @@ class BudgetGuard:
         if status == "corrupt":
             restored = self._recover_from_backup(reason or "unreadable budget state")
             if restored is None:
-                self._fail_closed = True
-                self.recovery.update(
-                    {
-                        "status": "corrupt_fail_closed",
-                        "reason": reason,
-                        "fail_closed_at": _iso(self.clock()),
-                    }
-                )
-                return base
+                return self._fail_closed_state(reason or "unreadable budget state")
             data = restored
-        return self._merge(base, data)
+        try:
+            merged = self._merge(base, data)
+        except BudgetStateError as exc:
+            return self._fail_closed_state("schema: " + str(exc))
+        return self._apply_high_water(merged)
 
     def _save(self) -> None:
         if self._fail_closed:
             # Never overwrite the damaged file: it is the evidence a human needs.
             return
         _atomic_json(self.path, self._state)
+        self._advance_high_water()
 
     def _roll(self, now: float) -> None:
         if self._fail_closed:

@@ -37,7 +37,13 @@ import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+# ``validator(payload) -> reason | None``: a caller-supplied schema check used by
+# ``restore_file()`` so a snapshot that only *parses* (for example ``{}`` or a
+# dict missing every required key) is not accepted as a valid recovery copy.
+# Returning a non-empty string rejects the candidate; raising also rejects it.
+Validator = Callable[[Any], "str | None"]
 
 SNAPSHOT_PREFIX = "snap-"
 PRE_RESTORE_PREFIX = "pre-restore-"
@@ -272,12 +278,26 @@ def detect_corrupt(state_dir: str | os.PathLike, worker_dir: str | os.PathLike |
     return corrupt
 
 
+def _run_validator(validator: Validator | None, payload: Any) -> str | None:
+    """Return a rejection reason for ``payload``, or ``None`` when it is acceptable."""
+    if validator is None:
+        return None
+    try:
+        reason = validator(payload)
+    except Exception as exc:  # noqa: BLE001 - a validator may raise on bad input
+        return type(exc).__name__ + ": " + str(exc)[:120]
+    if reason is None or reason is True:
+        return None
+    return str(reason)[:200] or "rejected by validator"
+
+
 def restore_file(
     backup_dir: str | os.PathLike,
     key: str,
     state_dir: str | os.PathLike,
     *,
     now: float | None = None,
+    validator: Validator | None = None,
 ) -> dict[str, Any] | None:
     """Restore one protected root JSON file from the newest verified snapshot.
 
@@ -286,24 +306,39 @@ def restore_file(
     ``orchestrator_budget.json`` in ``BudgetGuard``).  The damaged file is
     copied to ``<backup_dir>/pre-restore-<UTC>/`` first, and ``None`` is
     returned when no verified snapshot holds the file.
+
+    ``validator`` (PKL1-RP-P0-02) adds a schema check on top of the JSON parse:
+    a candidate snapshot must both parse *and* satisfy the caller's schema, so
+    a snapshot holding ``{}`` or a wrong-shaped ledger can never be restored as
+    if it were healthy.  A rejected candidate is skipped and older snapshots
+    are tried; nothing is written when none qualifies.
     """
     if key not in PROTECTED_ROOT_JSON:
         raise BackupError("not a protected root state file: " + str(key)[:80])
     target = Path(state_dir) / key
     backups = Path(backup_dir)
     epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    skipped: list[dict[str, Any]] = []
     for snap in reversed(_snapshot_dirs(backups)):
         check = verify_snapshot(snap)
         if not check.get("ok"):
+            skipped.append({"snapshot_id": snap.name, "reason": "snapshot verification failed"})
             continue
         source = snap / key
         if not source.is_file():
+            skipped.append({"snapshot_id": snap.name, "reason": "file not in snapshot"})
             continue
         # A snapshot taken *after* the damage holds the same broken bytes; skip it
         # and keep looking for an older snapshot that still parses.
         try:
-            json.loads(source.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            skipped.append({"snapshot_id": snap.name, "reason": "unparseable: " + type(exc).__name__})
+            continue
+        # PKL1-RP-P0-02: parsing is not enough — the caller's schema must pass too.
+        rejection = _run_validator(validator, payload)
+        if rejection is not None:
+            skipped.append({"snapshot_id": snap.name, "reason": "schema: " + rejection})
             continue
         kept: str | None = None
         if target.is_file():
@@ -318,6 +353,8 @@ def restore_file(
             "snapshot_id": check.get("snapshot_id") or snap.name,
             "target": str(target),
             "kept_original": kept,
+            "validated": validator is not None,
+            "skipped": skipped,
         }
     return None
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.3
+- P0 잔여 위험 3건 보강 — 예산 상태 스키마·되돌림 방지·복구본 스키마 검증 (`PKL1-RP-P0-02`, ChatGPT 독립 검증 `GPT-TEST-1217-15`). 범위는 지적된 3건만이며 실제 배포·PC 실행·원격 `--once`·STOP 해제·유료 API 없음(0원).
+  - **① 빈/불완전 예산 상태**: `{}`, 필수 키 누락, 문자열·`bool`·소수 카운터가 정상 통과해 상한이 새로 발급되던 경로를 닫았다. 신규 `check_budget_state()`/`validate_budget_state()`가 필수 키 6종·`YYYY-MM-DD`·비음수 정수·`calls_by_agent` 맵·`cost_krw == 0`을 검사하고, 실패는 손상으로 판정해 백업 복구 → 실패 시 `BUDGET_STATE_CORRUPT` + `STOP`.
+  - **② 카운터 되돌림**: `_merge()`의 `0` 리셋·음수 클램프를 폐기(손상 처리). `<카운터>.hw.json` 고수위 증인을 매 저장마다 단조 갱신해, 오래된 스냅샷 복구 시 같은 날짜 카운터를 증인 값으로 올리고(클램프), 이전 날짜 스냅샷은 복구본으로 쓰지 않는다. 증인이 손상되면 fail-closed.
+  - **③ 복구본 검증**: `worker/backup.py::restore_file(..., validator=None)` — 파싱뿐 아니라 호출자 스키마까지 통과해야 복구본으로 인정하고, 거부된 후보는 건너뛰어 더 오래된 스냅샷을 찾는다. 하나도 통과하지 못하면 아무것도 쓰지 않는다. `validated`/`skipped`를 결과에 남기고, validator 미지정 시 기존 파싱 전용 계약 유지.
+  - Tests: **+15** (`tests/test_orchestrator.py` 11, `tests/test_backup.py` 4) → 전체 **498/498 PASS**, 비밀 스캔 0건.
+  - 문서: `docs/ORCHESTRATOR_043.md` §10 추가(3건 처리 표·검증·범위 밖). 039~043 계약·보호 목록 무변경.
+
 ## 0.7.2
 - P0 보강 — 오케스트레이터 원장·예산 복구 (`GAP-043-01`·`GAP-043-02`, 피클 2 독립 검증 `PKL2-RP-013` 후속). 범위는 P0 2건만이며 `GAP-043-03`·`04`는 미착수.
   - **GAP-043-01**: `worker/backup.py` 보호 목록(`PROTECTED_ROOT_JSON`)에 오케스트레이터 원장·카운터 6종 추가
