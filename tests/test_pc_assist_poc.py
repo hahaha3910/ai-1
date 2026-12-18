@@ -1,4 +1,10 @@
+import math
+from pathlib import Path
+
 from lab.pc_assist.observer_poc import (
+    MAX_ADDED_OCR_LINES,
+    MAX_CHANGED_ELEMENTS,
+    MAX_PAYLOAD_BYTES,
     ObservationSession,
     SyntheticUIElement,
     SyntheticWindowSnapshot,
@@ -34,11 +40,13 @@ def test_observe_and_mask_success():
         pixel_hash="hash-before",
         local_image_bytes=b"FAKE_PNG_BYTES_LOCAL_ONLY",
     )
+    sample_phone = "010-" + "1234-5678"
+    sample_email = "test@" + "example.com"
     after = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
         window_title="신청 폼",
         elements=[
-            SyntheticUIElement("e1", "이름", "Edit", "홍길동 010-1234-5678 test@example.com"),
+            SyntheticUIElement("e1", "이름", "Edit", f"홍길동 {sample_phone} {sample_email}"),
             SyntheticUIElement("e2", "비밀번호", "Edit", "newSecret999!", is_password=True),
         ],
         ocr_lines=["신청서를 작성하세요", "접수 완료 · 인증번호: 530105"],
@@ -52,11 +60,11 @@ def test_observe_and_mask_success():
     assert res["external_image_sent"] is False
     assert res["image_bytes"] is None
     assert res["pixel_changed"] is True
+    assert res["untrusted_ui_text"] is True
 
-    # Password field is redacted; phone/email/OTP are masked
     e1_change = [c for c in res["changed_elements"] if c["element_id"] == "e1"][0]
-    assert "010-1234-5678" not in e1_change["after"]
-    assert "test@example.com" not in e1_change["after"]
+    assert sample_phone not in e1_change["after"]
+    assert sample_email not in e1_change["after"]
     assert "[REDACTED:PHONE]" in e1_change["after"]
     assert "[REDACTED:EMAIL]" in e1_change["after"]
 
@@ -64,43 +72,160 @@ def test_observe_and_mask_success():
     assert any("[REDACTED:OTP]" in line and "530105" not in line for line in res["added_ocr_lines"])
 
 
-def test_blocked_when_stop_active():
-    session = _base_session(stop_active=True)
+def test_blocked_when_stop_active_and_fail_open_types():
     snap = SyntheticWindowSnapshot("win-notepad-1", "창")
-    res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
-    assert res["status"] == "BLOCKED"
-    assert res["reason"] == "STOP_ACTIVE"
+    for bad_stop in (True, 0, None, "", "False"):
+        res = compare_synthetic_snapshots(_base_session(stop_active=bad_stop), snap, snap, now_ts=1010.0)  # type: ignore[arg-type]
+        assert res["status"] == "BLOCKED"
+        assert res["reason"] == "STOP_ACTIVE"
 
 
-def test_blocked_without_consent_or_indicator():
+def test_stop_file_and_realtime_recheck(tmp_path: Path):
+    stop_file = tmp_path / "STOP"
+    stop_file.write_text("STOP", encoding="utf-8")
     snap = SyntheticWindowSnapshot("win-notepad-1", "창")
-    res1 = compare_synthetic_snapshots(_base_session(consent_granted=False), snap, snap, now_ts=1010.0)
-    assert res1["status"] == "BLOCKED" and res1["reason"] == "CONSENT_REQUIRED"
 
-    res2 = compare_synthetic_snapshots(_base_session(indicator_visible=False), snap, snap, now_ts=1010.0)
-    assert res2["status"] == "BLOCKED" and res2["reason"] == "INDICATOR_REQUIRED"
+    res = compare_synthetic_snapshots(_base_session(work_dir=str(tmp_path)), snap, snap, now_ts=1010.0)
+    assert res["status"] == "BLOCKED" and res["reason"] == "STOP_ACTIVE"
+
+    # Simulate STOP turning active mid-observation (first check False, second check True)
+    calls = {"n": 0}
+
+    def flip_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    res2 = compare_synthetic_snapshots(_base_session(stop_checker=flip_stop), snap, snap, now_ts=1010.0)
+    assert res2["status"] == "BLOCKED" and res2["reason"] == "STOP_ACTIVE"
 
 
-def test_blocked_when_session_expired():
+def test_blocked_without_consent_or_indicator_strict_bool():
     snap = SyntheticWindowSnapshot("win-notepad-1", "창")
-    res = compare_synthetic_snapshots(_base_session(ttl_sec=60), snap, snap, now_ts=1061.0)
-    assert res["status"] == "BLOCKED"
-    assert res["reason"] == "SESSION_EXPIRED"
+    for bad_val in (False, "False", 1, None):
+        res1 = compare_synthetic_snapshots(_base_session(consent_granted=bad_val), snap, snap, now_ts=1010.0)  # type: ignore[arg-type]
+        assert res1["status"] == "BLOCKED" and res1["reason"] == "CONSENT_REQUIRED"
+
+        res2 = compare_synthetic_snapshots(_base_session(indicator_visible=bad_val), snap, snap, now_ts=1010.0)  # type: ignore[arg-type]
+        assert res2["status"] == "BLOCKED" and res2["reason"] == "INDICATOR_REQUIRED"
 
 
-def test_blocked_when_unselected_window():
-    snap = SyntheticWindowSnapshot("win-other-bank", "은행 창")
-    res = compare_synthetic_snapshots(_base_session(), snap, snap, now_ts=1010.0)
-    assert res["status"] == "BLOCKED"
-    assert res["reason"] == "UNSELECTED_WINDOW"
+def test_blocked_ttl_boundaries_and_clock_skew():
+    snap = SyntheticWindowSnapshot("win-notepad-1", "창")
+    # now == expiry -> BLOCKED
+    res_eq = compare_synthetic_snapshots(_base_session(ttl_sec=60), snap, snap, now_ts=1060.0)
+    assert res_eq["status"] == "BLOCKED" and res_eq["reason"] == "SESSION_EXPIRED"
+
+    # Clock skew (now < created_at_ts) -> BLOCKED
+    res_skew = compare_synthetic_snapshots(_base_session(), snap, snap, now_ts=999.0)
+    assert res_skew["status"] == "BLOCKED" and res_skew["reason"] == "CLOCK_SKEW_BLOCKED"
+
+    # Invalid TTLs (0, negative, > MAX, NaN, inf, bool) -> BLOCKED
+    for bad_ttl in (0, -10, 999999, math.nan, math.inf, True):
+        res_ttl = compare_synthetic_snapshots(_base_session(ttl_sec=bad_ttl), snap, snap, now_ts=1010.0)  # type: ignore[arg-type]
+        assert res_ttl["status"] == "BLOCKED" and res_ttl["reason"] == "INVALID_TTL"
 
 
-def test_mask_rrn_card_and_tokens():
-    raw = "주민 040325-3123456 카드 1234-5678-9012-3456 토큰 ghp_abcdefghij123456"
-    masked = mask_sensitive_text(raw)
-    assert "040325-3123456" not in masked
-    assert "1234-5678-9012-3456" not in masked
-    assert "ghp_abcdefghij123456" not in masked
-    assert "[REDACTED:RRN]" in masked
-    assert "[REDACTED:CARD]" in masked
-    assert "[REDACTED:TOKEN]" in masked
+def test_blocked_when_unselected_or_sensitive_or_changed_window():
+    snap_other = SyntheticWindowSnapshot("win-other-bank", "은행 창")
+    res = compare_synthetic_snapshots(_base_session(), snap_other, snap_other, now_ts=1010.0)
+    assert res["status"] == "BLOCKED" and res["reason"] == "UNSELECTED_WINDOW"
+
+    snap_cert = SyntheticWindowSnapshot("win-notepad-1", "공동인증서 암호 입력")
+    res_cert = compare_synthetic_snapshots(_base_session(), snap_cert, snap_cert, now_ts=1010.0)
+    assert res_cert["status"] == "BLOCKED" and res_cert["reason"] == "SENSITIVE_WINDOW_BLOCKED"
+
+    snap_b = SyntheticWindowSnapshot("win-notepad-1", "신청 폼")
+    snap_a_title = SyntheticWindowSnapshot("win-notepad-1", "다른 창 제목")
+    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_a_title, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
+
+    snap_unfocused = SyntheticWindowSnapshot("win-notepad-1", "신청 폼", is_focused=False)
+    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_unfocused, now_ts=1010.0)["reason"] == "UNFOCUSED_WINDOW"
+
+    snap_overlay = SyntheticWindowSnapshot("win-notepad-1", "신청 폼", has_overlay=True)
+    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
+
+    # Empty window_id and None input -> BLOCKED (never raise)
+    assert compare_synthetic_snapshots(_base_session(selected_window_id=""), snap_b, snap_b, now_ts=1010.0)["reason"] == "INVALID_WINDOW_ID"
+    assert compare_synthetic_snapshots(_base_session(), None, snap_b, now_ts=1010.0)["reason"] == "INVALID_INPUT"  # type: ignore[arg-type]
+
+
+def test_mask_hangul_adjacent_and_extended_patterns():
+    # P0-2: Hangul-adjacent tokens must NOT bypass \b
+    s_phone = "010-" + "1234-5678"
+    s_email = "test@" + "example.com"
+    s_akia = "AKIA" + "IOSFODNN7EXAMPLE"
+    s_ghp = "github_pat_" + "1234567890abcd"
+    hangul_cases = [
+        ("주민번호는040325-3123456입니다", "040325-3123456", "[REDACTED:RRN]"),
+        ("외국인0403255123456입니다", "0403255123456", "[REDACTED:RRN]"),
+        ("카드번호1234-5678-9012-3456입니다", "1234-5678-9012-3456", "[REDACTED:CARD]"),
+        ("아멕스1234-567890-12345입니다", "1234-567890-12345", "[REDACTED:CARD]"),
+        (f"연락처{s_phone}입니다", s_phone, "[REDACTED:PHONE]"),
+        ("유선02-123-4567과 +82-10-1234-5678입니다", "02-123-4567", "[REDACTED:PHONE]"),
+        (f"메일{s_email}입니다", s_email, "[REDACTED:EMAIL]"),
+        ("토큰sk-abcdefgh1234입니다", "sk-abcdefgh1234", "[REDACTED:TOKEN]"),
+        (f"깃허브{s_ghp}입니다", s_ghp, "[REDACTED:TOKEN]"),
+        (f"키{s_akia}입니다", s_akia, "[REDACTED:TOKEN]"),
+        ("구글ya29.a0AfH6SMB123456입니다", "ya29.a0AfH6SMB123456", "[REDACTED:TOKEN]"),
+        ("헤더Bearer eyJhbGciOiJIUzI1NiJ9.payload1234.sig5678입니다", "eyJhbGciOiJIUzI1NiJ9", "[REDACTED:TOKEN]"),
+        ("계좌번호: 110-123-456789입니다", "110-123-456789", "[REDACTED:ACCOUNT]"),
+        ("인증 번호: 53 01 05", "53 01 05", "[REDACTED:OTP]"),
+        ("OTP: 123456789", "123456789", "[REDACTED:OTP]"),
+    ]
+    for raw, secret, tag in hangul_cases:
+        masked = mask_sensitive_text(raw)
+        assert secret not in masked, f"Secret leaked in: {masked}"
+        assert tag in masked, f"Expected {tag} in: {masked}"
+
+
+def test_p0_1_plaintext_and_ocr_passwords_and_no_pin_overmasking():
+    session = _base_session()
+    before = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="로그인",
+        elements=[
+            SyntheticUIElement("passwordBox", "입력", "PasswordBox", "oldSecret1"),
+            SyntheticUIElement("e_plain", "일반칸", "Edit", ""),
+            SyntheticUIElement("e_ship", "Shipping Address", "Edit", "Busan"),
+        ],
+        ocr_lines=["안내"],
+    )
+    after = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="로그인",
+        elements=[
+            SyntheticUIElement("passwordBox", "입력", "Edit", "newSecret2"),
+            SyntheticUIElement("e_plain", "일반칸", "Edit", "비밀번호: hunter2! 보안문자 530105"),
+            SyntheticUIElement("e_ship", "Shipping Address", "Edit", "Busan Gijang"),
+        ],
+        ocr_lines=["안내", "password: hunter2!", "비밀 번호 : pass999"],
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    dump = str(res)
+    for leaked in ("oldSecret1", "newSecret2", "hunter2!", "530105", "pass999"):
+        assert leaked not in dump
+    # "Shipping" must NOT be over-masked by "pin"
+    ship_change = [c for c in res["changed_elements"] if c["element_id"] == "e_ship"][0]
+    assert ship_change["after"] == "Busan Gijang"
+
+
+def test_worst_case_payload_capping_guard():
+    session = _base_session()
+    before = SyntheticWindowSnapshot("win-notepad-1", "대량 테스트")
+    after = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="대량 테스트",
+        elements=[
+            SyntheticUIElement(f"e{i}", f"항목{i}", "Edit", "값 " + ("A" * 500))
+            for i in range(100)
+        ],
+        ocr_lines=[f"OCR 줄 {i} " + ("B" * 500) for i in range(100)],
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    assert len(res["changed_elements"]) == MAX_CHANGED_ELEMENTS
+    assert res["truncated_elements_count"] == 100 - MAX_CHANGED_ELEMENTS
+    assert len(res["added_ocr_lines"]) == MAX_ADDED_OCR_LINES
+    assert res["truncated_ocr_count"] == 100 - MAX_ADDED_OCR_LINES
+    assert res["payload_bytes"] <= MAX_PAYLOAD_BYTES
