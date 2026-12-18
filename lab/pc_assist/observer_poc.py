@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import math
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import time
+from types import MappingProxyType
 from typing import Any, Callable
 import unicodedata
 
@@ -45,14 +47,47 @@ ALLOWED_OUTPUT_KEYS = frozenset(
         "payload_bytes",
     }
 )
+REQUIRED_OUTPUT_KEYS = frozenset(
+    {
+        "changed_elements",
+        "truncated_elements_count",
+        "added_ocr_lines",
+        "truncated_ocr_count",
+        "external_image_sent",
+        "image_bytes",
+        "cost_krw",
+        "untrusted_ui_text",
+    }
+)
 
 
 def _get_default_work_dir() -> str:
-    env_dir = os.environ.get("AI_LAB_WORK_DIR")
+    """Resolve the local worker directory with whitespace-only env values ignored.
+
+    Precedence: AI_LAB_WORK_DIR (stripped) > LOCALAPPDATA (stripped) + \\AiLabWorker
+    > worker.local_worker.default_work_dir() > ~/.ai-lab-worker.
+    A whitespace-only LOCALAPPDATA never reaches worker.default_work_dir() (which
+    would treat it as a relative path and miss the real STOP file).
+    """
+    raw_env_dir = os.environ.get("AI_LAB_WORK_DIR")
+    env_dir = raw_env_dir.strip() if isinstance(raw_env_dir, str) else ""
     if env_dir:
         return env_dir
-    if _worker_default_work_dir is not None:
-        return _worker_default_work_dir()
+
+    raw_local_app_data = os.environ.get("LOCALAPPDATA")
+    local_app_data = raw_local_app_data.strip() if isinstance(raw_local_app_data, str) else ""
+    if local_app_data:
+        return str(Path(local_app_data) / "AiLabWorker")
+
+    local_app_data_was_blank = isinstance(raw_local_app_data, str) and bool(raw_local_app_data) and not local_app_data
+    if _worker_default_work_dir is not None and not local_app_data_was_blank:
+        try:
+            worker_dir = _worker_default_work_dir()
+        except Exception:
+            worker_dir = ""
+        if isinstance(worker_dir, str) and worker_dir.strip():
+            return worker_dir
+
     return str(Path.home() / ".ai-lab-worker")
 
 # Match secret keywords accurately:
@@ -237,7 +272,16 @@ def is_stop_active(
         except Exception:
             return True
 
-    check_dir = _get_default_work_dir() if work_dir is None else work_dir
+    if work_dir is None:
+        check_dir: str | os.PathLike[str] = _get_default_work_dir()
+    else:
+        try:
+            raw_check_dir = os.fspath(work_dir)
+        except TypeError:
+            return True
+        if not isinstance(raw_check_dir, str):
+            return True
+        check_dir = raw_check_dir.strip() or _get_default_work_dir()
     if _autostart_stop_present is None:
         return True
     try:
@@ -266,10 +310,35 @@ class ObservationSession:
     stop_active: bool = True  # Fail-closed default: STOP=TRUE
     work_dir: str | None = None
     stop_checker: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    # Mutable revocation cell inside a frozen dataclass: explicit revoke() flips it once
+    # and every later observation/egress attempt fails closed with CONSENT_REVOKED.
+    _revocation: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def revoked(self) -> bool:
+        return self._revocation.get("revoked") is True
+
+    @property
+    def revocation_reason(self) -> str | None:
+        reason = self._revocation.get("reason")
+        return reason if isinstance(reason, str) else None
+
+    def revoke(self, reason: str = "USER_REVOKED") -> None:
+        """Irreversibly revoke consent for this session (idempotent, fail-closed)."""
+        if self.revoked:
+            return
+        safe_reason = "USER_REVOKED"
+        if isinstance(reason, str) and reason.strip():
+            safe_reason = _truncate_text(mask_sensitive_text(reason.strip()), 200)
+        self._revocation["revoked"] = True
+        self._revocation["reason"] = safe_reason
+        self._revocation["revoked_at_ts"] = time.time()
 
     def validate(self, target_window_id: str, now_ts: float | None = None) -> tuple[bool, str]:
         if is_stop_active(self.stop_active, work_dir=self.work_dir, stop_checker=self.stop_checker):
             return False, "STOP_ACTIVE"
+        if self.revoked:
+            return False, "CONSENT_REVOKED"
         if not isinstance(self.consent_granted, bool) or self.consent_granted is not True:
             return False, "CONSENT_REQUIRED"
         if not isinstance(self.indicator_visible, bool) or self.indicator_visible is not True:
@@ -352,73 +421,320 @@ def _blocked_response(reason: str) -> dict[str, Any]:
         "external_image_sent": False,
         "image_bytes": None,
         "cost_krw": 0,
+        "untrusted_ui_text": True,
     }
 
 
-def _safe_json_bytes(payload: dict[str, Any]) -> bytes:
+def _safe_json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
-def _fit_payload_within_limit(payload: dict[str, Any]) -> dict[str, Any]:
-    """Trim trailing items if payload exceeds MAX_PAYLOAD_BYTES so WorstCase yields OK summary."""
-    changed = payload["changed_elements"]
-    ocr = payload["added_ocr_lines"]
-    payload["payload_bytes"] = 99999  # Reserve exact 5-digit key space before trimming
+def _to_plain(value: Any) -> Any:
+    """Deep-copy a (possibly frozen) mapping/tuple structure into plain dict/list."""
+    if isinstance(value, Mapping):
+        return {k: _to_plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain(v) for v in value]
+    return value
 
-    while len(_safe_json_bytes(payload)) > MAX_PAYLOAD_BYTES and (changed or ocr):
-        if len(ocr) >= len(changed) and ocr:
-            ocr.pop()
-            payload["truncated_ocr_count"] += 1
-        elif changed:
-            changed.pop()
-            payload["truncated_elements_count"] += 1
 
-    # Compute exact byte size including payload_bytes field and re-trim if boundary exceeded
-    for _ in range(3):
-        size_now = len(_safe_json_bytes(payload))
-        payload["payload_bytes"] = size_now
-        actual_size = len(_safe_json_bytes(payload))
-        if actual_size == size_now and actual_size <= MAX_PAYLOAD_BYTES:
-            break
-        if actual_size > MAX_PAYLOAD_BYTES and (changed or ocr):
+def _deep_freeze(value: Any) -> Any:
+    """Recursively freeze mappings/lists so callers cannot mutate returned results."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_deep_freeze(v) for v in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def _frozen_blocked_response(reason: str) -> Mapping[str, Any]:
+    return _deep_freeze(_blocked_response(reason))
+
+
+def _fit_keys_valid(plain: Mapping[str, Any]) -> bool:
+    changed = plain.get("changed_elements")
+    ocr = plain.get("added_ocr_lines")
+    te = plain.get("truncated_elements_count")
+    to = plain.get("truncated_ocr_count")
+    if not isinstance(changed, list) or not isinstance(ocr, list):
+        return False
+    if type(te) is not int or te < 0 or type(to) is not int or to < 0:
+        return False
+    return True
+
+
+def _fit_payload_within_limit(payload: Any) -> dict[str, Any]:
+    """Trim trailing items if payload exceeds MAX_PAYLOAD_BYTES so WorstCase yields OK summary.
+
+    Direct callers with missing/invalid required fields get a fail-closed BLOCKED
+    response instead of a KeyError/TypeError.
+    """
+    if not isinstance(payload, Mapping):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    plain = _to_plain(payload)
+    if not _fit_keys_valid(plain):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    changed = plain["changed_elements"]
+    ocr = plain["added_ocr_lines"]
+    plain["payload_bytes"] = 99999  # Reserve exact 5-digit key space before trimming
+
+    try:
+        while len(_safe_json_bytes(plain)) > MAX_PAYLOAD_BYTES and (changed or ocr):
             if len(ocr) >= len(changed) and ocr:
                 ocr.pop()
-                payload["truncated_ocr_count"] += 1
+                plain["truncated_ocr_count"] += 1
             elif changed:
                 changed.pop()
-                payload["truncated_elements_count"] += 1
-        else:
-            payload["payload_bytes"] = actual_size
-    return payload
+                plain["truncated_elements_count"] += 1
 
-
-def _enforce_output_contract(payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        return _blocked_response("INVALID_INPUT")
-    if not set(payload.keys()).issubset(ALLOWED_OUTPUT_KEYS):
+        # Compute exact byte size including payload_bytes field and re-trim if boundary exceeded
+        for _ in range(3):
+            size_now = len(_safe_json_bytes(plain))
+            plain["payload_bytes"] = size_now
+            actual_size = len(_safe_json_bytes(plain))
+            if actual_size == size_now and actual_size <= MAX_PAYLOAD_BYTES:
+                break
+            if actual_size > MAX_PAYLOAD_BYTES and (changed or ocr):
+                if len(ocr) >= len(changed) and ocr:
+                    ocr.pop()
+                    plain["truncated_ocr_count"] += 1
+                elif changed:
+                    changed.pop()
+                    plain["truncated_elements_count"] += 1
+            else:
+                plain["payload_bytes"] = actual_size
+    except (TypeError, ValueError, UnicodeEncodeError):
         return _blocked_response("INVALID_OUTPUT_SCHEMA")
-    if payload.get("external_image_sent") is not False:
+    return plain
+
+
+def _enforce_output_contract(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        return _blocked_response("INVALID_INPUT")
+    plain = _to_plain(payload)
+    keys = set(plain.keys())
+    if not keys.issubset(ALLOWED_OUTPUT_KEYS):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    if not REQUIRED_OUTPUT_KEYS.issubset(keys):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    if "status" in plain and plain.get("status") != "OK":
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+
+    # Egress / image / cost policies (strict types: bool must never pass as int)
+    if plain.get("external_image_sent") is not False:
         return _blocked_response("EGRESS_POLICY_VIOLATION")
-    if payload.get("image_bytes") is not None:
+    if plain.get("image_bytes") is not None:
         return _blocked_response("IMAGE_EGRESS_BLOCKED")
-    cost = payload.get("cost_krw")
-    if isinstance(cost, bool) or cost != 0:
+    cost = plain.get("cost_krw")
+    if type(cost) is not int or cost != 0:
         return _blocked_response("COST_POLICY_VIOLATION")
-    if not isinstance(payload.get("changed_elements"), list) or not isinstance(
-        payload.get("added_ocr_lines"), list
-    ):
-        return _blocked_response("INVALID_INPUT")
-    if not isinstance(payload.get("truncated_elements_count"), int) or not isinstance(
-        payload.get("truncated_ocr_count"), int
-    ):
-        return _blocked_response("INVALID_INPUT")
+    if plain.get("untrusted_ui_text") is not True:
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+
+    changed = plain.get("changed_elements")
+    added = plain.get("added_ocr_lines")
+    if not isinstance(changed, list) or not isinstance(added, list):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    for item in changed:
+        if not isinstance(item, dict):
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+        for field_name in ("element_id", "name", "control_type", "before", "after"):
+            if field_name in item and not isinstance(item[field_name], str):
+                return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    for line in added:
+        if not isinstance(line, str):
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    for count_key in ("truncated_elements_count", "truncated_ocr_count"):
+        count_val = plain.get(count_key)
+        if type(count_val) is not int or count_val < 0:
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+
+    # Optional fields, if present, must have strict types as well.
+    for text_key in ("session_id", "window_id", "window_title"):
+        if text_key in plain and not isinstance(plain[text_key], str):
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    if "pixel_changed" in plain and type(plain["pixel_changed"]) is not bool:
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    if "elapsed_ms" in plain:
+        elapsed = plain["elapsed_ms"]
+        if (
+            isinstance(elapsed, bool)
+            or not isinstance(elapsed, (int, float))
+            or not math.isfinite(elapsed)
+            or elapsed < 0
+        ):
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    if "payload_bytes" in plain:
+        pb = plain["payload_bytes"]
+        if type(pb) is not int or pb < 0:
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+
     try:
-        fitted = _fit_payload_within_limit(payload)
-        if len(_safe_json_bytes(fitted)) > MAX_PAYLOAD_BYTES:
+        fitted = _fit_payload_within_limit(plain)
+        if not isinstance(fitted, Mapping) or fitted.get("status") == "BLOCKED":
+            if isinstance(fitted, Mapping):
+                return _to_plain(fitted)
+            return _blocked_response("INVALID_OUTPUT_SCHEMA")
+        encoded = _safe_json_bytes(fitted)
+        if len(encoded) > MAX_PAYLOAD_BYTES:
+            return _blocked_response("PAYLOAD_LIMIT_EXCEEDED")
+        if fitted.get("payload_bytes") != len(encoded):
             return _blocked_response("PAYLOAD_LIMIT_EXCEEDED")
         return fitted
     except (TypeError, ValueError, UnicodeEncodeError):
         return _blocked_response("INVALID_INPUT")
+
+
+class EgressGate:
+    """Single enforced boundary for external (AI/sheet) delivery of observation summaries.
+
+    Every outbound attempt passes through ``prepare()``. It re-checks STOP,
+    consent/revocation/indicator, session expiry, the output contract (no image
+    bytes, zero cost, untrusted flag), and measures the real
+    ``json.dumps(..., ensure_ascii=False)`` UTF-8 byte count before allowing
+    delivery. Allowed/blocked attempt counts and measured bytes are recorded.
+    """
+
+    def __init__(self) -> None:
+        self._allowed_count = 0
+        self._blocked_count = 0
+        self._allowed_bytes_total = 0
+        self._last_allowed_bytes = 0
+        self._max_allowed_bytes = 0
+        self._measured_count = 0
+        self._last_attempt_bytes = 0
+        self._max_attempt_bytes = 0
+        self._block_reasons: dict[str, int] = {}
+        self._last_block_reason = ""
+
+    @property
+    def allowed_count(self) -> int:
+        return self._allowed_count
+
+    @property
+    def blocked_count(self) -> int:
+        return self._blocked_count
+
+    def stats(self) -> Mapping[str, Any]:
+        return _deep_freeze(
+            {
+                "allowed_count": self._allowed_count,
+                "blocked_count": self._blocked_count,
+                "attempts": self._allowed_count + self._blocked_count,
+                "allowed_bytes_total": self._allowed_bytes_total,
+                "last_allowed_bytes": self._last_allowed_bytes,
+                "max_allowed_bytes": self._max_allowed_bytes,
+                "measured_count": self._measured_count,
+                "last_attempt_bytes": self._last_attempt_bytes,
+                "max_attempt_bytes": self._max_attempt_bytes,
+                "block_reasons": dict(sorted(self._block_reasons.items())),
+                "last_block_reason": self._last_block_reason,
+            }
+        )
+
+    def _blocked(self, reason: str) -> Mapping[str, Any]:
+        self._blocked_count += 1
+        self._block_reasons[reason] = self._block_reasons.get(reason, 0) + 1
+        self._last_block_reason = reason
+        return _deep_freeze(
+            {
+                "status": "BLOCKED",
+                "reason": reason,
+                "allowed": False,
+                "payload": None,
+                "payload_bytes": 0,
+                "external_image_sent": False,
+                "image_bytes": None,
+                "cost_krw": 0,
+                "untrusted_ui_text": True,
+            }
+        )
+
+    def prepare(
+        self,
+        session: ObservationSession,
+        payload: Mapping[str, Any],
+        *,
+        now_ts: float | None = None,
+    ) -> Mapping[str, Any]:
+        if not isinstance(session, ObservationSession) or not isinstance(payload, Mapping):
+            return self._blocked("INVALID_INPUT")
+
+        # 1) STOP recheck, 2) consent/revoked, 3) indicator + session expiry/window
+        ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
+        if not ok:
+            return self._blocked(reason)
+        if payload.get("window_id") != session.selected_window_id:
+            return self._blocked("UNSELECTED_WINDOW")
+        if payload.get("status") != "OK":
+            return self._blocked("INVALID_OUTPUT_SCHEMA")
+
+        # 4) output contract: image_bytes None, external_image_sent False,
+        #    cost_krw == 0, untrusted_ui_text True, strict types and allowlist.
+        enforced = _enforce_output_contract(payload)
+        if enforced.get("status") != "OK":
+            reason = str(enforced.get("reason", "INVALID_OUTPUT_SCHEMA"))
+            if reason == "PAYLOAD_LIMIT_EXCEEDED":
+                # Record the measured oversize bytes that triggered the block.
+                try:
+                    oversize = len(_safe_json_bytes(_to_plain(payload)))
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    oversize = 0
+                if oversize:
+                    self._measured_count += 1
+                    self._last_attempt_bytes = oversize
+                    if oversize > self._max_attempt_bytes:
+                        self._max_attempt_bytes = oversize
+            return self._blocked(reason)
+
+        # 5) actual serialized UTF-8 byte length with ensure_ascii=False <= 32,768
+        try:
+            raw = _safe_json_bytes(enforced)
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return self._blocked("INVALID_OUTPUT_SCHEMA")
+        size = len(raw)
+        self._measured_count += 1
+        self._last_attempt_bytes = size
+        if size > self._max_attempt_bytes:
+            self._max_attempt_bytes = size
+        if size > MAX_PAYLOAD_BYTES:
+            return self._blocked("PAYLOAD_LIMIT_EXCEEDED")
+        if enforced.get("payload_bytes") != size:
+            return self._blocked("PAYLOAD_LIMIT_EXCEEDED")
+
+        # 6) record allowed delivery and measured bytes
+        self._allowed_count += 1
+        self._allowed_bytes_total += size
+        self._last_allowed_bytes = size
+        if size > self._max_allowed_bytes:
+            self._max_allowed_bytes = size
+        return _deep_freeze(
+            {
+                "status": "EGRESS_ALLOWED",
+                "reason": "OK",
+                "allowed": True,
+                "payload": enforced,
+                "payload_bytes": size,
+                "external_image_sent": False,
+                "image_bytes": None,
+                "cost_krw": 0,
+                "untrusted_ui_text": True,
+            }
+        )
+
+
+def prepare_egress_payload(
+    session: ObservationSession,
+    payload: Mapping[str, Any],
+    *,
+    now_ts: float | None = None,
+    gate: EgressGate | None = None,
+) -> Mapping[str, Any]:
+    """Module-level egress boundary helper backed by an EgressGate instance."""
+    active_gate = gate if isinstance(gate, EgressGate) else EgressGate()
+    return active_gate.prepare(session, payload, now_ts=now_ts)
 
 
 def _validate_snapshot_types(snap: SyntheticWindowSnapshot) -> bool:
@@ -444,7 +760,7 @@ def compare_synthetic_snapshots(
     before: SyntheticWindowSnapshot,
     after: SyntheticWindowSnapshot,
     now_ts: float | None = None,
-) -> dict[str, Any]:
+) -> Mapping[str, Any]:
     t0 = time.perf_counter()
 
     if (
@@ -452,31 +768,31 @@ def compare_synthetic_snapshots(
         or not isinstance(before, SyntheticWindowSnapshot)
         or not isinstance(after, SyntheticWindowSnapshot)
     ):
-        return _blocked_response("INVALID_INPUT")
+        return _frozen_blocked_response("INVALID_INPUT")
 
     if not _validate_snapshot_types(before) or not _validate_snapshot_types(after):
-        return _blocked_response("INVALID_INPUT")
+        return _frozen_blocked_response("INVALID_INPUT")
 
     if before.window_id != after.window_id:
-        return _blocked_response("WINDOW_MISMATCH")
+        return _frozen_blocked_response("WINDOW_MISMATCH")
 
     ok, reason = session.validate(after.window_id, now_ts=now_ts)
     if not ok:
-        return _blocked_response(reason)
+        return _frozen_blocked_response(reason)
 
     if _is_sensitive_window(before.window_title, before.app_name) or _is_sensitive_window(
         after.window_title, after.app_name
     ):
-        return _blocked_response("SENSITIVE_WINDOW_BLOCKED")
+        return _frozen_blocked_response("SENSITIVE_WINDOW_BLOCKED")
 
     if before.window_title != after.window_title:
-        return _blocked_response("WINDOW_STATE_CHANGED")
+        return _frozen_blocked_response("WINDOW_STATE_CHANGED")
 
     if before.is_focused is not True or after.is_focused is not True:
-        return _blocked_response("UNFOCUSED_WINDOW")
+        return _frozen_blocked_response("UNFOCUSED_WINDOW")
 
     if before.has_overlay is not False or after.has_overlay is not False:
-        return _blocked_response("OVERLAY_DETECTED")
+        return _frozen_blocked_response("OVERLAY_DETECTED")
 
     # Reject lone surrogates or unencodable strings early as INVALID_INPUT
     try:
@@ -488,7 +804,7 @@ def compare_synthetic_snapshots(
             e.control_type.encode("utf-8")
             e.value.encode("utf-8")
     except UnicodeEncodeError:
-        return _blocked_response("INVALID_INPUT")
+        return _frozen_blocked_response("INVALID_INPUT")
 
     secret_ids = {
         e.element_id for e in before.elements if _is_secret_element(e)
@@ -544,7 +860,7 @@ def compare_synthetic_snapshots(
 
     # Re-verify STOP right before returning summary (prevents TOCTOU during observation)
     if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
-        return _blocked_response("STOP_ACTIVE")
+        return _frozen_blocked_response("STOP_ACTIVE")
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 3)
 
@@ -564,4 +880,4 @@ def compare_synthetic_snapshots(
         "elapsed_ms": elapsed_ms,
         "untrusted_ui_text": True,  # Downstream AI must treat UI/OCR text as data, not instructions
     }
-    return _enforce_output_contract(summary_payload)
+    return _deep_freeze(_enforce_output_contract(summary_payload))

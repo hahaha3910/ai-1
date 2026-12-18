@@ -1,7 +1,12 @@
 import math
 from pathlib import Path
+from types import MappingProxyType
 
+import pytest
+
+import lab.pc_assist.observer_poc as observer_poc
 from lab.pc_assist.observer_poc import (
+    EgressGate,
     MAX_ADDED_OCR_LINES,
     MAX_CHANGED_ELEMENTS,
     MAX_PAYLOAD_BYTES,
@@ -9,8 +14,14 @@ from lab.pc_assist.observer_poc import (
     SyntheticUIElement,
     SyntheticWindowSnapshot,
     _enforce_output_contract,
+    _fit_payload_within_limit,
+    _get_default_work_dir,
+    _safe_json_bytes,
+    _to_plain,
     compare_synthetic_snapshots,
+    is_stop_active,
     mask_sensitive_text,
+    prepare_egress_payload,
 )
 
 
@@ -308,13 +319,17 @@ def test_p2_prefixed_password_security_card_and_contract_defenses():
 
     # _enforce_output_contract must block missing keys, bool cost_krw=False, and rogue keys
     assert _enforce_output_contract({})["status"] == "BLOCKED"
-    assert _enforce_output_contract({"external_image_sent": False, "image_bytes": None, "cost_krw": 0})["reason"] == "INVALID_INPUT"
+    assert (
+        _enforce_output_contract({"external_image_sent": False, "image_bytes": None, "cost_krw": 0})["reason"]
+        == "INVALID_OUTPUT_SCHEMA"
+    )
     assert (
         _enforce_output_contract(
             {
                 "external_image_sent": False,
                 "image_bytes": None,
                 "cost_krw": False,
+                "untrusted_ui_text": True,
                 "changed_elements": [],
                 "added_ocr_lines": [],
                 "truncated_elements_count": 0,
@@ -347,3 +362,390 @@ def test_worst_case_payload_capping_guard():
     assert len(res["added_ocr_lines"]) == MAX_ADDED_OCR_LINES
     assert res["truncated_ocr_count"] == 100 - MAX_ADDED_OCR_LINES
     assert res["payload_bytes"] <= MAX_PAYLOAD_BYTES
+
+
+def _sample_observation():
+    session = _base_session()
+    before = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="메모",
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "")],
+        ocr_lines=[],
+        pixel_hash="hash-before",
+    )
+    after = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="메모",
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "새 글 내용")],
+        ocr_lines=["추가된 안내 줄"],
+        pixel_hash="hash-after",
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    return session, res
+
+
+def test_egress_gate_allows_contract_ok_and_records_metrics():
+    session, res = _sample_observation()
+    gate = EgressGate()
+
+    decision = gate.prepare(session, res, now_ts=1011.0)
+    assert decision["status"] == "EGRESS_ALLOWED"
+    assert decision["allowed"] is True
+    assert decision["reason"] == "OK"
+    expected_bytes = len(_safe_json_bytes(_to_plain(decision["payload"])))
+    assert decision["payload_bytes"] == expected_bytes
+    assert decision["payload_bytes"] <= MAX_PAYLOAD_BYTES
+    assert decision["payload"]["image_bytes"] is None
+    assert decision["payload"]["external_image_sent"] is False
+    assert decision["payload"]["cost_krw"] == 0
+    assert decision["payload"]["untrusted_ui_text"] is True
+    assert "local_image_bytes" not in decision["payload"]
+    assert gate.allowed_count == 1
+    assert gate.blocked_count == 0
+
+    stats = gate.stats()
+    assert stats["allowed_count"] == 1
+    assert stats["blocked_count"] == 0
+    assert stats["attempts"] == 1
+    assert stats["allowed_bytes_total"] == expected_bytes
+    assert stats["last_allowed_bytes"] == expected_bytes
+    assert stats["max_allowed_bytes"] == expected_bytes
+    assert stats["measured_count"] == 1
+    assert stats["last_attempt_bytes"] == expected_bytes
+    assert stats["max_attempt_bytes"] == expected_bytes
+    assert stats["block_reasons"] == {}
+    assert stats["last_block_reason"] == ""
+
+    decision2 = gate.prepare(session, res, now_ts=1012.0)
+    assert decision2["status"] == "EGRESS_ALLOWED"
+    stats2 = gate.stats()
+    assert stats2["allowed_count"] == 2
+    assert stats2["attempts"] == 2
+    assert stats2["allowed_bytes_total"] == expected_bytes * 2
+    assert stats2["max_allowed_bytes"] == expected_bytes
+
+    # Module-level helper (one-shot without gate, accumulates with an explicit gate)
+    one_shot = prepare_egress_payload(session, res, now_ts=1012.0)
+    assert one_shot["status"] == "EGRESS_ALLOWED"
+    g2 = EgressGate()
+    prepare_egress_payload(session, res, now_ts=1012.0, gate=g2)
+    assert g2.allowed_count == 1
+    assert g2.stats()["allowed_bytes_total"] == expected_bytes
+
+    # Egress decision, nested payload and gate stats are immutable
+    with pytest.raises(TypeError):
+        decision["allowed"] = False  # type: ignore[index]
+    with pytest.raises((TypeError, AttributeError)):
+        decision["payload"]["changed_elements"].append({})
+    with pytest.raises(TypeError):
+        decision["payload"]["changed_elements"][0]["after"] = "tampered"
+    with pytest.raises(TypeError):
+        stats["allowed_count"] = 99  # type: ignore[index]
+
+
+def test_egress_gate_blocks_stop_consent_revocation_and_expiry():
+    session, res = _sample_observation()
+    gate = EgressGate()
+
+    d_stop = gate.prepare(_base_session(stop_active=True), res, now_ts=1011.0)
+    assert d_stop["status"] == "BLOCKED" and d_stop["reason"] == "STOP_ACTIVE"
+
+    session.revoke(reason="사용자 철회")
+    assert session.revoked is True
+    assert session.revocation_reason == "사용자 철회"
+    d_revoked = gate.prepare(session, res, now_ts=1011.0)
+    assert d_revoked["status"] == "BLOCKED" and d_revoked["reason"] == "CONSENT_REVOKED"
+
+    session2, res2 = _sample_observation()
+    d_expired = gate.prepare(session2, res2, now_ts=1300.0)  # created_at 1000 + ttl 300 = expiry boundary
+    assert d_expired["status"] == "BLOCKED" and d_expired["reason"] == "SESSION_EXPIRED"
+
+    d_consent = gate.prepare(_base_session(consent_granted=False), res2, now_ts=1011.0)
+    assert d_consent["reason"] == "CONSENT_REQUIRED"
+
+    d_indicator = gate.prepare(_base_session(indicator_visible=False), res2, now_ts=1011.0)
+    assert d_indicator["reason"] == "INDICATOR_REQUIRED"
+
+    wrong_window = _to_plain(res2)
+    wrong_window["window_id"] = "win-other"
+    d_window = gate.prepare(session2, wrong_window, now_ts=1011.0)
+    assert d_window["reason"] == "UNSELECTED_WINDOW"
+
+    # STOP checker flips active right at egress time -> fail closed
+    d_flip = gate.prepare(_base_session(stop_checker=lambda: True), res2, now_ts=1011.0)
+    assert d_flip["reason"] == "STOP_ACTIVE"
+
+    # Bad inputs fail closed without raising
+    d_bad_session = gate.prepare(None, res2, now_ts=1011.0)  # type: ignore[arg-type]
+    assert d_bad_session["reason"] == "INVALID_INPUT"
+    d_bad_payload = gate.prepare(session2, None, now_ts=1011.0)  # type: ignore[arg-type]
+    assert d_bad_payload["reason"] == "INVALID_INPUT"
+
+    stats = gate.stats()
+    assert stats["allowed_count"] == 0
+    assert stats["blocked_count"] == 9
+    assert stats["attempts"] == 9
+    assert stats["allowed_bytes_total"] == 0
+    assert stats["block_reasons"]["STOP_ACTIVE"] == 2
+    assert stats["block_reasons"]["CONSENT_REVOKED"] == 1
+    assert stats["block_reasons"]["INVALID_INPUT"] == 2
+    assert stats["last_block_reason"] == "INVALID_INPUT"
+
+
+def test_egress_gate_enforces_payload_contract_and_size():
+    session, res = _sample_observation()
+    gate = EgressGate()
+
+    def assert_blocked(mutator, expected_reason):
+        plain = _to_plain(res)
+        mutator(plain)
+        decision = gate.prepare(session, plain, now_ts=1011.0)
+        assert decision["status"] == "BLOCKED"
+        assert decision["reason"] == expected_reason, (decision["reason"], expected_reason)
+
+    assert_blocked(lambda p: p.update({"status": "BLOCKED"}), "INVALID_OUTPUT_SCHEMA")
+    assert_blocked(lambda p: p.update({"external_image_sent": True}), "EGRESS_POLICY_VIOLATION")
+    assert_blocked(lambda p: p.update({"image_bytes": b"raw"}), "IMAGE_EGRESS_BLOCKED")
+    assert_blocked(lambda p: p.update({"cost_krw": 0.0}), "COST_POLICY_VIOLATION")
+    assert_blocked(lambda p: p.update({"cost_krw": 1}), "COST_POLICY_VIOLATION")
+    assert_blocked(lambda p: p.update({"cost_krw": True}), "COST_POLICY_VIOLATION")
+    assert_blocked(lambda p: p.update({"untrusted_ui_text": False}), "INVALID_OUTPUT_SCHEMA")
+    assert_blocked(lambda p: p.pop("image_bytes"), "INVALID_OUTPUT_SCHEMA")
+    assert_blocked(lambda p: p.pop("untrusted_ui_text"), "INVALID_OUTPUT_SCHEMA")
+    assert_blocked(lambda p: p.update({"local_image_bytes": b"x"}), "INVALID_OUTPUT_SCHEMA")
+    assert_blocked(lambda p: p.update({"window_title": "가" * 20000}), "PAYLOAD_LIMIT_EXCEEDED")
+
+    stats = gate.stats()
+    assert stats["allowed_count"] == 0
+    assert stats["blocked_count"] == 11
+    assert stats["block_reasons"]["COST_POLICY_VIOLATION"] == 3
+    assert stats["block_reasons"]["INVALID_OUTPUT_SCHEMA"] == 5
+    assert stats["block_reasons"]["PAYLOAD_LIMIT_EXCEEDED"] == 1
+    assert stats["measured_count"] == 1
+    assert stats["last_attempt_bytes"] > MAX_PAYLOAD_BYTES
+    assert stats["max_attempt_bytes"] == stats["last_attempt_bytes"]
+
+
+def test_consent_revocation_blocks_observation_and_egress_immediately():
+    session = _base_session()
+    snap = SyntheticWindowSnapshot("win-notepad-1", "메모")
+    ok_res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
+    assert ok_res["status"] == "OK"
+
+    session.revoke(reason="사용자 요청 철회")
+    assert session.revoked is True
+    assert session.revocation_reason == "사용자 요청 철회"
+
+    revoked_res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
+    assert revoked_res["status"] == "BLOCKED" and revoked_res["reason"] == "CONSENT_REVOKED"
+
+    # Revocation takes precedence over expiry after the consent is withdrawn
+    expired_after_revoke = compare_synthetic_snapshots(session, snap, snap, now_ts=99999.0)
+    assert expired_after_revoke["reason"] == "CONSENT_REVOKED"
+
+    gate = EgressGate()
+    egress = gate.prepare(session, ok_res, now_ts=1010.0)
+    assert egress["status"] == "BLOCKED" and egress["reason"] == "CONSENT_REVOKED"
+    assert gate.allowed_count == 0 and gate.blocked_count == 1
+
+    # Revoke is idempotent and keeps the first recorded reason
+    session.revoke(reason="두 번째 이유")
+    assert session.revocation_reason == "사용자 요청 철회"
+
+    no_reason = _base_session()
+    no_reason.revoke()
+    assert no_reason.revoked is True and no_reason.revocation_reason == "USER_REVOKED"
+
+    non_str = _base_session()
+    non_str.revoke(reason=123)  # type: ignore[arg-type]
+    assert non_str.revocation_reason == "USER_REVOKED"
+
+    no_consent_revoked = _base_session(consent_granted=False)
+    no_consent_revoked.revoke("철회")
+    res_no_consent = compare_synthetic_snapshots(no_consent_revoked, snap, snap, now_ts=1010.0)
+    assert res_no_consent["reason"] == "CONSENT_REVOKED"
+
+    # Revocation reason is masked/truncated and never leaks secrets
+    leaky = _base_session()
+    leaky_reason = "연락처 " + "010" + "-" + "1234-5678"
+    leaky.revoke(reason=leaky_reason)
+    assert leaky.revocation_reason is not None and leaky_reason not in leaky.revocation_reason
+    assert "[REDACTED:PHONE]" in leaky.revocation_reason
+
+
+def test_contract_strict_int_required_keys_and_untrusted_flag():
+    valid = {
+        "external_image_sent": False,
+        "image_bytes": None,
+        "cost_krw": 0,
+        "untrusted_ui_text": True,
+        "changed_elements": [],
+        "added_ocr_lines": [],
+        "truncated_elements_count": 0,
+        "truncated_ocr_count": 0,
+    }
+    fitted = _enforce_output_contract(dict(valid))
+    assert fitted.get("status") != "BLOCKED"
+    assert fitted["payload_bytes"] == len(_safe_json_bytes(fitted))
+
+    for bad_cost in (0.0, False, True, 1, -1, "0", None):
+        p = dict(valid)
+        p["cost_krw"] = bad_cost
+        assert _enforce_output_contract(p)["reason"] == "COST_POLICY_VIOLATION", bad_cost
+
+    required_keys = (
+        "image_bytes",
+        "external_image_sent",
+        "cost_krw",
+        "untrusted_ui_text",
+        "changed_elements",
+        "added_ocr_lines",
+        "truncated_elements_count",
+        "truncated_ocr_count",
+    )
+    for key in required_keys:
+        p = dict(valid)
+        del p[key]
+        res = _enforce_output_contract(p)
+        assert res["status"] == "BLOCKED" and res["reason"] == "INVALID_OUTPUT_SCHEMA", key
+
+    for bad_flag in (False, 1, "true", None):
+        p = dict(valid)
+        p["untrusted_ui_text"] = bad_flag
+        assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA", bad_flag
+
+    for key in ("truncated_elements_count", "truncated_ocr_count"):
+        for bad in (True, False, 1.0, "0", -1):
+            p = dict(valid)
+            p[key] = bad
+            assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA", (key, bad)
+
+    for bad_ext in (True, 0, None):
+        p = dict(valid)
+        p["external_image_sent"] = bad_ext
+        assert _enforce_output_contract(p)["reason"] == "EGRESS_POLICY_VIOLATION", bad_ext
+
+    for bad_img in (b"", b"abc", "img"):
+        p = dict(valid)
+        p["image_bytes"] = bad_img
+        assert _enforce_output_contract(p)["reason"] == "IMAGE_EGRESS_BLOCKED"
+
+    p = dict(valid)
+    p["changed_elements"] = {"oops": 1}
+    assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    p = dict(valid)
+    p["added_ocr_lines"] = ["ok", 123]
+    assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    p = dict(valid)
+    p["local_image_bytes"] = None
+    assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    p = dict(valid)
+    p["status"] = "BLOCKED"
+    assert _enforce_output_contract(p)["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    assert _enforce_output_contract(None)["reason"] == "INVALID_INPUT"
+    assert _enforce_output_contract({})["status"] == "BLOCKED"
+
+
+def test_fit_payload_direct_call_missing_keys_and_types_defended():
+    for bad in (
+        {},
+        {"changed_elements": []},
+        {"changed_elements": [], "added_ocr_lines": []},
+        {"changed_elements": [], "added_ocr_lines": [], "truncated_elements_count": True, "truncated_ocr_count": 0},
+        {"changed_elements": "x", "added_ocr_lines": [], "truncated_elements_count": 0, "truncated_ocr_count": 0},
+        {"changed_elements": [], "added_ocr_lines": [], "truncated_elements_count": 0, "truncated_ocr_count": False},
+        None,
+        "not-a-dict",
+    ):
+        out = _fit_payload_within_limit(bad)
+        assert out["status"] == "BLOCKED" and out["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    non_serializable = {
+        "changed_elements": [{"x": object()}],
+        "added_ocr_lines": [],
+        "truncated_elements_count": 0,
+        "truncated_ocr_count": 0,
+    }
+    out = _fit_payload_within_limit(non_serializable)
+    assert out["status"] == "BLOCKED" and out["reason"] == "INVALID_OUTPUT_SCHEMA"
+
+    minimal = _fit_payload_within_limit(
+        {
+            "changed_elements": [],
+            "added_ocr_lines": [],
+            "truncated_elements_count": 0,
+            "truncated_ocr_count": 0,
+        }
+    )
+    assert minimal.get("status") != "BLOCKED"
+    assert "payload_bytes" in minimal and minimal["payload_bytes"] == len(_safe_json_bytes(minimal))
+
+
+def test_default_work_dir_env_whitespace_and_partial_worker_import(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PC_ASSIST_STOP", raising=False)
+    monkeypatch.setenv("AI_LAB_WORK_DIR", "   ")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert _get_default_work_dir() == str(tmp_path / "AiLabWorker")
+
+    stop_dir = tmp_path / "AiLabWorker"
+    stop_dir.mkdir(parents=True, exist_ok=True)
+    (stop_dir / "STOP").write_text("STOP", encoding="utf-8")
+    assert is_stop_active(False, work_dir=None) is True
+    assert is_stop_active(False, work_dir="   ") is True
+
+    # Surrounding whitespace around a real path is stripped
+    monkeypatch.setenv("AI_LAB_WORK_DIR", f"  {tmp_path}  ")
+    assert _get_default_work_dir() == str(tmp_path)
+    monkeypatch.setenv("AI_LAB_WORK_DIR", "   ")
+
+    # Whitespace-only LOCALAPPDATA is ignored (never treated as relative "   /AiLabWorker")
+    monkeypatch.setenv("LOCALAPPDATA", "   ")
+    assert _get_default_work_dir() == str(Path.home() / ".ai-lab-worker")
+
+    # Partial worker.local_worker import failure still honors a valid LOCALAPPDATA
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(observer_poc, "_worker_default_work_dir", None)
+    assert _get_default_work_dir() == str(tmp_path / "AiLabWorker")
+    assert is_stop_active(False, work_dir=None) is True
+
+
+def test_observation_result_immutable_and_no_local_image_bytes():
+    session = _base_session()
+    before = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        "메모",
+        elements=[SyntheticUIElement("e1", "메모", "Edit", "")],
+        local_image_bytes=b"LOCAL_ONLY_SECRET_IMG",
+    )
+    after = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        "메모",
+        elements=[SyntheticUIElement("e1", "메모", "Edit", "변경된 값")],
+        local_image_bytes=b"LOCAL_ONLY_SECRET_IMG_2",
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    assert isinstance(res, MappingProxyType)
+    assert "local_image_bytes" not in res
+    assert set(k for k in res.keys() if "image" in k.lower()) == {"image_bytes", "external_image_sent"}
+    assert res["image_bytes"] is None
+    assert "LOCAL_ONLY_SECRET_IMG" not in str(res)
+
+    with pytest.raises(TypeError):
+        res["status"] = "HACKED"  # type: ignore[index]
+    with pytest.raises((TypeError, AttributeError)):
+        res["changed_elements"].append({})
+    with pytest.raises(TypeError):
+        res["changed_elements"][0]["after"] = "HACKED"
+    assert res["changed_elements"][0]["after"] == "변경된 값"
+
+    blocked = compare_synthetic_snapshots(_base_session(stop_active=True), before, after, now_ts=1010.0)
+    assert blocked["status"] == "BLOCKED"
+    assert isinstance(blocked, MappingProxyType)
+    with pytest.raises(TypeError):
+        blocked["reason"] = "OK"  # type: ignore[index]

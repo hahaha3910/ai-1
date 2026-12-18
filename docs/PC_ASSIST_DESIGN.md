@@ -11,10 +11,11 @@
 사용자가 Windows PC에서 직접 작업(또는 테스트)하는 동안, **사용자가 명시적으로 선택한 단일 창**에 한해 입력 전·후 화면 변화를 **로컬에서** 관찰(Windows UI Automation + 로컬 OCR + 로컬 창 캡처 diff)하고, 비밀/개인정보를 마스킹한 **구조화 텍스트 요약만** 안내하는 기능의 안전 설계 및 합성 화면 PoC.
 
 - **포함 범위**:
-  - 명시적 세션 동의(`consent_granted is True`), 화면 상시 표시 배지(`indicator_visible is True`), 짧은 TTL 만료(`0 < ttl_sec <= 1800`, `now >= created_at_ts + ttl_sec` 만료, 시계 역전 차단), `STOP` 단일 소스 실시간 재확인(`worker.autostart.stop_present` + 환경변수 `PC_ASSIST_STOP` + 세션 플래그)
+  - 명시적 세션 동의(`consent_granted is True`), 화면 상시 표시 배지(`indicator_visible is True`), 명시적 동의 철회(`ObservationSession.revoke(reason=...)` → 즉시 `CONSENT_REVOKED` Fail-Closed 차단), 짧은 TTL 만료(`0 < ttl_sec <= 1800`, `now >= created_at_ts + ttl_sec` 만료, 시계 역전 차단), `STOP` 단일 소스 실시간 재확인(`worker.autostart.stop_present` + 환경변수 `PC_ASSIST_STOP` + 세션 플래그)
   - 사용자 선택 창(`selected_window_id`) 한정 관찰 및 민감 앱/창(공인인증서·비밀번호 관리자·뱅킹·시크릿 모드·주소창 등) 차단, 포커스 상실·오버레이·제목 변경 차단
   - UIA `is_password=True` / `control_type` / `element_id` / `name` 및 `before`/`after` 양방향 비밀 라벨 차단 + 모든 텍스트 경로(Edit 값·OCR·창 제목) 인라인 비밀번호·주민/외국인등록번호·카드(14~16자리)·계좌·전화(휴대/유선/+82)·이메일·토큰(Bearer/JWT/`sk-`/`ghp_`/`github_pat_`/`AKIA`/`ya29`)·OTP 마스킹 (유니코드 NFKC 정규화 및 `\b` 미사용으로 한글 인접 우회 차단)
-  - 전/후 상태 비교(UI 요소 변경, OCR 텍스트 변경, 로컬 픽셀 diff 여부) → 페이로드 상한(`changed_elements <= 30`, `added_ocr_lines <= 40`, 문자열 300자, 전체 `<= 32KB`) 내 경량 JSON/텍스트 안내문 생성 (`untrusted_ui_text=True` 표시로 프롬프트 인젝션 방어)
+  - 전/후 상태 비교(UI 요소 변경, OCR 텍스트 변경, 로컬 픽셀 diff 여부) → 페이로드 상한(`changed_elements <= 30`, `added_ocr_lines <= 40`, 문자열 300자, 전체 `<= 32KB`) 내 경량 JSON/텍스트 안내문 생성 (`untrusted_ui_text=True` 표시로 프롬프트 인젝션 방어). 관찰 결과는 깊은 읽기전용(`MappingProxyType`/tuple)으로 반환하며 `local_image_bytes` 등 내부 이미지 바이트 키를 포함하지 않는다.
+  - **전송 경계 강제(`EgressGate`/`prepare_egress_payload`)**: 외부(AI/시트) 전달 직전마다 ① STOP 재확인 ② 동의 활성·미철회(`CONSENT_REVOKED`) ③ 세션 미만료/TTL·시계 역전 ④ `image_bytes is None`·`external_image_sent is False`·`cost_krw == 0`(엄격 int, `0.0`/bool 차단)·`untrusted_ui_text is True` 강제 ⑤ `json.dumps(..., ensure_ascii=False)` 실제 UTF-8 바이트 `<= 32,768` 검증 ⑥ 허용/차단 카운트·차단 사유·실측 바이트 기록(`EgressGate.stats()`).
 - **제외 범위 (별도 승인 전 금지)**:
   - 실제 PC 화면 캡처·설치·원격 실행·배포·마우스/키보드 조작
   - 스크린샷 이미지 바이트의 외부(시트·Drive·AI API) 전송 (`image_bytes=None`, `external_image_sent=False` 출력 계약 검증)
@@ -32,17 +33,19 @@
 ---
 
 ## 3. 보안·차단 조건 (Fail-Closed)
-다음 조건 중 하나라도 어긋나면 관찰·비교를 즉시 중단하고 `BLOCKED`를 반환한다 (`bool` 엄격 검사 `is True`/`is False` 적용, 관찰 시작 전·반환 직전 `STOP` 2회 재확인):
+다음 조건 중 하나라도 어긋나면 관찰·비교·전송을 즉시 중단하고 `BLOCKED`를 반환한다 (`bool` 엄격 검사 `is True`/`is False` 적용, 관찰 시작 전·반환 직전·전송 직전 `STOP` 재확인):
 1. `stop_active`가 엄격한 `False`가 아니거나, `PC_ASSIST_STOP` 환경변수 또는 `worker.autostart.stop_present(work_dir)`가 활성/오류 상태 → `STOP_ACTIVE`
-2. `consent_granted is not True` → `CONSENT_REQUIRED`
-3. `indicator_visible is not True` → `INDICATOR_REQUIRED`
-4. `ttl_sec`가 `0 < ttl_sec <= 1800` 유한수가 아님 → `INVALID_TTL`
-5. `now_ts < created_at_ts` (시계 역전) → `CLOCK_SKEW_BLOCKED`
-6. `now_ts >= created_at_ts + ttl_sec` (만료 경계 포함) → `SESSION_EXPIRED`
-7. `selected_window_id != target_window_id` 또는 빈 ID → `UNSELECTED_WINDOW` / `INVALID_WINDOW_ID`
-8. 민감 앱/창 차단목록 매칭 → `SENSITIVE_WINDOW_BLOCKED`
-9. 창 제목 변경 / 포커스 상실 / 오버레이 감지 → `WINDOW_STATE_CHANGED` / `UNFOCUSED_WINDOW` / `OVERLAY_DETECTED`
-10. 비정상/`None` 입력 또는 출력 계약/페이로드 상한 위반 → `INVALID_INPUT` / `PAYLOAD_LIMIT_EXCEEDED`
+2. 동의 철회(`revoke()`) 상태 → `CONSENT_REVOKED` (만료·기타 조건보다 우선 적용)
+3. `consent_granted is not True` → `CONSENT_REQUIRED`
+4. `indicator_visible is not True` → `INDICATOR_REQUIRED`
+5. `ttl_sec`가 `0 < ttl_sec <= 1800` 유한수가 아님 → `INVALID_TTL`
+6. `now_ts < created_at_ts` (시계 역전) → `CLOCK_SKEW_BLOCKED`
+7. `now_ts >= created_at_ts + ttl_sec` (만료 경계 포함) → `SESSION_EXPIRED`
+8. `selected_window_id != target_window_id` 또는 빈 ID → `UNSELECTED_WINDOW` / `INVALID_WINDOW_ID`
+9. 민감 앱/창 차단목록 매칭 → `SENSITIVE_WINDOW_BLOCKED`
+10. 창 제목 변경 / 포커스 상실 / 오버레이 감지 → `WINDOW_STATE_CHANGED` / `UNFOCUSED_WINDOW` / `OVERLAY_DETECTED`
+11. 비정상/`None` 입력 또는 출력 계약/페이로드 상한 위반 → `INVALID_INPUT` / `INVALID_OUTPUT_SCHEMA` / `PAYLOAD_LIMIT_EXCEEDED`
+12. 전송 계약 위반 → `EGRESS_POLICY_VIOLATION` / `IMAGE_EGRESS_BLOCKED` / `COST_POLICY_VIOLATION` (필수 키 누락·타입 위반·`untrusted_ui_text is not True`·허용 외 키는 `INVALID_OUTPUT_SCHEMA`)
 
 ---
 
@@ -53,7 +56,15 @@
 
 ---
 
-## 5. 다음 승인 게이트 (실사용 전환 시 필요)
+## 5. 전송 경계(`EgressGate`)와 동의 철회
+- 관찰 결과(`compare_synthetic_snapshots` 반환값)는 깊은 불변 구조(`MappingProxyType` + tuple)이며, 호출자가 필드를 바꾸려 하면 `TypeError`로 막힌다. 내부 이미지 바이트(`local_image_bytes`)는 결과에 포함되지 않는다.
+- 외부(AI/시트) 전달 직전에는 반드시 `EgressGate.prepare(session, payload, now_ts=...)`(또는 `prepare_egress_payload`)를 통과한다. 허용 시 `status="EGRESS_ALLOWED"`, 차단 시 `status="BLOCKED"`와 사유를 반환하며, `EgressGate.stats()`에 `allowed_count`, `blocked_count`, `attempts`, `allowed_bytes_total`, `last_allowed_bytes`, `max_allowed_bytes`, `measured_count`, `last_attempt_bytes`, `max_attempt_bytes`, `block_reasons`를 기록한다.
+- `ObservationSession.revoke(reason=...)`는 되돌릴 수 없으며(멱등), 호출 즉시 같은 세션의 모든 관찰·비교·전송 시도가 `CONSENT_REVOKED`로 차단된다. 사유 문자열은 마스킹·절단 후 보관한다.
+- `_get_default_work_dir()`는 `AI_LAB_WORK_DIR`·`LOCALAPPDATA`의 공백만 있는 값을 무시하고, `worker.local_worker` import가 실패해도 유효한 `LOCALAPPDATA`가 있으면 `%LOCALAPPDATA%\AiLabWorker`를 참조한다. 직렬화는 `json.dumps(..., ensure_ascii=False)` UTF-8 바이트 기준으로 32,768B 상한을 검증한다.
+
+---
+
+## 6. 다음 승인 게이트 (실사용 전환 시 필요)
 1. **피클 2** 성능·지연·메모리·페이로드 상한 가드 검증 PASS (`PKL-PKL2-009` / 후속 확인)
 2. **피클 3** 독립 보안 검증 PASS (`PKL-PKL3-037` 결함 수정 후 재검증)
 3. **원직 님 별도 승인**: 격리 브랜치 실제 PC 읽기전용 테스트(단일 선택 창 UIA+OCR 로컬 실행) 허용 여부 및 `STOP` 정책 확인
