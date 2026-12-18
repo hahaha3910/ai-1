@@ -8,6 +8,7 @@ from lab.pc_assist.observer_poc import (
     ObservationSession,
     SyntheticUIElement,
     SyntheticWindowSnapshot,
+    _enforce_output_contract,
     compare_synthetic_snapshots,
     mask_sensitive_text,
 )
@@ -284,6 +285,47 @@ def test_worst_case_32kb_fit_returns_ok_summary():
     res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
     assert res["status"] == "OK"
     assert res["payload_bytes"] <= MAX_PAYLOAD_BYTES
+
+    # ASCII worst case (30 elements x 300 chars + 40 OCR x 300 chars)
+    before_ascii = SyntheticWindowSnapshot("win-notepad-1", "ASCII WorstCase")
+    after_ascii = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="ASCII WorstCase",
+        elements=[
+            SyntheticUIElement(f"e{i}", f"item{i}", "Edit", "A" * 350)
+            for i in range(30)
+        ],
+        ocr_lines=[f"OCR{i} " + ("B" * 350) for i in range(40)],
+    )
+    res_ascii = compare_synthetic_snapshots(session, before_ascii, after_ascii, now_ts=1010.0)
+    assert res_ascii["status"] == "OK"
+    assert res_ascii["payload_bytes"] <= MAX_PAYLOAD_BYTES
+
+
+def test_p2_prefixed_password_security_card_and_contract_defenses():
+    assert "secVal9" not in mask_sensitive_text("mypassword: secVal9")
+    assert "5678" not in mask_sensitive_text("보안카드 1234 5678")
+
+    # _enforce_output_contract must block missing keys, bool cost_krw=False, and rogue keys
+    assert _enforce_output_contract({})["status"] == "BLOCKED"
+    assert _enforce_output_contract({"external_image_sent": False, "image_bytes": None, "cost_krw": 0})["reason"] == "INVALID_INPUT"
+    assert (
+        _enforce_output_contract(
+            {
+                "external_image_sent": False,
+                "image_bytes": None,
+                "cost_krw": False,
+                "changed_elements": [],
+                "added_ocr_lines": [],
+                "truncated_elements_count": 0,
+                "truncated_ocr_count": 0,
+            }
+        )["reason"]
+        == "COST_POLICY_VIOLATION"
+    )
+    assert (
+        _enforce_output_contract({"rogue": 1})["reason"] == "INVALID_OUTPUT_SCHEMA"
+    )
 
 
 def test_worst_case_payload_capping_guard():

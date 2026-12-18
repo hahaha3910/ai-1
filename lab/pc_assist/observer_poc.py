@@ -15,13 +15,45 @@ try:
 except Exception:  # pragma: no cover - fail-closed fallback if worker module unavailable
     _autostart_stop_present = None
 
+try:
+    from worker.local_worker import default_work_dir as _worker_default_work_dir
+except Exception:  # pragma: no cover
+    _worker_default_work_dir = None
+
 
 MAX_TTL_SEC = 1800
 MAX_CHANGED_ELEMENTS = 30
 MAX_ADDED_OCR_LINES = 40
 MAX_TEXT_FIELD_CHARS = 300
 MAX_PAYLOAD_BYTES = 32768
-DEFAULT_WORK_DIR = os.environ.get("AI_LAB_WORK_DIR") or str(Path.home() / ".ai-lab-worker")
+ALLOWED_OUTPUT_KEYS = frozenset(
+    {
+        "status",
+        "session_id",
+        "window_id",
+        "window_title",
+        "changed_elements",
+        "truncated_elements_count",
+        "added_ocr_lines",
+        "truncated_ocr_count",
+        "pixel_changed",
+        "external_image_sent",
+        "image_bytes",
+        "cost_krw",
+        "elapsed_ms",
+        "untrusted_ui_text",
+        "payload_bytes",
+    }
+)
+
+
+def _get_default_work_dir() -> str:
+    env_dir = os.environ.get("AI_LAB_WORK_DIR")
+    if env_dir:
+        return env_dir
+    if _worker_default_work_dir is not None:
+        return _worker_default_work_dir()
+    return str(Path.home() / ".ai-lab-worker")
 
 # Match secret keywords accurately:
 # - avoid "pin" matching "shipping", "secret" matching "secretary", "암호" matching "암호화"
@@ -57,6 +89,7 @@ BLOCKED_WINDOW_KEYWORDS: tuple[str, ...] = (
     "하나은행",
     "우리은행",
     "농협은행",
+    "농협",
     "nh올원",
     "기업은행",
     "ibk",
@@ -67,14 +100,18 @@ BLOCKED_WINDOW_KEYWORDS: tuple[str, ...] = (
     "카카오뱅크",
     "토스뱅크",
     "카카오페이",
+    "kakaopay",
     "토스페이",
+    "토스송금",
+    "shinhansol",
+    "kbstar",
 )
 
 # Inline secret value pattern:
-# Handles delimiters (: = ：), Korean particles (는/은/이/가/을/를), and English "is"
-# Excludes instructional verbs like "입력하세요/확인하세요" to avoid false positives.
+# Handles delimiters (: = ：), Korean particles (는/은/이/가/을/를), English "is",
+# camelCase/prefixed passwords (mypassword:, myPassword:), and multi-group security card numbers.
 INLINE_SECRET_RE = re.compile(
-    r"((?<![A-Za-z])(?:password|passwd|pwd|passcode|cvc|cvv|secret_?key|secret_?code|(?<![A-Za-z])secret(?![A-Za-z])|pin(?:\s*번호)?|핀\s*번호|비밀\s*번호|비번|패스워드|보안\s*문자|보안\s*카드|암호(?!화))\s*(?:[:：=]\s*|\s+is\s+|\s*[는은이가을를]\s+|\s+))(?!(?:입력|확인|변경|설정|찾기|찾으|재설정|초기화|안내|번호))(?:[^\s,;]+)",
+    r"((?:password|passwd|pwd|passcode|cvc|cvv|secret_?key|secret_?code|(?<![A-Za-z])secret(?![A-Za-z])|(?<![A-Za-z])pin(?:\s*번호)?(?![A-Za-z])|핀\s*번호|비밀\s*번호|비번|패스워드|보안\s*문자|보안\s*카드|암호(?!화))\s*(?:[:：=]\s*|\s+is\s+|\s*[는은이가을를]\s+|\s+))(?!(?:입력|확인|변경|설정|찾기|찾으|재설정|초기화|안내|번호))(?:[^\s,;]+(?:\s+\d{3,4}){0,4})",
     re.IGNORECASE,
 )
 
@@ -180,7 +217,7 @@ def mask_sensitive_text(text: str) -> str:
 def is_stop_active(
     session_stop_active: Any,
     *,
-    work_dir: str | os.PathLike[str] | None = DEFAULT_WORK_DIR,
+    work_dir: str | os.PathLike[str] | None = None,
     stop_checker: Callable[[], bool] | None = None,
 ) -> bool:
     """Fail-closed STOP check from session flag, env var, and worker.autostart.stop_present."""
@@ -200,7 +237,7 @@ def is_stop_active(
         except Exception:
             return True
 
-    check_dir = DEFAULT_WORK_DIR if work_dir is None else work_dir
+    check_dir = _get_default_work_dir() if work_dir is None else work_dir
     if _autostart_stop_present is None:
         return True
     try:
@@ -326,6 +363,7 @@ def _fit_payload_within_limit(payload: dict[str, Any]) -> dict[str, Any]:
     """Trim trailing items if payload exceeds MAX_PAYLOAD_BYTES so WorstCase yields OK summary."""
     changed = payload["changed_elements"]
     ocr = payload["added_ocr_lines"]
+    payload["payload_bytes"] = 99999  # Reserve exact 5-digit key space before trimming
 
     while len(_safe_json_bytes(payload)) > MAX_PAYLOAD_BYTES and (changed or ocr):
         if len(ocr) >= len(changed) and ocr:
@@ -335,21 +373,45 @@ def _fit_payload_within_limit(payload: dict[str, Any]) -> dict[str, Any]:
             changed.pop()
             payload["truncated_elements_count"] += 1
 
-    # Account for payload_bytes key itself accurately
-    payload["payload_bytes"] = 0
-    size_with_field = len(_safe_json_bytes(payload))
-    # Adjust for digit length of size_with_field
-    payload["payload_bytes"] = len(_safe_json_bytes({**payload, "payload_bytes": size_with_field}))
+    # Compute exact byte size including payload_bytes field and re-trim if boundary exceeded
+    for _ in range(3):
+        size_now = len(_safe_json_bytes(payload))
+        payload["payload_bytes"] = size_now
+        actual_size = len(_safe_json_bytes(payload))
+        if actual_size == size_now and actual_size <= MAX_PAYLOAD_BYTES:
+            break
+        if actual_size > MAX_PAYLOAD_BYTES and (changed or ocr):
+            if len(ocr) >= len(changed) and ocr:
+                ocr.pop()
+                payload["truncated_ocr_count"] += 1
+            elif changed:
+                changed.pop()
+                payload["truncated_elements_count"] += 1
+        else:
+            payload["payload_bytes"] = actual_size
     return payload
 
 
 def _enforce_output_contract(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return _blocked_response("INVALID_INPUT")
+    if not set(payload.keys()).issubset(ALLOWED_OUTPUT_KEYS):
+        return _blocked_response("INVALID_OUTPUT_SCHEMA")
     if payload.get("external_image_sent") is not False:
         return _blocked_response("EGRESS_POLICY_VIOLATION")
     if payload.get("image_bytes") is not None:
         return _blocked_response("IMAGE_EGRESS_BLOCKED")
-    if payload.get("cost_krw") != 0:
+    cost = payload.get("cost_krw")
+    if isinstance(cost, bool) or cost != 0:
         return _blocked_response("COST_POLICY_VIOLATION")
+    if not isinstance(payload.get("changed_elements"), list) or not isinstance(
+        payload.get("added_ocr_lines"), list
+    ):
+        return _blocked_response("INVALID_INPUT")
+    if not isinstance(payload.get("truncated_elements_count"), int) or not isinstance(
+        payload.get("truncated_ocr_count"), int
+    ):
+        return _blocked_response("INVALID_INPUT")
     try:
         fitted = _fit_payload_within_limit(payload)
         if len(_safe_json_bytes(fitted)) > MAX_PAYLOAD_BYTES:
@@ -488,7 +550,7 @@ def compare_synthetic_snapshots(
 
     summary_payload: dict[str, Any] = {
         "status": "OK",
-        "session_id": session.session_id,
+        "session_id": _truncate_text(mask_sensitive_text(str(session.session_id)), 120),
         "window_id": _truncate_text(mask_sensitive_text(after.window_id), 120),
         "window_title": _truncate_text(mask_sensitive_text(after.window_title)),
         "changed_elements": changed_elements,
