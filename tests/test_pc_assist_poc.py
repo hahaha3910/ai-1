@@ -749,3 +749,210 @@ def test_observation_result_immutable_and_no_local_image_bytes():
     assert isinstance(blocked, MappingProxyType)
     with pytest.raises(TypeError):
         blocked["reason"] = "OK"  # type: ignore[index]
+
+
+def test_single_window_protocol_selection_title_binding_and_sensitive_rejection(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PC_ASSIST_STOP", raising=False)
+    work_dir = str(tmp_path)
+    title = "업무 메모 - 메모장"
+    snap_ok = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        title,
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "")],
+    )
+    session = _base_session(selected_window_title=title, work_dir=work_dir)
+
+    # 빈 창 ID / 빈·비문자열 제목 바인딩은 거부
+    blank_id = _base_session(selected_window_id="", selected_window_title=title, work_dir=work_dir)
+    assert compare_synthetic_snapshots(blank_id, snap_ok, snap_ok, now_ts=1010.0)["reason"] == "INVALID_WINDOW_ID"
+    for bad_title in ("   ", 123):
+        bad_session = _base_session(selected_window_title=bad_title, work_dir=work_dir)  # type: ignore[arg-type]
+        assert compare_synthetic_snapshots(bad_session, snap_ok, snap_ok, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE"
+
+    # 사용자가 선택하지 않은 다른 창은 거부
+    other = SyntheticWindowSnapshot("win-other", "다른 창")
+    assert compare_synthetic_snapshots(session, other, other, now_ts=1010.0)["reason"] == "UNSELECTED_WINDOW"
+
+    # 민감 창 차단목록(인증서·비밀번호 관리자·뱅킹·시크릿 모드) 거부
+    for sensitive_title in ("공동인증서 암호 입력", "Bitwarden Vault", "신한은행 인터넷뱅킹", "Chrome 시크릿 모드"):
+        sensitive = SyntheticWindowSnapshot("win-notepad-1", sensitive_title)
+        sensitive_session = _base_session(selected_window_title=sensitive_title, work_dir=work_dir)
+        res = compare_synthetic_snapshots(sensitive_session, sensitive, sensitive, now_ts=1010.0)
+        assert res["status"] == "BLOCKED" and res["reason"] == "SENSITIVE_WINDOW_BLOCKED", sensitive_title
+
+    # 선택 시 고정한 창 제목과 다르거나 관찰 중 제목이 바뀌면 WINDOW_STATE_CHANGED
+    bound_mismatch = SyntheticWindowSnapshot("win-notepad-1", "다른 문서")
+    assert compare_synthetic_snapshots(session, bound_mismatch, bound_mismatch, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
+    changed = SyntheticWindowSnapshot("win-notepad-1", title + " *")
+    assert compare_synthetic_snapshots(session, snap_ok, changed, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
+
+    # 정상 관찰은 EgressGate 통과, 창 제목이 바뀐 payload는 EgressGate에서도 차단
+    snap_after = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        title,
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "수정됨")],
+        ocr_lines=["추가 안내"],
+    )
+    result = compare_synthetic_snapshots(session, snap_ok, snap_after, now_ts=1010.0)
+    assert result["status"] == "OK"
+    gate = EgressGate()
+    assert gate.prepare(session, result, now_ts=1011.0)["status"] == "EGRESS_ALLOWED"
+    tampered_title = _to_plain(result)
+    tampered_title["window_title"] = "다른 문서"
+    blocked_title = gate.prepare(session, tampered_title, now_ts=1011.0)
+    assert blocked_title["status"] == "BLOCKED" and blocked_title["reason"] == "WINDOW_STATE_CHANGED"
+
+
+def test_single_window_protocol_workstation_lock_blocks_immediately(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PC_ASSIST_STOP", raising=False)
+    work_dir = str(tmp_path)
+    title = "업무 메모 - 메모장"
+    session = _base_session(selected_window_title=title, work_dir=work_dir)
+    before = SyntheticWindowSnapshot("win-notepad-1", title)
+    after = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        title,
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "값")],
+    )
+    locked_before = SyntheticWindowSnapshot("win-notepad-1", title, is_locked=True)
+    locked_after = SyntheticWindowSnapshot("win-notepad-1", title, is_locked=True)
+
+    res_after = compare_synthetic_snapshots(session, before, locked_after, now_ts=1010.0)
+    res_before = compare_synthetic_snapshots(session, locked_before, after, now_ts=1010.0)
+    assert res_after["status"] == "BLOCKED" and res_after["reason"] == "WORKSTATION_LOCKED"
+    assert res_before["status"] == "BLOCKED" and res_before["reason"] == "WORKSTATION_LOCKED"
+    # 잠금 상태에서는 요약을 만들지 않고 이미지·비용 계약도 그대로 유지된다
+    assert "changed_elements" not in res_after
+    assert res_after["image_bytes"] is None and res_after["external_image_sent"] is False
+
+    # strict bool: 비-bool 값도 fail-closed로 잠금 차단
+    for bad_lock in (1, 0, "false", None):
+        snap = SyntheticWindowSnapshot("win-notepad-1", title, is_locked=bad_lock)  # type: ignore[arg-type]
+        res = compare_synthetic_snapshots(session, before, snap, now_ts=1010.0)
+        assert res["status"] == "BLOCKED" and res["reason"] == "WORKSTATION_LOCKED", bad_lock
+
+
+def test_single_window_readonly_protocol_full_lifecycle(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PC_ASSIST_STOP", raising=False)
+    monkeypatch.setenv("AI_LAB_WORK_DIR", str(tmp_path))
+    work_dir = str(tmp_path)
+    title = "업무 메모 - 메모장"
+    win_id = "win-notepad-1"
+    sample_phone = "010-" + "1234-5678"
+    sample_email = "test@" + "example.com"
+    sample_password = "hunter2!"
+
+    def make_snapshot(**overrides):
+        params = dict(
+            window_id=win_id,
+            window_title=title,
+            elements=[SyntheticUIElement("e1", "내용", "Edit", "")],
+            ocr_lines=[],
+            pixel_hash="pixel-before",
+            local_image_bytes=b"LOCAL_ONLY_PNG_BYTES_1",
+        )
+        params.update(overrides)
+        return SyntheticWindowSnapshot(**params)
+
+    before = make_snapshot()
+    after = make_snapshot(
+        elements=[SyntheticUIElement("e1", "내용", "Edit", f"접수 완료 {sample_phone} {sample_email}")],
+        ocr_lines=["비밀번호: " + sample_password, "추가 안내"],
+        pixel_hash="pixel-after",
+        local_image_bytes=b"LOCAL_ONLY_PNG_BYTES_2",
+    )
+
+    # 1) 사용자 창 선택: 고른 1개 창 ID·제목에만 바인딩, 다른 창은 관찰 불가
+    assert compare_synthetic_snapshots(_base_session(selected_window_title=title, work_dir=work_dir), before, before, now_ts=1010.0)["status"] == "OK"
+    other_window = make_snapshot(window_id="win-other-2", window_title="다른 창")
+    assert compare_synthetic_snapshots(_base_session(selected_window_title=title, work_dir=work_dir), other_window, other_window, now_ts=1010.0)["reason"] == "UNSELECTED_WINDOW"
+
+    # 2) 명시적 동의·상시 표시 배지 없이는 관찰 불가
+    no_consent = _base_session(consent_granted=False, selected_window_title=title, work_dir=work_dir)
+    assert compare_synthetic_snapshots(no_consent, before, after, now_ts=1010.0)["reason"] == "CONSENT_REQUIRED"
+    no_indicator = _base_session(indicator_visible=False, selected_window_title=title, work_dir=work_dir)
+    assert compare_synthetic_snapshots(no_indicator, before, after, now_ts=1010.0)["reason"] == "INDICATOR_REQUIRED"
+
+    # 3) 명시적 동의 세션으로 관찰 허용: 로컬 마스킹 + 원본 이미지 비보관
+    session = _base_session(selected_window_title=title, ttl_sec=300, work_dir=work_dir)
+    result = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert result["status"] == "OK"
+    assert result["window_id"] == win_id and result["window_title"] == title
+    assert result["image_bytes"] is None
+    assert result["external_image_sent"] is False
+    assert result["cost_krw"] == 0
+    assert result["untrusted_ui_text"] is True
+    dumped = str(result)
+    for forbidden in ("LOCAL_ONLY_PNG_BYTES", sample_phone, sample_email, sample_password):
+        assert forbidden not in dumped
+    assert "[REDACTED:PHONE]" in dumped and "[REDACTED:EMAIL]" in dumped and "[REDACTED:PASSWORD]" in dumped
+
+    # 4) EgressGate 통과 시에만 외부 전달 허용 (기본 차단)
+    gate = EgressGate()
+    allowed = gate.prepare(session, result, now_ts=1011.0)
+    assert allowed["status"] == "EGRESS_ALLOWED" and allowed["allowed"] is True
+    assert allowed["payload"]["image_bytes"] is None
+    assert allowed["payload"]["external_image_sent"] is False
+    assert allowed["payload_bytes"] <= MAX_PAYLOAD_BYTES
+    assert gate.allowed_count == 1 and gate.blocked_count == 0
+    bad_image = _to_plain(result)
+    bad_image["image_bytes"] = b"PNG"
+    blocked_image = gate.prepare(session, bad_image, now_ts=1011.0)
+    assert blocked_image["status"] == "BLOCKED" and blocked_image["reason"] == "IMAGE_EGRESS_BLOCKED"
+
+    # 5) 창 전환·제목 변경·포커스 이탈·잠금·오버레이 → 즉시 BLOCKED
+    assert compare_synthetic_snapshots(session, before, other_window, now_ts=1012.0)["reason"] == "WINDOW_MISMATCH"
+    assert compare_synthetic_snapshots(session, other_window, other_window, now_ts=1012.0)["reason"] == "UNSELECTED_WINDOW"
+    assert compare_synthetic_snapshots(session, before, make_snapshot(window_title=title + " *"), now_ts=1012.0)["reason"] == "WINDOW_STATE_CHANGED"
+    assert compare_synthetic_snapshots(session, before, make_snapshot(is_focused=False), now_ts=1012.0)["reason"] == "UNFOCUSED_WINDOW"
+    assert compare_synthetic_snapshots(session, make_snapshot(is_focused=False), after, now_ts=1012.0)["reason"] == "UNFOCUSED_WINDOW"
+    assert compare_synthetic_snapshots(session, before, make_snapshot(is_locked=True), now_ts=1012.0)["reason"] == "WORKSTATION_LOCKED"
+    assert compare_synthetic_snapshots(session, before, make_snapshot(has_overlay=True), now_ts=1012.0)["reason"] == "OVERLAY_DETECTED"
+
+    # 6) TTL 최대 1800초, 만료 경계 자동 차단, 시계 역전 차단
+    too_long = _base_session(selected_window_title=title, ttl_sec=1801, work_dir=work_dir)
+    assert compare_synthetic_snapshots(too_long, before, after, now_ts=1010.0)["reason"] == "INVALID_TTL"
+    expiring = _base_session(selected_window_title=title, ttl_sec=60, work_dir=work_dir)
+    assert compare_synthetic_snapshots(expiring, before, before, now_ts=1059.0)["status"] == "OK"
+    assert compare_synthetic_snapshots(expiring, before, after, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
+    assert gate.prepare(expiring, result, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
+    assert compare_synthetic_snapshots(expiring, before, after, now_ts=999.0)["reason"] == "CLOCK_SKEW_BLOCKED"
+
+    # 7) 명시적 동의 철회 → 즉시 CONSENT_REVOKED (관찰·전송 모두, 되돌릴 수 없음·멱등)
+    session.revoke(reason="사용자 실험 조기 종료")
+    assert session.revoked is True and session.revocation_reason == "사용자 실험 조기 종료"
+    assert compare_synthetic_snapshots(session, before, after, now_ts=1013.0)["reason"] == "CONSENT_REVOKED"
+    denied = gate.prepare(session, result, now_ts=1013.0)
+    assert denied["status"] == "BLOCKED" and denied["reason"] == "CONSENT_REVOKED"
+    session.revoke(reason="두 번째 철회 시도")
+    assert session.revocation_reason == "사용자 실험 조기 종료"
+
+    # 8) 종료·복구: 철회·만료 세션 재사용 불가, STOP 유지, 잔여 임시 파일 0
+    assert list(tmp_path.iterdir()) == []
+    assert compare_synthetic_snapshots(session, before, after, now_ts=2000.0)["reason"] == "CONSENT_REVOKED"
+    assert gate.prepare(session, result, now_ts=2000.0)["reason"] == "CONSENT_REVOKED"
+    default_stop_session = ObservationSession(
+        session_id="sess-stop",
+        selected_window_id=win_id,
+        selected_window_title=title,
+        consent_granted=True,
+        indicator_visible=True,
+        created_at_ts=1000.0,
+        ttl_sec=300,
+        work_dir=work_dir,
+    )
+    assert default_stop_session.stop_active is True
+    assert compare_synthetic_snapshots(default_stop_session, before, after, now_ts=1100.0)["reason"] == "STOP_ACTIVE"
+    (tmp_path / "STOP").write_text("STOP", encoding="utf-8")
+    try:
+        assert compare_synthetic_snapshots(_base_session(selected_window_title=title, work_dir=work_dir), before, after, now_ts=1100.0)["reason"] == "STOP_ACTIVE"
+        assert EgressGate().prepare(_base_session(selected_window_title=title, work_dir=work_dir), result, now_ts=1100.0)["reason"] == "STOP_ACTIVE"
+    finally:
+        (tmp_path / "STOP").unlink()
+    # STOP 파일을 치운 뒤에도 철회·만료 세션은 재사용 불가; 복구는 새 명시적 동의 세션으로만 가능
+    assert compare_synthetic_snapshots(session, before, after, now_ts=1100.0)["reason"] == "CONSENT_REVOKED"
+    assert compare_synthetic_snapshots(expiring, before, after, now_ts=1100.0)["reason"] == "SESSION_EXPIRED"
+    assert list(tmp_path.iterdir()) == []
+    recovered = _base_session(session_id="sess-002", selected_window_title=title, work_dir=work_dir)
+    assert compare_synthetic_snapshots(recovered, before, after, now_ts=1100.0)["status"] == "OK"
+

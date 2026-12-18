@@ -313,6 +313,9 @@ class ObservationSession:
     # Mutable revocation cell inside a frozen dataclass: explicit revoke() flips it once
     # and every later observation/egress attempt fails closed with CONSENT_REVOKED.
     _revocation: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Optional explicit window title bound at selection time (single-window protocol).
+    # When set, any snapshot/egress payload with a different title is BLOCKED.
+    selected_window_title: str | None = None
 
     @property
     def revoked(self) -> bool:
@@ -347,6 +350,9 @@ class ObservationSession:
             return False, "INVALID_WINDOW_ID"
         if not isinstance(target_window_id, str) or not target_window_id.strip():
             return False, "INVALID_WINDOW_ID"
+        if self.selected_window_title is not None:
+            if not isinstance(self.selected_window_title, str) or not self.selected_window_title.strip():
+                return False, "INVALID_WINDOW_TITLE"
 
         if isinstance(self.ttl_sec, bool) or not isinstance(self.ttl_sec, (int, float)):
             return False, "INVALID_TTL"
@@ -390,6 +396,8 @@ class SyntheticWindowSnapshot:
     app_name: str = ""
     is_focused: bool = True
     has_overlay: bool = False
+    # Workstation/screen lock state (strict bool; any non-False value blocks).
+    is_locked: bool = False
     # Synthetic image bytes exist only locally; must NEVER leave the local worker.
     local_image_bytes: bytes | None = None
 
@@ -668,6 +676,10 @@ class EgressGate:
             return self._blocked(reason)
         if payload.get("window_id") != session.selected_window_id:
             return self._blocked("UNSELECTED_WINDOW")
+        if session.selected_window_title is not None:
+            expected_title = _truncate_text(mask_sensitive_text(session.selected_window_title))
+            if payload.get("window_title") != expected_title:
+                return self._blocked("WINDOW_STATE_CHANGED")
         if payload.get("status") != "OK":
             return self._blocked("INVALID_OUTPUT_SCHEMA")
 
@@ -788,8 +800,16 @@ def compare_synthetic_snapshots(
     if before.window_title != after.window_title:
         return _frozen_blocked_response("WINDOW_STATE_CHANGED")
 
+    bound_title = session.selected_window_title
+    if bound_title is not None and (before.window_title != bound_title or after.window_title != bound_title):
+        return _frozen_blocked_response("WINDOW_STATE_CHANGED")
+
     if before.is_focused is not True or after.is_focused is not True:
         return _frozen_blocked_response("UNFOCUSED_WINDOW")
+
+    # Lock screen / workstation lock or any non-bool truthy value blocks immediately.
+    if before.is_locked is not False or after.is_locked is not False:
+        return _frozen_blocked_response("WORKSTATION_LOCKED")
 
     if before.has_overlay is not False or after.has_overlay is not False:
         return _frozen_blocked_response("OVERLAY_DETECTED")

@@ -12,7 +12,7 @@
 
 - **포함 범위**:
   - 명시적 세션 동의(`consent_granted is True`), 화면 상시 표시 배지(`indicator_visible is True`), 명시적 동의 철회(`ObservationSession.revoke(reason=...)` → 즉시 `CONSENT_REVOKED` Fail-Closed 차단), 짧은 TTL 만료(`0 < ttl_sec <= 1800`, `now >= created_at_ts + ttl_sec` 만료, 시계 역전 차단), `STOP` 단일 소스 실시간 재확인(`worker.autostart.stop_present` + 환경변수 `PC_ASSIST_STOP` + 세션 플래그)
-  - 사용자 선택 창(`selected_window_id`) 한정 관찰 및 민감 앱/창(공인인증서·비밀번호 관리자·뱅킹·시크릿 모드·주소창 등) 차단, 포커스 상실·오버레이·제목 변경 차단
+  - 사용자 선택 창(`selected_window_id` + 선택 제목 `selected_window_title`) 한정 관찰 및 민감 앱/창(공인인증서·비밀번호 관리자·뱅킹·시크릿 모드·주소창 등) 차단, 포커스 상실·화면 잠금(`WORKSTATION_LOCKED`)·오버레이·제목 변경 차단. 단일창 실험 전·중·후 절차와 원직 님 승인 체크리스트는 [`PC_ASSIST_SINGLE_WINDOW_PROTOCOL.md`](./PC_ASSIST_SINGLE_WINDOW_PROTOCOL.md)
   - UIA `is_password=True` / `control_type` / `element_id` / `name` 및 `before`/`after` 양방향 비밀 라벨 차단 + 모든 텍스트 경로(Edit 값·OCR·창 제목) 인라인 비밀번호·주민/외국인등록번호·카드(14~16자리)·계좌·전화(휴대/유선/+82)·이메일·토큰(Bearer/JWT/`sk-`/`ghp_`/`github_pat_`/`AKIA`/`ya29`)·OTP 마스킹 (유니코드 NFKC 정규화 및 `\b` 미사용으로 한글 인접 우회 차단)
   - 전/후 상태 비교(UI 요소 변경, OCR 텍스트 변경, 로컬 픽셀 diff 여부) → 페이로드 상한(`changed_elements <= 30`, `added_ocr_lines <= 40`, 문자열 300자, 전체 `<= 32KB`) 내 경량 JSON/텍스트 안내문 생성 (`untrusted_ui_text=True` 표시로 프롬프트 인젝션 방어). 관찰 결과는 깊은 읽기전용(`MappingProxyType`/tuple)으로 반환하며 `local_image_bytes` 등 내부 이미지 바이트 키를 포함하지 않는다.
   - **전송 경계 강제(`EgressGate`/`prepare_egress_payload`)**: 외부(AI/시트) 전달 직전마다 ① STOP 재확인 ② 동의 활성·미철회(`CONSENT_REVOKED`) ③ 세션 미만료/TTL·시계 역전 ④ `image_bytes is None`·`external_image_sent is False`·`cost_krw == 0`(엄격 int, `0.0`/bool 차단)·`untrusted_ui_text is True` 강제 ⑤ `json.dumps(..., ensure_ascii=False)` 실제 UTF-8 바이트 `<= 32,768` 검증 ⑥ 허용/차단 카운트·차단 사유·실측 바이트 기록(`EgressGate.stats()`).
@@ -43,7 +43,7 @@
 7. `now_ts >= created_at_ts + ttl_sec` (만료 경계 포함) → `SESSION_EXPIRED`
 8. `selected_window_id != target_window_id` 또는 빈 ID → `UNSELECTED_WINDOW` / `INVALID_WINDOW_ID`
 9. 민감 앱/창 차단목록 매칭 → `SENSITIVE_WINDOW_BLOCKED`
-10. 창 제목 변경 / 포커스 상실 / 오버레이 감지 → `WINDOW_STATE_CHANGED` / `UNFOCUSED_WINDOW` / `OVERLAY_DETECTED`
+10. 창 제목 변경 / 포커스 상실 / 화면 잠금 / 오버레이 감지 → `WINDOW_STATE_CHANGED` / `UNFOCUSED_WINDOW` / `WORKSTATION_LOCKED` / `OVERLAY_DETECTED`
 11. 비정상/`None` 입력 또는 출력 계약/페이로드 상한 위반 → `INVALID_INPUT` / `INVALID_OUTPUT_SCHEMA` / `PAYLOAD_LIMIT_EXCEEDED`
 12. 전송 계약 위반 → `EGRESS_POLICY_VIOLATION` / `IMAGE_EGRESS_BLOCKED` / `COST_POLICY_VIOLATION` (필수 키 누락·타입 위반·`untrusted_ui_text is not True`·허용 외 키는 `INVALID_OUTPUT_SCHEMA`)
 
@@ -67,4 +67,4 @@
 ## 6. 다음 승인 게이트 (실사용 전환 시 필요)
 1. **피클 2** 성능·지연·메모리·페이로드 상한 가드 검증 PASS (`PKL-PKL2-009` / 후속 확인)
 2. **피클 3** 독립 보안 검증 PASS (`PKL-PKL3-037` 결함 수정 후 재검증)
-3. **원직 님 별도 승인**: 격리 브랜치 실제 PC 읽기전용 테스트(단일 선택 창 UIA+OCR 로컬 실행) 허용 여부 및 `STOP` 정책 확인
+3. **원직 님 별도 승인**: 격리 브랜치 실제 PC 읽기전용 테스트(단일 선택 창 UIA+OCR 로컬 실행) 허용 여부 및 `STOP` 정책 확인 — 승인 전 확인표는 [`PC_ASSIST_SINGLE_WINDOW_PROTOCOL.md`](./PC_ASSIST_SINGLE_WINDOW_PROTOCOL.md) §10
