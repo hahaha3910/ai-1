@@ -210,6 +210,82 @@ def test_p0_1_plaintext_and_ocr_passwords_and_no_pin_overmasking():
     assert ship_change["after"] == "Busan Gijang"
 
 
+def test_p1_particles_english_is_and_no_false_positive_words():
+    # P1-1: Korean particles (는/가/를) & English "is" must mask actual secret value
+    cases = [
+        ("비밀번호는 abc12345", "abc12345", "[REDACTED:PASSWORD]"),
+        ("비밀번호가 hunter2!", "hunter2!", "[REDACTED:PASSWORD]"),
+        ("password is myPass99", "myPass99", "[REDACTED:PASSWORD]"),
+        ("비번은 pass001", "pass001", "[REDACTED:PASSWORD]"),
+        ("인증번호는 530105", "530105", "[REDACTED:OTP]"),
+    ]
+    for raw, secret, tag in cases:
+        masked = mask_sensitive_text(raw)
+        assert secret not in masked, f"Secret leaked in: {masked}"
+        assert tag in masked, f"Expected {tag} in: {masked}"
+
+    # Avoid false positives on ordinary words / instructional text
+    assert "Secretary" in mask_sensitive_text("Secretary Kim")
+    assert "암호화" in mask_sensitive_text("데이터 암호화 완료")
+    assert "입력하세요" in mask_sensitive_text("비밀번호를 입력하세요")
+
+
+def test_p1_p2_financial_windows_env_stop_zerowidth_and_robustness(monkeypatch):
+    # P1-2: Financial/certificate windows (including no-space Korean banking)
+    for title in ("금융인증서 비밀번호 입력", "국민은행 인터넷뱅킹", "신한은행 이체"):
+        snap = SyntheticWindowSnapshot("win-notepad-1", title)
+        res = compare_synthetic_snapshots(_base_session(), snap, snap, now_ts=1010.0)
+        assert res["status"] == "BLOCKED" and res["reason"] == "SENSITIVE_WINDOW_BLOCKED"
+
+    # P2: PC_ASSIST_STOP unknown non-empty values must fail-closed
+    monkeypatch.setenv("PC_ASSIST_STOP", "STOP_NOW")
+    snap_ok = SyntheticWindowSnapshot("win-notepad-1", "일반 메모")
+    assert compare_synthetic_snapshots(_base_session(), snap_ok, snap_ok, now_ts=1010.0)["reason"] == "STOP_ACTIVE"
+    monkeypatch.setenv("PC_ASSIST_STOP", "0")
+
+    # P2: Zero-width / soft-hyphen bypass & 1588 / JSESSIONID / glpat-
+    zw_phone = "010\u200b-\u00ad1234-5678"
+    assert "1234" not in mask_sensitive_text(zw_phone)
+    assert "[REDACTED:PHONE]" in mask_sensitive_text("고객센터 1588-1234")
+    assert "ABCXYZ123" not in mask_sensitive_text("Cookie: JSESSIONID=ABCXYZ123; path=/")
+    assert "glpat-" not in mask_sensitive_text("glpat-1234567890abcdef")
+
+    # P2: Non-bool has_overlay / is_password / None lists / lone surrogate -> BLOCKED (no crash)
+    bad_overlay = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", has_overlay=1)  # type: ignore[arg-type]
+    assert compare_synthetic_snapshots(_base_session(), snap_ok, bad_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
+
+    bad_pw_elem = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        "일반 메모",
+        elements=[SyntheticUIElement("e1", "메모", "Edit", "topSecretVal", is_password="true")],  # type: ignore[arg-type]
+    )
+    res_pw = compare_synthetic_snapshots(_base_session(), snap_ok, bad_pw_elem, now_ts=1010.0)
+    assert res_pw["status"] == "OK" and "topSecretVal" not in str(res_pw)
+
+    bad_list = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", elements=None)  # type: ignore[arg-type]
+    assert compare_synthetic_snapshots(_base_session(), snap_ok, bad_list, now_ts=1010.0)["reason"] == "INVALID_INPUT"
+
+    surrogate = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", ocr_lines=["bad\ud800text"])
+    assert compare_synthetic_snapshots(_base_session(), snap_ok, surrogate, now_ts=1010.0)["reason"] == "INVALID_INPUT"
+
+
+def test_worst_case_32kb_fit_returns_ok_summary():
+    session = _base_session()
+    before = SyntheticWindowSnapshot("win-notepad-1", "대량 테스트")
+    after = SyntheticWindowSnapshot(
+        window_id="win-notepad-1",
+        window_title="대량 테스트",
+        elements=[
+            SyntheticUIElement(f"e{i}", f"항목{i}", "Edit", "가" * 500)
+            for i in range(40)
+        ],
+        ocr_lines=[f"한글OCR줄{i} " + ("나" * 500) for i in range(50)],
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    assert res["payload_bytes"] <= MAX_PAYLOAD_BYTES
+
+
 def test_worst_case_payload_capping_guard():
     session = _base_session()
     before = SyntheticWindowSnapshot("win-notepad-1", "대량 테스트")

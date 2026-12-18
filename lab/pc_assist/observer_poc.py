@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Callable
@@ -20,45 +21,64 @@ MAX_CHANGED_ELEMENTS = 30
 MAX_ADDED_OCR_LINES = 40
 MAX_TEXT_FIELD_CHARS = 300
 MAX_PAYLOAD_BYTES = 32768
+DEFAULT_WORK_DIR = os.environ.get("AI_LAB_WORK_DIR") or str(Path.home() / ".ai-lab-worker")
 
-# Match secret keywords without matching substrings inside unrelated words (e.g. "shipping" vs "pin")
+# Match secret keywords accurately:
+# - avoid "pin" matching "shipping", "secret" matching "secretary", "암호" matching "암호화"
 SECRET_KEYWORD_RE = re.compile(
-    r"(?:password|passwd|pwd|passcode|secret|cvc|cvv|비밀\s*번호|패스워드|보안\s*문자|암호|(?<![a-z])pin(?:\s*번호)?(?![a-z]))",
+    r"(?:password|passwd|pwd|passcode|cvc|cvv|secret_?key|secret_?code|(?<![a-z])secret(?![a-z])|비밀\s*번호|비번|패스워드|보안\s*문자|보안\s*카드|이체\s*비밀\s*번호|결제\s*비밀\s*번호|거래\s*비밀\s*번호|핀\s*번호|(?<![a-z])pin(?:\s*번호)?(?![a-z])|암호(?!화))",
     re.IGNORECASE,
 )
 
 BLOCKED_WINDOW_KEYWORDS: tuple[str, ...] = (
     "공인인증서",
     "공동인증서",
+    "금융인증서",
     "금융결제원",
-    "인증서 암호",
+    "인증서암호",
     "1password",
     "bitwarden",
     "keepass",
     "lastpass",
-    "비밀번호 관리자",
-    "password manager",
+    "비밀번호관리자",
+    "passwordmanager",
     "inprivate",
     "incognito",
-    "시크릿 모드",
+    "시크릿모드",
     "주소창",
-    "address bar",
-    "인터넷 뱅킹",
-    "모바일 뱅킹",
+    "addressbar",
+    "인터넷뱅킹",
+    "스마트뱅킹",
+    "모바일뱅킹",
+    "국민은행",
+    "kb스타뱅킹",
+    "신한은행",
+    "신한sol",
+    "하나은행",
+    "우리은행",
+    "농협은행",
+    "nh올원",
+    "기업은행",
+    "ibk",
     "키움증권",
     "영웅문",
+    "삼성증권",
+    "미래에셋",
     "카카오뱅크",
     "토스뱅크",
+    "카카오페이",
+    "토스페이",
 )
 
-# Inline secret value pattern (catches plain Edit controls, OCR lines, and window titles)
+# Inline secret value pattern:
+# Handles delimiters (: = ：), Korean particles (는/은/이/가/을/를), and English "is"
+# Excludes instructional verbs like "입력하세요/확인하세요" to avoid false positives.
 INLINE_SECRET_RE = re.compile(
-    r"((?<![A-Za-z])(?:password|passwd|pwd|passcode|secret|cvc|cvv|pin(?:\s*번호)?|비밀\s*번호|패스워드|보안\s*문자|암호)\s*[:：=]?\s*)([^\s,;]+)",
+    r"((?<![A-Za-z])(?:password|passwd|pwd|passcode|cvc|cvv|secret_?key|secret_?code|(?<![A-Za-z])secret(?![A-Za-z])|pin(?:\s*번호)?|핀\s*번호|비밀\s*번호|비번|패스워드|보안\s*문자|보안\s*카드|암호(?!화))\s*(?:[:：=]\s*|\s+is\s+|\s*[는은이가을를]\s+|\s+))(?!(?:입력|확인|변경|설정|찾기|찾으|재설정|초기화|안내|번호))(?:[^\s,;]+)",
     re.IGNORECASE,
 )
 
-# Note: Do NOT use \b because Python regex treats Hangul characters as \w,
-# allowing "주민번호는040325-3123456입니다" to bypass \b boundaries.
+# Note: Do NOT use \b because Python regex treats Hangul characters as \w.
 MASK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Inline password / security code / CVC / PIN values in OCR, Edit values, or titles
     (INLINE_SECRET_RE, r"\1[REDACTED:PASSWORD]"),
@@ -69,25 +89,25 @@ MASK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED:RRN]",
     ),
-    # Payment cards: 14-16 digits (4-4-4-4, 4-6-5, 4-6-4, or contiguous 14-16 digits)
+    # Payment cards: 14-16 digits (4-4-4-4, 4-6-5, 4-6-4, or contiguous 14-16 digits; hyphen/space/dot)
     (
         re.compile(
-            r"(?<!\d)(?:\d{4}[-\s]+\d{4}[-\s]+\d{4}[-\s]+\d{2,4}|\d{4}[-\s]+\d{6}[-\s]+\d{4,5}|\d{14,16})(?!\d)"
+            r"(?<!\d)(?:\d{4}[-\s.]+\d{4}[-\s.]+\d{4}[-\s.]+\d{2,4}|\d{4}[-\s.]+\d{6}[-\s.]+\d{4,5}|\d{14,16})(?!\d)"
         ),
         "[REDACTED:CARD]",
     ),
     # Bank account numbers in account context (10-14 digits with optional hyphens/spaces)
     (
         re.compile(
-            r"(계좌(?:번호)?\s*[:：=]?\s*)(?:\d[-\s]?){9,14}\d(?!\d)",
+            r"((?:계좌(?:번호)?|account(?:\s*number)?)\s*(?:[:：=]|는|은|이|가|is)?\s*)(?:\d[-\s]?){9,14}\d(?!\d)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED:ACCOUNT]",
     ),
-    # Phone numbers: mobile (01x), landline (02, 0xx), 070/080, +82 international, dot/space/hyphen separators
+    # Phone numbers: mobile (01x), landline (02, 0xx), 070/080, 050x, +82, and 15xx/16xx/18xx service numbers
     (
         re.compile(
-            r"(?<!\d)(?:\+82[-\s.]?(?:0?1[016789]|0?2|0?[3-6][1-5]|0?70)|01[016789]|02|0[3-6][1-5]|070|080)[-\s.]?\d{3,4}[-\s.]?\d{4}(?!\d)"
+            r"(?<!\d)(?:(?:\+82[-\s.]?(?:0?1[016789]|0?2|0?[3-6][1-5]|0?70)|01[016789]|02|0[3-6][1-5]|070|080|050\d)[-\s.]?\d{3,4}[-\s.]?\d{4}|(?:15|16|18)\d{2}[-\s.]?\d{4})(?!\d)"
         ),
         "[REDACTED:PHONE]",
     ),
@@ -98,29 +118,37 @@ MASK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED:EMAIL]",
     ),
-    # Bearer / JWT / API keys / cloud & GitHub tokens
+    # Bearer / Basic auth headers and key=value session/token secrets
     (
-        re.compile(r"(?<![A-Za-z])Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
-        "Bearer [REDACTED:TOKEN]",
+        re.compile(r"((?<![A-Za-z])(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+        r"\1[REDACTED:TOKEN]",
     ),
     (
         re.compile(
-            r"(?<![A-Za-z0-9_-])(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|ya29\.[0-9A-Za-z_-]{10,}|AIza[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]{8,})(?![A-Za-z0-9_-])"
+            r"((?<![A-Za-z0-9_])(?:JSESSIONID|access_token|refresh_token|id_token|session_id|api_key|apikey)\s*[:=]\s*)[^\s;,&]+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:TOKEN]",
+    ),
+    # JWT / API keys / cloud & GitHub/GitLab/Stripe/SendGrid tokens
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{10,}|gh[ps]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[0-9A-Za-z_-]{10,}|AIza[0-9A-Za-z_-]{10,}|SG\.[A-Za-z0-9_.-]{10,}|xox[baprs]-[A-Za-z0-9-]{8,})(?![A-Za-z0-9_-])"
         ),
         "[REDACTED:TOKEN]",
     ),
-    # OTP / verification codes (4-8 digits with optional spaces/hyphens; masks all digits cleanly)
+    # OTP / verification codes (4-8 digits with delimiters, particles, or English "is")
     (
         re.compile(
-            r"((?:인증\s*번호|인증\s*코드|보안\s*코드|OTP|verification\s*code|auth\s*code)\s*[:：=]?\s*)(?<!\d)(?:\d[ -]?){4,8}(?!\d)",
+            r"((?:인증\s*번호|인증\s*코드|보안\s*코드|OTP|verification\s*code|auth\s*code)\s*(?:[:：=]|는|은|이|가|is)?\s*)(?<!\d)(?:\d[ -]?){4,8}(?!\d)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED:OTP]",
     ),
-    # Fallback: if an OTP keyword is followed by 9+ digits, redact the entire digit sequence so no trailing digits remain
+    # Fallback: if an OTP keyword is followed by 9+ digits, redact the entire digit sequence
     (
         re.compile(
-            r"((?:인증\s*번호|인증\s*코드|보안\s*코드|OTP|verification\s*code|auth\s*code)\s*[:：=]?\s*)\d[\d -]{7,}\d",
+            r"((?:인증\s*번호|인증\s*코드|보안\s*코드|OTP|verification\s*code|auth\s*code)\s*(?:[:：=]|는|은|이|가|is)?\s*)\d[\d -]{7,}\d",
             re.IGNORECASE,
         ),
         r"\1[REDACTED:OTP]",
@@ -129,9 +157,14 @@ MASK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 
 def _normalize_for_masking(text: str) -> str:
-    # Convert full-width digits/ASCII/punctuation (e.g., ０-９, －, ＠) to ASCII via NFKC,
-    # and normalize en-dash / em-dash / minus sign to standard hyphen.
-    normalized = unicodedata.normalize("NFKC", text)
+    # Strip Unicode Cf (zero-width spaces, soft-hyphens, BOM) & control chars (except \n/\t)
+    cleaned = "".join(
+        ch
+        for ch in text
+        if unicodedata.category(ch) != "Cf"
+        and (ch in "\n\t" or unicodedata.category(ch)[0] != "C")
+    )
+    normalized = unicodedata.normalize("NFKC", cleaned)
     return normalized.replace("–", "-").replace("—", "-").replace("−", "-")
 
 
@@ -147,16 +180,18 @@ def mask_sensitive_text(text: str) -> str:
 def is_stop_active(
     session_stop_active: Any,
     *,
-    work_dir: str | os.PathLike[str] | None = None,
+    work_dir: str | os.PathLike[str] | None = DEFAULT_WORK_DIR,
     stop_checker: Callable[[], bool] | None = None,
 ) -> bool:
     """Fail-closed STOP check from session flag, env var, and worker.autostart.stop_present."""
     if not isinstance(session_stop_active, bool) or session_stop_active is not False:
         return True
 
-    env_val = os.environ.get("PC_ASSIST_STOP", "")
-    if env_val.strip().lower() in {"1", "true", "yes", "on", "stop"}:
-        return True
+    if "PC_ASSIST_STOP" in os.environ:
+        env_val = os.environ["PC_ASSIST_STOP"].strip().lower()
+        # Only explicit release values allow continuing; any other non-empty/unknown value stops!
+        if env_val and env_val not in {"0", "false", "no", "off"}:
+            return True
 
     if stop_checker is not None:
         try:
@@ -165,21 +200,22 @@ def is_stop_active(
         except Exception:
             return True
 
-    if work_dir is not None:
-        if _autostart_stop_present is None:
+    check_dir = DEFAULT_WORK_DIR if work_dir is None else work_dir
+    if _autostart_stop_present is None:
+        return True
+    try:
+        if _autostart_stop_present(check_dir) is not False:
             return True
-        try:
-            if _autostart_stop_present(work_dir) is not False:
-                return True
-        except Exception:
-            return True
+    except Exception:
+        return True
 
     return False
 
 
 def _is_sensitive_window(title: str, app_name: str = "") -> bool:
-    combined = _normalize_for_masking(f"{title} {app_name}").lower()
-    return any(keyword in combined for keyword in BLOCKED_WINDOW_KEYWORDS)
+    norm = _normalize_for_masking(f"{title} {app_name}").lower()
+    compact = re.sub(r"\s+", "", norm)
+    return any(keyword in compact or keyword in norm for keyword in BLOCKED_WINDOW_KEYWORDS)
 
 
 @dataclass(frozen=True)
@@ -206,7 +242,6 @@ class ObservationSession:
         if not isinstance(target_window_id, str) or not target_window_id.strip():
             return False, "INVALID_WINDOW_ID"
 
-        # Validate timestamps & TTL strictly (reject bool, NaN, inf, <=0, > MAX_TTL_SEC, clock skew)
         if isinstance(self.ttl_sec, bool) or not isinstance(self.ttl_sec, (int, float)):
             return False, "INVALID_TTL"
         if not math.isfinite(self.ttl_sec) or self.ttl_sec <= 0 or self.ttl_sec > MAX_TTL_SEC:
@@ -254,7 +289,8 @@ class SyntheticWindowSnapshot:
 
 
 def _is_secret_element(elem: SyntheticUIElement) -> bool:
-    if elem.is_password is True:
+    # Strict bool: non-False (e.g. True, 1, "true") is treated as secret (fail-closed)
+    if elem.is_password is not False:
         return True
     combined_meta = _normalize_for_masking(f"{elem.name} {elem.control_type} {elem.element_id}")
     return bool(SECRET_KEYWORD_RE.search(combined_meta))
@@ -282,6 +318,31 @@ def _blocked_response(reason: str) -> dict[str, Any]:
     }
 
 
+def _safe_json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _fit_payload_within_limit(payload: dict[str, Any]) -> dict[str, Any]:
+    """Trim trailing items if payload exceeds MAX_PAYLOAD_BYTES so WorstCase yields OK summary."""
+    changed = payload["changed_elements"]
+    ocr = payload["added_ocr_lines"]
+
+    while len(_safe_json_bytes(payload)) > MAX_PAYLOAD_BYTES and (changed or ocr):
+        if len(ocr) >= len(changed) and ocr:
+            ocr.pop()
+            payload["truncated_ocr_count"] += 1
+        elif changed:
+            changed.pop()
+            payload["truncated_elements_count"] += 1
+
+    # Account for payload_bytes key itself accurately
+    payload["payload_bytes"] = 0
+    size_with_field = len(_safe_json_bytes(payload))
+    # Adjust for digit length of size_with_field
+    payload["payload_bytes"] = len(_safe_json_bytes({**payload, "payload_bytes": size_with_field}))
+    return payload
+
+
 def _enforce_output_contract(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("external_image_sent") is not False:
         return _blocked_response("EGRESS_POLICY_VIOLATION")
@@ -289,11 +350,31 @@ def _enforce_output_contract(payload: dict[str, Any]) -> dict[str, Any]:
         return _blocked_response("IMAGE_EGRESS_BLOCKED")
     if payload.get("cost_krw") != 0:
         return _blocked_response("COST_POLICY_VIOLATION")
-    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    if len(encoded) > MAX_PAYLOAD_BYTES:
-        return _blocked_response("PAYLOAD_LIMIT_EXCEEDED")
-    payload["payload_bytes"] = len(encoded)
-    return payload
+    try:
+        fitted = _fit_payload_within_limit(payload)
+        if len(_safe_json_bytes(fitted)) > MAX_PAYLOAD_BYTES:
+            return _blocked_response("PAYLOAD_LIMIT_EXCEEDED")
+        return fitted
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return _blocked_response("INVALID_INPUT")
+
+
+def _validate_snapshot_types(snap: SyntheticWindowSnapshot) -> bool:
+    if not isinstance(snap.window_id, str) or not isinstance(snap.window_title, str):
+        return False
+    if not isinstance(snap.app_name, str) or not isinstance(snap.pixel_hash, str):
+        return False
+    if not isinstance(snap.elements, (list, tuple)) or not isinstance(snap.ocr_lines, (list, tuple)):
+        return False
+    for elem in snap.elements:
+        if not isinstance(elem, SyntheticUIElement):
+            return False
+        if not all(isinstance(x, str) for x in (elem.element_id, elem.name, elem.control_type, elem.value)):
+            return False
+    for line in snap.ocr_lines:
+        if not isinstance(line, str):
+            return False
+    return True
 
 
 def compare_synthetic_snapshots(
@@ -311,6 +392,9 @@ def compare_synthetic_snapshots(
     ):
         return _blocked_response("INVALID_INPUT")
 
+    if not _validate_snapshot_types(before) or not _validate_snapshot_types(after):
+        return _blocked_response("INVALID_INPUT")
+
     if before.window_id != after.window_id:
         return _blocked_response("WINDOW_MISMATCH")
 
@@ -326,13 +410,24 @@ def compare_synthetic_snapshots(
     if before.window_title != after.window_title:
         return _blocked_response("WINDOW_STATE_CHANGED")
 
-    if after.is_focused is not True:
+    if before.is_focused is not True or after.is_focused is not True:
         return _blocked_response("UNFOCUSED_WINDOW")
 
-    if after.has_overlay is True:
+    if before.has_overlay is not False or after.has_overlay is not False:
         return _blocked_response("OVERLAY_DETECTED")
 
-    # If an element is marked secret in EITHER before or after, treat both as secret
+    # Reject lone surrogates or unencodable strings early as INVALID_INPUT
+    try:
+        for text in (after.window_id, after.window_title, *(l for l in before.ocr_lines), *(l for l in after.ocr_lines)):
+            text.encode("utf-8")
+        for e in (*before.elements, *after.elements):
+            e.element_id.encode("utf-8")
+            e.name.encode("utf-8")
+            e.control_type.encode("utf-8")
+            e.value.encode("utf-8")
+    except UnicodeEncodeError:
+        return _blocked_response("INVALID_INPUT")
+
     secret_ids = {
         e.element_id for e in before.elements if _is_secret_element(e)
     } | {
@@ -372,12 +467,12 @@ def compare_synthetic_snapshots(
     before_ocr = {
         _truncate_text(mask_sensitive_text(line.strip()))
         for line in before.ocr_lines
-        if isinstance(line, str) and line.strip()
+        if line.strip()
     }
     after_ocr_list = [
         _truncate_text(mask_sensitive_text(line.strip()))
         for line in after.ocr_lines
-        if isinstance(line, str) and line.strip()
+        if line.strip()
     ]
     all_added_ocr = [line for line in after_ocr_list if line not in before_ocr]
     truncated_ocr_count = max(0, len(all_added_ocr) - MAX_ADDED_OCR_LINES)
@@ -394,7 +489,7 @@ def compare_synthetic_snapshots(
     summary_payload: dict[str, Any] = {
         "status": "OK",
         "session_id": session.session_id,
-        "window_id": after.window_id,
+        "window_id": _truncate_text(mask_sensitive_text(after.window_id), 120),
         "window_title": _truncate_text(mask_sensitive_text(after.window_title)),
         "changed_elements": changed_elements,
         "truncated_elements_count": truncated_elements_count,
