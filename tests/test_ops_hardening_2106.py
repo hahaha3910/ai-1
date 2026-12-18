@@ -1,0 +1,850 @@
+"""PKL1-RP-OPS-001 / GPT-LAB-1218-21-06 ③ ops-hardening tests.
+
+Synthetic only: temporary folders, FakeClock, in-memory backends and invented
+values.  No network, no real sheet, no real alert delivery (실발송 0건).
+Covers the four gaps left after PKL1-RP-P0-04:
+
+1. STOP restart persistence + fail-closed on damaged/unreadable/permission errors
+   (temp-dir fallback marker was write-only; ``Path.exists()`` swallowed errors).
+2. Usage ledger monotonic non-decreasing across corruption / concurrent writes /
+   old-snapshot restores (all counters witnessed, clamp persisted, alert event).
+3. Sheets transport read 429 retry wiring + ``coalesced_reads`` / ``429_retries``
+   / ``dedup_skipped_writes`` metrics aliases.
+4. Standard alert event schema + in-memory outbox (dedup / ACK / retry / flood
+   caps / consent status) aligned with VOOY1-RP-005-FIELDS, VOOY1-RP-PKLVOOY002,
+   PKL3-RP-008 and MUSE1-RP-025.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from lab import alert_events
+from lab import stop_state
+from lab.budget_state import witness_regressions, read_high_water
+from lab.orchestrator import BudgetError, BudgetGuard, Orchestrator, _BudgetStateLock  # noqa: F401
+from lab.queue_server import QueueError, QueueStore
+from lab.sheets_bridge import MemorySheetsBackend, RateLimitError
+from lab.sheets_transport import RetryPolicy, SheetsTransport, WriteQueue
+from tests.support import FakeClock
+from worker import autostart, backup
+
+KST = alert_events.KST
+RANGE_A = "MESSAGES!A1:C3"
+
+
+def kst_epoch(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
+    return datetime(year, month, day, hour, minute, tzinfo=KST).timestamp()
+
+
+def counter_payload(*, date: str, total: int = 0, blocked: int = 0, paid: int = 0, agents: dict | None = None) -> dict:
+    return {
+        "date": date,
+        "total_calls": total,
+        "calls_by_agent": dict(agents or {}),
+        "blocked_calls": blocked,
+        "paid_api_blocked": paid,
+        "cost_krw": 0.0,
+    }
+
+
+def witness_payload(*, date: str, total: int = 0, blocked: int = 0, paid: int = 0, agents: dict | None = None, schema: int = 2) -> dict:
+    return {
+        "schema": schema,
+        "date": date,
+        "total_calls": total,
+        "blocked_calls": blocked,
+        "paid_api_blocked": paid,
+        "calls_by_agent": dict(agents or {}),
+        "updated_at": "2026-12-18T00:00:00+00:00",
+    }
+
+
+def seeded_tabs() -> dict:
+    return {
+        "MESSAGES": [["msg_id", "sender", "content"], ["MSG-1", "pickle-1", "hello"]],
+        "CONFIG": [["STOP"], ["FALSE"]],
+    }
+
+
+class TempDirCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.state = self.dir / "state"
+        self.state.mkdir()
+
+
+# ---------------------------------------------------------------------------
+# 1. STOP restart persistence / fail-closed
+# ---------------------------------------------------------------------------
+class StopStateHardeningTests(TempDirCase):
+    def _remove_fallback(self) -> None:
+        for path in (stop_state.stop_fallback_path(self.state),):
+            if path.exists():
+                path.unlink()
+
+    def test_corrupt_or_odd_stop_entry_still_means_stop(self):
+        stop_path = self.state / "STOP"
+        stop_path.write_text("{broken json", encoding="utf-8")
+        status = stop_state.stop_status(self.state)
+        self.assertTrue(status["stop"])
+        self.assertTrue(status["present"])
+        self.assertIn("broken", status["detail"])  # damaged content is still evidence, never "no STOP"
+        # a directory named STOP / a dangling symlink is still a marker (no fail-open)
+        stop_path.unlink()
+        stop_path.mkdir()
+        self.assertTrue(stop_state.stop_present(self.state))
+        stop_path.rmdir()
+        if hasattr(os, "symlink"):
+            os.symlink(str(self.state / "missing-target"), str(stop_path))
+            self.assertTrue(stop_state.stop_present(self.state))
+            stop_path.unlink()
+
+    def test_stat_permission_error_is_fail_closed_stop(self):
+        real_lstat = os.lstat
+
+        def flaky_lstat(path, *args, **kwargs):
+            if Path(path).name == "STOP":
+                raise PermissionError("ACL denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("lab.stop_state.os.lstat", side_effect=flaky_lstat):
+            status = stop_state.stop_status(self.state)
+            self.assertTrue(status["stop"])
+            self.assertTrue(status["unreadable"])
+            self.assertIn("stop_stat_failed", status["reason"])
+            self.assertTrue(stop_state.stop_present(self.state))
+            self.assertTrue(autostart.stop_present(self.state))
+            store = QueueStore(self.state, clock=lambda: 1000.0)
+            self.assertTrue(store.stop_requested())
+
+    def test_autostart_and_supervisor_honour_stat_failure(self):
+        work = self.dir / "work"
+        work.mkdir()
+        real_lstat = os.lstat
+
+        def flaky_lstat(path, *args, **kwargs):
+            if Path(path).name == "STOP":
+                raise PermissionError("ACL denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("lab.stop_state.os.lstat", side_effect=flaky_lstat):
+            called = []
+            sup = autostart.Supervisor(work, work / "config.json", spawn=lambda: called.append(1) or 0, sleep=lambda s: None)
+            result = sup.run()
+        self.assertEqual(result["action"], "stopped")
+        self.assertEqual(called, [])
+
+    @unittest.skipUnless(hasattr(os, "chmod") and os.name != "nt", "needs a POSIX read-only directory")
+    def test_fallback_stop_survives_restart_and_resume_clears_both(self):
+        self.addCleanup(self._remove_fallback)
+        os.chmod(self.state, 0o500)
+        try:
+            written = backup.write_stop_files(self.state, "state dir read-only halt")
+        finally:
+            os.chmod(self.state, 0o700)
+        self.assertEqual(len(written), 1)
+        fallback = Path(written[0])
+        self.assertEqual(fallback, stop_state.stop_fallback_path(self.state))
+        self.assertFalse((self.state / "STOP").exists())
+        # a fresh process/instance after the halt sees STOP (used to be fail-open)
+        self.assertTrue(stop_state.stop_present(self.state))
+        self.assertTrue(backup.stop_marker_present(self.state))
+        store = QueueStore(self.state, clock=lambda: 1000.0)
+        self.assertTrue(store.stop_requested())
+        orch = Orchestrator(self.state, clock=lambda: 1000.0)
+        calls = []
+        outcome = orch.tick(handler=lambda env: calls.append(env) or {"status": "OK"})
+        self.assertEqual(outcome["action"], "stopped")
+        self.assertEqual(calls, [])
+        # resume must clear the state-dir marker, stop_dir marker and temp fallback together
+        cleared = backup.clear_stop_markers(self.state)
+        self.assertTrue(cleared["ok"])
+        self.assertIn(str(fallback), cleared["removed"])
+        self.assertFalse(fallback.exists())
+        self.assertFalse(stop_state.stop_present(self.state))
+        self.assertTrue(orch.tick(handler=lambda env: {"status": "OK"})["ok"])
+
+    def test_queue_store_resume_clears_temp_fallback(self):
+        self.addCleanup(self._remove_fallback)
+        fallback = stop_state.stop_fallback_path(self.state)
+        stop_state._atomic_json(fallback, {"reason": "hidden fallback"})
+        store = QueueStore(self.state, clock=lambda: 1000.0)
+        self.assertTrue(store.stop_requested())
+        self.assertEqual(store.stop_detail()["fallback_present"], True)
+        result = store.set_stop(False)
+        self.assertFalse(result["stop"])
+        self.assertFalse(fallback.exists())
+        # a plain state-dir STOP still works as before
+        store.set_stop(True, "manual")
+        self.assertTrue((self.state / "STOP").is_file())
+        self.assertTrue(store.stop_requested())
+
+    def test_failed_clear_stays_stopped(self):
+        self.addCleanup(self._remove_fallback)
+        self.state.joinpath("STOP").write_text("{}", encoding="utf-8")
+        fallback = stop_state.stop_fallback_path(self.state)
+        stop_state._atomic_json(fallback, {"reason": "x"})
+        real_unlink = os.unlink
+
+        def flaky_unlink(path, *args, **kwargs):
+            if str(path) == str(fallback):
+                raise PermissionError("locked")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch("lab.stop_state.os.unlink", side_effect=flaky_unlink):
+            result = stop_state.clear_stop_markers(self.state)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["failed"])
+            store = QueueStore(self.state, clock=lambda: 1000.0)
+            with self.assertRaises(QueueError) as ctx:
+                store.set_stop(False)
+            self.assertEqual(ctx.exception.code, "STOP_CLEAR_FAILED")
+            self.assertTrue(store.stop_requested())
+
+    def test_orchestrator_halt_writes_stop_to_state_and_stop_dir(self):
+        self.addCleanup(self._remove_fallback)
+        stop_dir = self.dir / "worker"
+        stop_dir.mkdir()
+        orch = Orchestrator(self.state, clock=lambda: 1000.0, stop_dir=stop_dir)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        restarted = Orchestrator(self.state, clock=lambda: 1000.0, stop_dir=stop_dir)
+        outcome = restarted.tick(handler=lambda env: {"status": "OK"})
+        self.assertEqual(outcome["code"], "BUDGET_STATE_CORRUPT")
+        self.assertTrue((self.state / "STOP").is_file())
+        self.assertTrue((stop_dir / "STOP").is_file())
+        # a fresh instance still sees the halt; the symlinked instance was never running
+        self.assertFalse(orch.is_stopped() is None)
+
+
+# ---------------------------------------------------------------------------
+# 2. Usage ledger monotonic non-decreasing
+# ---------------------------------------------------------------------------
+class LedgerMonotonicTests(TempDirCase):
+    TODAY = "1970-01-01"
+
+    def _paths(self):
+        counter = self.state / "orchestrator_budget.json"
+        witness = self.state / "orchestrator_budget.hw.json"
+        return counter, witness
+
+    def test_same_day_lower_snapshot_is_held_back_on_whole_snapshot_restore(self):
+        counter, witness = self._paths()
+        # a valid queue file is present at snapshot time so the snapshot can repair it
+        (self.state / "queue_state.json").write_text(json.dumps({"version": 1, "tasks": {}, "order": []}), encoding="utf-8")
+        # earlier snapshot of the same day with 2 calls
+        counter.write_text(json.dumps(counter_payload(date=self.TODAY, total=2, agents={"pickle-1": 2})), encoding="utf-8")
+        witness.write_text(json.dumps(witness_payload(date=self.TODAY, total=2, agents={"pickle-1": 2})), encoding="utf-8")
+        backup.snapshot(self.state, now=1000.0)
+        # usage advanced to 5 today
+        counter.write_text(json.dumps(counter_payload(date=self.TODAY, total=5, agents={"pickle-1": 5})), encoding="utf-8")
+        witness.write_text(json.dumps(witness_payload(date=self.TODAY, total=5, agents={"pickle-1": 5})), encoding="utf-8")
+        # the live counter is damaged and another file needs repair
+        counter.write_text("{broken", encoding="utf-8")
+        (self.state / "queue_state.json").write_text("{broken", encoding="utf-8")
+        result = backup.recover(self.state, now=1010.0)
+        self.assertTrue(result["ok"], result)
+        held = {item["key"]: item["reason"] for item in result["protected_skipped"]}
+        self.assertIn("orchestrator_budget.json", held)
+        self.assertIn("decrease recorded usage", held["orchestrator_budget.json"])
+        # the lower snapshot was NOT written over the damaged counter
+        self.assertEqual(counter.read_text(encoding="utf-8"), "{broken")
+
+    def test_budget_guard_clamps_and_persists_same_day_rollback_with_alert(self):
+        counter, _witness = self._paths()
+        clock = FakeClock(1000.0)
+        guard = BudgetGuard(counter, daily_call_limit=3, clock=clock.now)
+        guard.consume(agent_id="pickle-1")  # total 1 -> snapshot below
+        backup.snapshot(self.state, now=clock.now())
+        guard.consume(agent_id="pickle-1")
+        guard.consume(agent_id="pickle-1")  # total 3, witness 3
+        counter.write_text("{broken", encoding="utf-8")
+        restored = BudgetGuard(counter, daily_call_limit=3, clock=clock.now, backup_dir=self.state / "backups")
+        # immediately after construction the clamped count is already on disk again
+        self.assertEqual(json.loads(counter.read_text(encoding="utf-8"))["total_calls"], 3)
+        snap = restored.snapshot()
+        self.assertEqual(snap["total_calls"], 3)
+        # the clamped value is persisted on disk inside the locked write, not just in memory
+        on_disk = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["total_calls"], 3)
+        monotonic = snap["state_recovery"]["monotonic"]
+        self.assertEqual(monotonic["regressions"][0]["field"], "total_calls")
+        self.assertEqual(monotonic["regressions"][0]["candidate"], 1)
+        self.assertEqual(monotonic["regressions"][0]["recorded"], 3)
+        codes = [event["code"] for event in restored.alerts]
+        self.assertIn("LEDGER_REGRESSION", codes)
+        event = [e for e in restored.alerts if e["code"] == "LEDGER_REGRESSION"][0]
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        self.assertFalse(event["delivery"]["sent"])
+        self.assertTrue(event["user_action_required"])
+        self.assertEqual(event["state"], "LEDGER_DAMAGED")
+
+    def test_valid_counter_below_witness_is_clamped_persisted_and_alerted(self):
+        counter, witness = self._paths()
+        counter.write_text(json.dumps(counter_payload(date=self.TODAY, total=2, agents={"pickle-1": 2})), encoding="utf-8")
+        witness.write_text(json.dumps(witness_payload(date=self.TODAY, total=5, blocked=1, paid=1, agents={"pickle-1": 5})), encoding="utf-8")
+        guard = BudgetGuard(counter, daily_call_limit=10, clock=lambda: 1000.0)
+        decision = guard.check(agent_id="pickle-1")
+        self.assertTrue(decision["allowed"])
+        self.assertEqual(decision["remaining"], 5)  # 10 - 5 (recorded), not 10 - 2
+        snap = guard.snapshot()
+        self.assertEqual(snap["total_calls"], 5)
+        self.assertEqual(json.loads(counter.read_text(encoding="utf-8"))["total_calls"], 5)
+        self.assertTrue(any(e["code"] == "LEDGER_REGRESSION" for e in guard.alerts))
+
+    def test_extended_witness_clamps_blocked_and_agent_counters(self):
+        counter, witness = self._paths()
+        counter.write_text(
+            json.dumps(counter_payload(date=self.TODAY, total=5, blocked=0, paid=0, agents={"pickle-1": 1})),
+            encoding="utf-8",
+        )
+        witness.write_text(
+            json.dumps(witness_payload(date=self.TODAY, total=5, blocked=4, paid=3, agents={"pickle-1": 5, "pickle-2": 2})),
+            encoding="utf-8",
+        )
+        guard = BudgetGuard(counter, daily_call_limit=10, clock=lambda: 1000.0)
+        snap = guard.snapshot()
+        self.assertEqual(snap["blocked_calls"], 4)
+        self.assertEqual(snap["paid_api_blocked"], 3)
+        self.assertEqual(snap["calls_by_agent"], {"pickle-1": 5, "pickle-2": 2})
+        on_disk = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["blocked_calls"], 4)
+        self.assertEqual(on_disk["calls_by_agent"], {"pickle-1": 5, "pickle-2": 2})
+        fields = snap["state_recovery"]["high_water_clamped_fields"]
+        self.assertIn("blocked_calls", fields)
+        self.assertIn("calls_by_agent[pickle-2]", fields)
+
+    def test_deleted_counter_clamps_from_extended_witness_and_alerts(self):
+        counter, witness = self._paths()
+        witness.write_text(json.dumps(witness_payload(date=self.TODAY, total=3, agents={"pickle-1": 3})), encoding="utf-8")
+        guard = BudgetGuard(counter, daily_call_limit=5, clock=lambda: 1000.0)
+        snap = guard.snapshot()
+        self.assertEqual(snap["total_calls"], 3)
+        self.assertEqual(snap["calls_by_agent"], {"pickle-1": 3})
+        self.assertEqual(json.loads(counter.read_text(encoding="utf-8"))["total_calls"], 3)
+        self.assertTrue(any(e["code"] == "LEDGER_REGRESSION" for e in guard.alerts))
+        self.assertEqual(len(guard.alerts), 1)
+
+    def test_witness_write_failure_is_fail_closed(self):
+        counter, witness = self._paths()
+        guard = BudgetGuard(counter, daily_call_limit=5, clock=lambda: 1000.0)
+        import lab.orchestrator as orch_mod
+
+        real_atomic_json = orch_mod._atomic_json
+
+        def fail_witness(path, payload):
+            if str(path).endswith(".hw.json"):
+                raise OSError("disk full")
+            return real_atomic_json(path, payload)
+
+        with mock.patch.object(orch_mod, "_atomic_json", side_effect=fail_witness):
+            with self.assertRaises(BudgetError) as ctx:
+                guard.consume(agent_id="pickle-1")
+        self.assertEqual(ctx.exception.code, "BUDGET_STATE_UNWRITABLE")
+        snap = guard.snapshot()
+        self.assertEqual(snap["state_recovery"]["status"], "state_unwritable")
+        self.assertTrue(str(snap["state_recovery"]["high_water"]).startswith("write_failed"))
+        self.assertTrue(any(e["code"] == "BUDGET_STATE_UNWRITABLE" for e in guard.alerts))
+
+    def test_corrupt_counter_without_backup_fails_closed_and_emits_alert(self):
+        counter, _witness = self._paths()
+        counter.write_text("{broken", encoding="utf-8")
+        guard = BudgetGuard(counter, daily_call_limit=5, clock=lambda: 1000.0)
+        decision = guard.check()
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["code"], "BUDGET_STATE_CORRUPT")
+        event = [e for e in guard.alerts if e["code"] == "BUDGET_STATE_CORRUPT"][0]
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        self.assertEqual(event["state"], "LEDGER_DAMAGED")
+        self.assertTrue(event["ack"]["required"])
+        self.assertEqual(event["ack"]["status"], "UNACKED")
+        self.assertTrue(event["title"].startswith("[P0] BUDGET_STATE_CORRUPT"))
+
+    def test_concurrent_consumes_do_not_lose_usage(self):
+        counter, witness = self._paths()
+        fixed_now = 1000.0
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def worker(index: int) -> None:
+            try:
+                guard = BudgetGuard(counter, daily_call_limit=100, clock=lambda: fixed_now)
+                barrier.wait(timeout=5.0)
+                for _ in range(15):
+                    guard.consume(agent_id="agent-%d" % index)
+            except BaseException as exc:  # noqa: BLE001 - collected for assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        self.assertEqual(errors, [])
+        on_disk = json.loads(counter.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["total_calls"], 60)
+        self.assertEqual(sum(on_disk["calls_by_agent"].values()), 60)
+        hw = json.loads(witness.read_text(encoding="utf-8"))
+        self.assertEqual(hw["total_calls"], 60)
+        self.assertEqual(hw["calls_by_agent"], on_disk["calls_by_agent"])
+
+    def test_witness_regressions_helper_and_backward_compatible_schema1(self):
+        old = {"schema": 1, "date": self.TODAY, "total_calls": 4}
+        status, parsed, reason = read_high_water(self._write_json("old.hw.json", old), today=self.TODAY)
+        self.assertEqual(status, "ok", reason)
+        self.assertEqual(parsed["total_calls"], 4)
+        self.assertEqual(parsed["blocked_calls"], 0)
+        self.assertEqual(parsed["calls_by_agent"], {})
+        regressed = witness_regressions(
+            counter_payload(date=self.TODAY, total=3, blocked=0, paid=1, agents={"a": 1}),
+            {"date": self.TODAY, "total_calls": 4, "blocked_calls": 1, "paid_api_blocked": 1, "calls_by_agent": {"a": 2}},
+        )
+        fields = sorted(item["field"] for item in regressed)
+        self.assertEqual(fields, ["blocked_calls", "calls_by_agent[a]", "total_calls"])
+        # different day is not a same-day regression
+        self.assertEqual(witness_regressions(counter_payload(date="1970-01-02", total=0), parsed), [])
+
+    def _write_json(self, name: str, payload: dict) -> Path:
+        path = self.dir / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+
+# ---------------------------------------------------------------------------
+# 3. Sheets transport: read 429 retry + metrics aliases
+# ---------------------------------------------------------------------------
+class FlakySingleBackend(MemorySheetsBackend):
+    def __init__(self, tabs, failures):
+        super().__init__(tabs)
+        self.failures = list(failures)
+
+    def get_values(self, range_):
+        if self.failures:
+            item = self.failures.pop(0)
+            if item is not None:
+                self.calls.append(("get_values_fail", range_))
+                raise item
+        return super().get_values(range_)
+
+
+class FlakyBatchBackend(MemorySheetsBackend):
+    def __init__(self, tabs, failures):
+        super().__init__(tabs)
+        self.failures = list(failures)
+        self.batch_attempts = 0
+
+    def batch_get_values(self, ranges):
+        self.batch_attempts += 1
+        if self.failures:
+            item = self.failures.pop(0)
+            if item is not None:
+                raise item
+        return {range_: super().get_values(range_) for range_ in ranges}
+
+
+class BlockingReadBackend(MemorySheetsBackend):
+    def __init__(self, tabs):
+        super().__init__(tabs)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def get_values(self, range_):
+        self.started.set()
+        self.release.wait(5.0)
+        return super().get_values(range_)
+
+
+class SheetsTransportOpsTests(unittest.TestCase):
+    def _policy(self, sleeps, max_attempts=4):
+        return RetryPolicy(max_attempts=max_attempts, sleep=lambda d: sleeps.append(d), random_source=random.Random(0))
+
+    def test_read_429_is_retried_with_retry_after_and_counted(self):
+        sleeps: list[float] = []
+        backend = FlakySingleBackend(seeded_tabs(), [RateLimitError("429", retry_after=2.0), None])
+        transport = SheetsTransport(backend, retry_policy=self._policy(sleeps, max_attempts=3))
+        result = transport.read_display([RANGE_A])
+        self.assertEqual(result.rows(RANGE_A)[0][0], "msg_id")
+        self.assertEqual(sleeps, [2.0])
+        snap = transport.snapshot()
+        self.assertEqual(snap["429_retries"], 1)
+        self.assertEqual(snap["retry"]["rate_limit_429_retries"], 1)
+        self.assertEqual(snap["retry"]["rate_limit_429"], 1)
+        self.assertEqual(snap["reads"]["single_range_calls"], 2)  # honest: both attempts counted
+
+    def test_read_429_exhaustion_raises_after_max_attempts(self):
+        sleeps: list[float] = []
+        backend = FlakySingleBackend(seeded_tabs(), [RateLimitError("429", retry_after=1.5)] * 5)
+        transport = SheetsTransport(backend, retry_policy=self._policy(sleeps, max_attempts=3))
+        with self.assertRaises(RateLimitError):
+            transport.read_display([RANGE_A])
+        self.assertEqual(sleeps, [1.5, 1.5])
+        snap = transport.snapshot()
+        self.assertEqual(snap["429_retries"], 2)
+        self.assertEqual(snap["reads"]["single_range_calls"], 3)
+
+    def test_batch_read_429_is_retried_too(self):
+        sleeps: list[float] = []
+        backend = FlakyBatchBackend(seeded_tabs(), [RateLimitError("429", retry_after=0.5), None])
+        transport = SheetsTransport(backend, retry_policy=self._policy(sleeps, max_attempts=3))
+        result = transport.read_display([RANGE_A])
+        self.assertEqual(result.rows(RANGE_A)[1][0], "MSG-1")
+        self.assertEqual(backend.batch_attempts, 2)
+        self.assertEqual(sleeps, [0.5])
+        snap = transport.snapshot()
+        self.assertEqual(snap["429_retries"], 1)
+        self.assertEqual(snap["reads"]["batch_calls"], 2)
+
+    def test_stop_state_read_429_fails_closed_not_cached(self):
+        sleeps: list[float] = []
+        backend = FlakySingleBackend(seeded_tabs(), [None, RateLimitError("429", retry_after=1.0), RateLimitError("429", retry_after=1.0), RateLimitError("429", retry_after=1.0)])
+        transport = SheetsTransport(backend, retry_policy=self._policy(sleeps, max_attempts=2))
+        transport.read_display(["CONFIG!A2:A2"])  # warm cache must not matter for AUTH
+        state = transport.stop_state("CONFIG!A2:A2")
+        self.assertFalse(state["verified"])
+        self.assertFalse(state["proceed_allowed"])
+        self.assertIsNone(state["stopped"])
+        self.assertEqual(state["reason"], "auth_read_failed")
+        self.assertEqual(len(sleeps), 1)
+
+    def test_coalesced_reads_metric_alias(self):
+        backend = BlockingReadBackend(seeded_tabs())
+        transport = SheetsTransport(backend, ttl_seconds=60)
+
+        def release_soon():
+            backend.started.wait(2.0)
+            time.sleep(0.2)
+            backend.release.set()
+
+        holder: list = []
+
+        def follower():
+            holder.append(transport.read_display([RANGE_A]))
+
+        releaser = threading.Thread(target=release_soon, daemon=True)
+        releaser.start()
+        thread = threading.Thread(target=follower, daemon=True)
+        thread.start()
+        backend.started.wait(2.0)
+        leader = transport.read_display([RANGE_A])
+        thread.join(5.0)
+        self.assertEqual(leader.merged_requests, 1)
+        snap = transport.snapshot()
+        self.assertGreaterEqual(snap["coalesced_reads"], 1)
+        self.assertEqual(snap["coalesced_reads"], snap["reads"]["coalesced_reads"])
+        self.assertEqual(snap["coalesced_reads"], snap["reads"]["singleflight_merged"])
+        self.assertEqual(snap["reads"]["live_ranges"], 1)
+
+    def test_dedup_skipped_writes_metric_alias(self):
+        sleeps: list[float] = []
+        backend = MemorySheetsBackend(seeded_tabs())
+        queue = WriteQueue(backend, retry_policy=self._policy(sleeps))
+        first = queue.enqueue("MESSAGES!A1", ["row-1"], dedup_key="dedup-1")
+        second = queue.enqueue("MESSAGES!A1", ["row-1"], dedup_key="dedup-1")
+        self.assertEqual(first.status, "QUEUED")
+        self.assertEqual(second.status, "DUPLICATE")
+        snap = queue.metrics.snapshot()
+        self.assertEqual(snap["dedup_skipped_writes"], 1)
+        self.assertEqual(snap["writes"]["dedup_skipped"], 1)
+        self.assertEqual(snap["writes"]["deduplicated"], 1)
+        self.assertEqual(snap["writes"]["enqueued"], 1)
+
+
+# ---------------------------------------------------------------------------
+# 4. Alert event schema + in-memory outbox
+# ---------------------------------------------------------------------------
+class AlertEventSchemaTests(unittest.TestCase):
+    def test_p0_stop_event_matches_vooy_field_table(self):
+        moment = kst_epoch(2026, 12, 18, 21, 5)
+        event = alert_events.build_alert_event(
+            "STOP_ACTIVE",
+            now=moment,
+            summary="state dir read-only halt",
+            scope="orchestrator state_dir",
+            next_check_at=moment + 1800,
+        )
+        self.assertEqual(event["schema"], "lab-alert-event/1")
+        self.assertEqual(event["title"], "[P0] STOP_ACTIVE state dir read-only halt")
+        lines = event["body"].split("\n")
+        self.assertEqual(len(lines), 6)
+        for line, label in zip(lines, ("발생 시각", "심각도", "영향 범위", "지금 필요한 조치", "자동 조치 결과", "다음 확인 시각")):
+            self.assertTrue(line.startswith(label + ":"), line)
+        self.assertIn("2026-12-18 21:05 KST", event["body"])
+        self.assertEqual(event["occurred_at"], "2026-12-18T21:05:00+09:00")
+        self.assertEqual(event["dedupe_key"], "alert:STOP_ACTIVE:20261218T21")
+        self.assertEqual(event["day_kst"], "2026-12-18")
+        self.assertEqual(event["state"], "STOP")
+        self.assertEqual(event["run_mode"], "stop")
+        self.assertIn("긴급 정지", event["state_label"])
+        self.assertTrue(event["user_action_required"])
+        self.assertEqual(event["ack"], {"required": True, "status": "UNACKED", "acked_at": None, "acked_by": None})
+        self.assertEqual(event["delivery"]["status"], "NOT_SENT")
+        self.assertIs(event["delivery"]["sent"], False)
+        self.assertIs(event["delivery"]["live_verified"], False)
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        roundtrip = json.loads(alert_events.serialize_alert_event(event))
+        self.assertEqual(roundtrip["dedupe_key"], event["dedupe_key"])
+        self.assertEqual(alert_events.validate_alert_event(roundtrip), [])
+
+    def test_all_operational_codes_build_valid_events(self):
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        expectations = {
+            "TOKEN_EXPIRED": (True, "TOKEN_EXPIRED", "P1"),
+            "STATE_CORRUPT": (True, "STATE_CORRUPT", "P0"),
+            "STATE_UNWRITABLE": (True, "STATE_UNWRITABLE", "P0"),
+            "BUDGET_STATE_CORRUPT": (True, "LEDGER_DAMAGED", "P0"),
+            "BUDGET_STATE_UNWRITABLE": (True, "LEDGER_DAMAGED", "P0"),
+            "BUDGET_STATE_LOCKED": (True, "LEDGER_DAMAGED", "P0"),
+            "LEDGER_REGRESSION": (True, "LEDGER_DAMAGED", "P0"),
+            "RATE_LIMITED": (False, "RATE_LIMITED", "P1"),
+            "DAILY_CALL_LIMIT": (False, "BUDGET_LIMIT", "P1"),
+            "PAID_API_BLOCKED": (False, "BUDGET_PAID_BLOCKED", "P1"),
+            "TASK_ERROR": (False, "ERROR", "P1"),
+            "CONSENT_REQUIRED": (True, "CONSENT_REQUIRED", "P1"),
+            "CONSENT_REVOKED": (False, "CONSENT_REVOKED", "P1"),
+            "TTL_EXPIRED": (True, "TTL_EXPIRED", "P1"),
+            "WINDOW_CHANGED": (True, "WINDOW_CHANGED", "P1"),
+            "SENSITIVE_WINDOW": (True, "SENSITIVE_WINDOW", "P1"),
+            "EGRESS_BLOCKED": (True, "EGRESS_BLOCKED", "P1"),
+        }
+        for code, (action_required, state, severity) in expectations.items():
+            event = alert_events.build_alert_event(code, now=moment)
+            self.assertEqual(alert_events.validate_alert_event(event), [], code)
+            self.assertEqual(event["user_action_required"], action_required, code)
+            self.assertEqual(event["state"], state, code)
+            self.assertEqual(event["severity"], severity, code)
+            self.assertEqual(event["ack"]["required"], action_required, code)
+            self.assertFalse(event["delivery"]["sent"], code)
+
+    def test_consent_and_revocation_status_fields(self):
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        revoked = alert_events.build_alert_event(
+            "CONSENT_REVOKED", now=moment, consent_revoked_at="2026-12-18T12:00:00+09:00", consent_scope="single-window-readonly"
+        )
+        self.assertEqual(revoked["consent"]["status"], "revoked")
+        self.assertEqual(revoked["consent"]["revoked_at"], "2026-12-18T12:00:00+09:00")
+        self.assertEqual(revoked["consent"]["scope"], "single-window-readonly")
+        self.assertEqual(revoked["ack"]["status"], "NOT_REQUIRED")
+        required = alert_events.build_alert_event("CONSENT_REQUIRED", now=moment)
+        self.assertEqual(required["consent"]["status"], "required")
+        self.assertEqual(required["ack"]["status"], "UNACKED")
+        granted = alert_events.build_alert_event("CONSENT_GRANTED", now=moment)
+        self.assertEqual(granted["consent"]["status"], "granted")
+        self.assertEqual(alert_events.validate_alert_event(revoked), [])
+        with self.assertRaises(ValueError):
+            alert_events.build_alert_event("STOP_ACTIVE", now=moment, consent_status="bogus")
+
+    def test_secret_like_text_is_masked_before_it_reaches_the_event(self):
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        long_token = "A" * 44
+        fake_mail = "someone" + "@" + "example.com"
+        fake_phone = "010" + "-1234-" + "5678"
+        event = alert_events.build_alert_event(
+            "TOKEN_EXPIRED",
+            now=moment,
+            summary="mail " + fake_mail + " phone " + fake_phone,
+            scope="Bearer abcdefgh1234 token=" + long_token,
+            required_action="password=mysecret 재인증",
+        )
+        serialized = json.dumps(event, ensure_ascii=False)
+        self.assertNotIn(fake_mail, serialized)
+        self.assertNotIn(fake_phone, serialized)
+        self.assertNotIn(long_token, serialized)
+        self.assertNotIn("mysecret", serialized)
+        self.assertIn("[REDACTED]", serialized)
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+
+    def test_length_limits_and_dedupe_hour_bucket(self):
+        moment = kst_epoch(2026, 12, 18, 21, 5)
+        event = alert_events.build_alert_event(
+            "STATE_CORRUPT", now=moment, summary="가" * 200, scope="나" * 300, required_action="다" * 300,
+            auto_action_result="라" * 300, next_check_at="마" * 200,
+        )
+        self.assertLessEqual(len(event["title"]), 120)
+        self.assertLessEqual(len(event["body"]), 400)
+        self.assertEqual(event["body"].count("\n") + 1, 6)
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        later_same_hour = alert_events.build_alert_event("STATE_CORRUPT", now=kst_epoch(2026, 12, 18, 21, 59))
+        next_hour = alert_events.build_alert_event("STATE_CORRUPT", now=kst_epoch(2026, 12, 18, 22, 0))
+        self.assertEqual(event["dedupe_key"], later_same_hour["dedupe_key"])
+        self.assertNotEqual(event["dedupe_key"], next_hour["dedupe_key"])
+        self.assertEqual(next_hour["dedupe_key"], "alert:STATE_CORRUPT:20261218T22")
+
+    def test_validation_rejects_claimed_delivery_or_broken_body(self):
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        event = alert_events.build_alert_event("STOP_ACTIVE", now=moment)
+        bad = json.loads(json.dumps(event))
+        bad["delivery"]["sent"] = True
+        self.assertTrue(any("sent=false" in p for p in alert_events.validate_alert_event(bad)))
+        bad_body = json.loads(json.dumps(event))
+        bad_body["body"] = "\n".join(bad_body["body"].split("\n")[:-1])
+        self.assertTrue(any("6 lines" in p for p in alert_events.validate_alert_event(bad_body)))
+        with self.assertRaises(ValueError):
+            alert_events.build_alert_event("bad code!", now=moment)
+
+    def test_no_network_or_process_imports_in_alert_module(self):
+        source = (Path(__file__).resolve().parents[1] / "lab" / "alert_events.py").read_text(encoding="utf-8")
+        for forbidden in ("import socket", "import subprocess", "import smtplib", "import requests", "urllib", "http.client", "os.system", "smtplib"):
+            self.assertNotIn(forbidden, source, forbidden)
+
+
+class AlertOutboxTests(unittest.TestCase):
+    def _event(self, code: str, moment: float, **kwargs):
+        return alert_events.build_alert_event(code, now=moment, **kwargs)
+
+    def test_dedupe_same_code_hourly_and_timer_not_refreshed_when_suppressed(self):
+        outbox = alert_events.AlertOutbox(clock=lambda: kst_epoch(2026, 12, 18, 10, 0))
+        t0 = kst_epoch(2026, 12, 18, 10, 0)
+        first = outbox.submit(self._event("RATE_LIMITED", t0), now=t0)
+        self.assertEqual(first["decision"], "EMIT")
+        dup = outbox.submit(self._event("RATE_LIMITED", t0 + 600), now=t0 + 600)
+        self.assertEqual(dup["decision"], "SUPPRESSED_DUPLICATE")
+        # 10:40 suppression must not refresh the timer -> 11:00 (60 min from 10:00) emits
+        dup2 = outbox.submit(self._event("RATE_LIMITED", t0 + 2400), now=t0 + 2400)
+        self.assertEqual(dup2["decision"], "SUPPRESSED_DUPLICATE")
+        later = outbox.submit(self._event("RATE_LIMITED", t0 + 3600), now=t0 + 3600)
+        self.assertEqual(later["decision"], "EMIT")
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted"], 2)
+        self.assertEqual(snap["suppressed"]["duplicate"], 2)
+        self.assertEqual(snap["sent"], 0)
+        self.assertFalse(snap["live_verified"])
+
+    def test_daily_cap_and_p0_reserved_slot(self):
+        outbox = alert_events.AlertOutbox(max_per_day=5, p0_reserve=1)
+        base = kst_epoch(2026, 12, 19, 9, 0)
+        # four different P1 codes fill slots 1-4
+        for index, code in enumerate(("RATE_LIMITED", "TOKEN_EXPIRED", "TASK_ERROR", "EGRESS_BLOCKED")):
+            decision = outbox.submit(self._event(code, base + index * 60), now=base + index * 60)
+            self.assertEqual(decision["decision"], "EMIT", code)
+        # the last slot is reserved for P0: a P1 is held back
+        held = outbox.submit(self._event("WINDOW_CHANGED", base + 400), now=base + 400)
+        self.assertEqual(held["decision"], "SUPPRESSED_P0_RESERVED")
+        # P0 may take the reserved 5th slot
+        p0 = outbox.submit(self._event("STOP_ACTIVE", base + 500), now=base + 500)
+        self.assertEqual(p0["decision"], "EMIT")
+        # daily cap reached
+        capped = outbox.submit(self._event("STATE_CORRUPT", base + 600), now=base + 600)
+        self.assertEqual(capped["decision"], "SUPPRESSED_DAILY_CAP")
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted"], 5)
+        self.assertEqual(snap["suppressed"]["p0_reserved"], 1)
+        self.assertEqual(snap["suppressed"]["daily_cap"], 1)
+
+    def test_night_window_is_p0_only(self):
+        outbox = alert_events.AlertOutbox()
+        night = kst_epoch(2026, 12, 19, 23, 0)
+        held = outbox.submit(self._event("RATE_LIMITED", night), now=night)
+        self.assertEqual(held["decision"], "HELD_NIGHT")
+        p0 = outbox.submit(self._event("STOP_ACTIVE", night), now=night)
+        self.assertEqual(p0["decision"], "EMIT")
+        early = kst_epoch(2026, 12, 20, 7, 59)
+        self.assertEqual(outbox.submit(self._event("TASK_ERROR", early), now=early)["decision"], "HELD_NIGHT")
+        morning = kst_epoch(2026, 12, 20, 8, 0)
+        self.assertEqual(outbox.submit(self._event("TASK_ERROR", morning), now=morning)["decision"], "EMIT")
+        self.assertEqual(outbox.snapshot()["suppressed"]["night"], 2)
+
+    def test_ack_and_retry_bookkeeping_never_marks_sent(self):
+        outbox = alert_events.AlertOutbox(max_attempts=3, retry_backoff_seconds=(60, 300, 900))
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        emitted = outbox.submit(self._event("STOP_ACTIVE", moment, summary="halt"), now=moment)
+        event_id = emitted["event_id"]
+        self.assertEqual(len(outbox.pending()), 1)
+        first = outbox.schedule_retry(event_id, now=moment + 10)
+        self.assertEqual(first["status"], "RETRY_SCHEDULED")
+        self.assertEqual(first["attempt"], 1)
+        second = outbox.schedule_retry(event_id, now=moment + 80)
+        self.assertEqual(second["status"], "RETRY_SCHEDULED")
+        third = outbox.schedule_retry(event_id, now=moment + 400)
+        self.assertEqual(third["status"], "DEAD_LETTER")
+        self.assertEqual(outbox.pending(), [])
+        self.assertEqual(outbox.get(event_id)["delivery"]["sent"], False)
+        # a second event: ACK closes it
+        other = outbox.submit(self._event("STATE_UNWRITABLE", moment + 5), now=moment + 5)
+        acked = outbox.ack(other["event_id"], by="operator", now=moment + 20)
+        self.assertEqual(acked["status"], "ACKED")
+        self.assertEqual(outbox.get(other["event_id"])["ack"]["status"], "ACKED")
+        self.assertEqual(outbox.get(other["event_id"])["ack"]["acked_by"], "operator")
+        self.assertFalse(outbox.schedule_retry(other["event_id"], now=moment + 30)["ok"])
+        self.assertFalse(outbox.ack("alr-unknown")["ok"])
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted"], 2)
+        self.assertEqual(snap["acked"], 1)
+        self.assertEqual(snap["dead_lettered"], 1)
+        self.assertEqual(snap["sent"], 0)
+
+    def test_invalid_event_is_refused_by_outbox(self):
+        outbox = alert_events.AlertOutbox()
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        event = self._event("STOP_ACTIVE", moment)
+        event["schema"] = "other/1"
+        with self.assertRaises(ValueError):
+            outbox.submit(event, now=moment)
+
+
+class OrchestratorAlertIntegrationTests(TempDirCase):
+    def test_stop_path_emits_synthetic_alert_into_outbox_and_log(self):
+        clock = FakeClock(1000.0)
+        orch = Orchestrator(self.state, clock=clock.now)
+        (self.state / "orchestrator_budget.json").write_text("{broken", encoding="utf-8")
+        restarted = Orchestrator(self.state, clock=clock.now)
+        outcome = restarted.tick(handler=lambda env: {"status": "OK"})
+        self.assertEqual(outcome["action"], "stopped_budget_state_corrupt")
+        snap = restarted.alert_snapshot()
+        self.assertGreaterEqual(snap["emitted"], 1)
+        self.assertEqual(snap["sent"], 0)
+        self.assertFalse(snap["live_verified"])
+        self.assertIn("BUDGET_STATE_CORRUPT", snap["last_codes"])
+        for event in restarted.alerts:
+            self.assertEqual(alert_events.validate_alert_event(event), [])
+            self.assertFalse(event["delivery"]["sent"])
+        log_lines = (self.state / "logs" / "orchestrator.jsonl").read_text(encoding="utf-8").splitlines()
+        alert_lines = [json.loads(line) for line in log_lines if json.loads(line).get("event") == "alert_event"]
+        self.assertTrue(alert_lines)
+        self.assertTrue(all(item.get("sent") is False for item in alert_lines))
+        self.assertTrue(any(item.get("code") == "BUDGET_STATE_CORRUPT" for item in alert_lines))
+
+    def test_circuit_open_emits_circuit_alert_and_stops(self):
+        clock = FakeClock(1000.0)
+        orch = Orchestrator(self.state, clock=clock.now, max_attempts=1, circuit_max_restarts=0)
+        orch.enqueue_event(task_type="failing", payload={"x": 1})
+        outcome = orch.tick(handler=lambda env: {"status": "ERROR", "error": "boom"})
+        self.assertEqual(outcome["action"], "circuit_open")
+        codes = [item["code"] for item in orch.alerts]
+        self.assertIn("CIRCUIT_OPEN", codes)
+        event = [item for item in orch.alerts if item["code"] == "CIRCUIT_OPEN"][0]
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        self.assertEqual(event["state"], "STOP")
+        self.assertEqual(event["run_mode"], "stop")
+        self.assertEqual(orch.alert_snapshot()["sent"], 0)
+        self.assertTrue((self.state / "STOP").is_file())
+
+    def test_ledger_regression_alert_is_routed_to_orchestrator_outbox(self):
+        clock = FakeClock(1000.0)
+        counter = self.state / "orchestrator_budget.json"
+        today = datetime.fromtimestamp(1000.0, timezone.utc).strftime("%Y-%m-%d")
+        counter.write_text(json.dumps(counter_payload(date=today, total=1)), encoding="utf-8")
+        (self.state / "orchestrator_budget.hw.json").write_text(
+            json.dumps(witness_payload(date=today, total=4)), encoding="utf-8"
+        )
+        orch = Orchestrator(self.state, clock=clock.now)
+        self.assertEqual(orch.budget.snapshot()["total_calls"], 4)
+        codes = [item["code"] for item in orch.alerts]
+        self.assertIn("LEDGER_REGRESSION", codes)
+        snap = orch.alert_snapshot()
+        self.assertIn("LEDGER_REGRESSION", snap["last_codes"])
+        self.assertEqual(snap["sent"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

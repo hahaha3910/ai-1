@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.6
+- ③ 운영 하드닝(`PKL1-RP-OPS-001`, `GPT-LAB-1218-21-06`) — 격리 브랜치 `feat/ops-hardening-2106`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건. 기존 P0 보강(`114b4ea`)·QUOTA-RESILIENCE 위에 남은 gap만 보강했다(상세 `docs/OPS_HARDENING_2106.md`).
+  - **STOP 재시작 영속·fail-closed** (신규 `lab/stop_state.py`): 읽기전용 state_dir에서 temp 대체 STOP(`ai-lab-STOP-<hash>.json`)만 쓰고 재시작하면 잊히던 fail-open을 닫았다. `stop_present()`가 `<work_dir>/STOP`과 temp 대체 STOP을 함께 보고, `os.lstat` 오류(`PermissionError` 등)·`NotADirectoryError`는 STOP(fail-closed), 손상된 STOP 내용·디렉터리·dangling symlink도 STOP으로 센다. `clear_stop_markers()`/`QueueStore.set_stop(False)`/`worker.resume()`은 state-dir STOP·stop_dir STOP·temp 대체 STOP을 함께 지우고 제거 실패는 `STOP_CLEAR_FAILED`로 알린다. Orchestrator halt는 `stop_dir`에도 STOP을 쓴다.
+  - **사용량 원장 단조 비감소**: 고수위 증인을 `total_calls`만에서 `blocked_calls`·`paid_api_blocked`·`calls_by_agent`까지 확장(schema 2, schema 1 하위 호환). `witness_regressions()`가 같은 날짜 역행 필드를 이름 붙이고 `restore_candidate_reason(..., require_no_decrease=True)`가 전체 스냅샷 복구에서 낮은 후보를 거부한다. `BudgetGuard`는 복구·역행 클램프를 **잠금 안에서 즉시 디스크에 영속화**(`_finish_reload`, `_load`도 잠금 안)하고 `LEDGER_REGRESSION` 알림 이벤트를 만든다. 증인 쓰기 실패는 `BUDGET_STATE_UNWRITABLE` fail-closed. 손상·잠금 실패·쓰기 실패도 표준 알림 이벤트 생성.
+  - **시트 read 429·metrics**: `BatchReader(retry_policy=...)`로 읽기(`batch_get_values`/`get_values`)에도 `RetryPolicy`를 배선(Retry-After 우선·지수 백오프, 시도 횟수 정직 누적). 모니터링 별칭 메트릭 `coalesced_reads`·`429_retries`·`dedup_skipped_writes`를 최상위·섹션에 추가(기존 필드·schema 유지).
+  - **알림 스키마 연계** (신규 `lab/alert_events.py`): `lab-alert-event/1` 빌더·검증기·직렬화기와 인메모리 `AlertOutbox`(동일 코드 1시간·KST 하루 5건/P0 1건 예약·야간 22~08 P0만·억제 미갱신·ACK·재시도/DEAD_LETTER). `VOOY1-RP-005-FIELDS` 6필드 본문·제목, `PKL3-RP-008` `dedupe_key=alert:<CODE>:<YYYYMMDDTHH>`, `MUSE1-RP-025` 상태 문구, 동의/철회 `consent` 필드, `delivery.sent=false`·`live_verified=false` 고정. 이메일·전화·토큰·키 모양 마스킹. Orchestrator STOP/회로 차단/BudgetGuard 손상·역행이 합성 이벤트를 outbox와 `logs/orchestrator.jsonl`에 남긴다(실발송 0).
+  - Tests: **+37** (`tests/test_ops_hardening_2106.py`) → 전체 **564 passed, 6 subtests passed**, `tests.test_security` 2/2 OK. 미검증: 실제 Windows 재시작/ACL, 실발송·즉시 알림 수신, 부이 1 `GPT-LAB-1218-21-04` 초안 원문(시트 기록 기준 매핑), 실 Google 쿼터.
+
 ## 0.7.5
 - 피클 3 독립 교차검증(`REPORT PKL3-RP-006`)의 신규 결함 N1~N7 보강(`PKL1-RP-P0-04`). 범위는 지적 7건과 그 수정에 필요한 테스트뿐이며 실제 배포·PC 실행·원격 `--once`·`STOP` 해제·유료 API는 하지 않았다(0원).
   - **N1 전체 스냅샷 복구가 예산 카운터를 되돌리던 문제(중요)**: `worker.backup.recover()`/`restore_snapshot()`과 `scripts/backup_state.py` 기본 패스가 `orchestrator_budget.json`까지 증인·스키마 검증 없이 복원해 `BudgetGuard`의 K2를 우회했다. 이제 전체 복구에서도 카운터를 별도 보호한다 — 유효한 라이브 카운터는 항상 보존하고, 없거나 손상된 경우에만 후보가 스키마·미래 날짜·고수위 증인 규칙을 모두 통과해야 복원한다(`lab/budget_state.restore_candidate_reason`). 거부되면 `protected_skipped`에 이유를 남기고 판단은 `BudgetGuard`에 넘긴다(불통과 시 복구 제외). 보호를 끄는 CLI 플래그는 두지 않았다.

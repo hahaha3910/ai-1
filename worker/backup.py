@@ -45,6 +45,7 @@ from lab.budget_state import (
     restore_candidate_reason,
     validate_budget_state,
 )
+from lab import stop_state as _stop_state
 
 # ``validator(payload) -> reason | None``: a caller-supplied schema check used by
 # ``restore_file()`` so a snapshot that only *parses* (for example ``{}`` or a
@@ -78,7 +79,7 @@ LOG_DIR = "logs"
 # same schema + high-water witness rules ``BudgetGuard`` applies to a single-file
 # restore (``lab/budget_state.restore_candidate_reason``).
 BUDGET_COUNTER_KEY = "orchestrator_budget.json"
-STOP_FALLBACK_PREFIX = "ai-lab-STOP-"
+STOP_FALLBACK_PREFIX = _stop_state.STOP_FALLBACK_PREFIX
 
 
 class BackupError(RuntimeError):
@@ -437,12 +438,17 @@ def budget_counter_hold_back_reason(
     witness_status, witness, witness_reason = read_high_water(
         state / high_water_name(live_path), today=today
     )
+    # PKL1-RP-OPS-001: require_no_decrease=True (the default) also refuses a
+    # same-day snapshot whose counters are lower than the witness — restoring it
+    # would lower recorded usage on disk.  BudgetGuard then clamps/persists or
+    # fails closed.
     return restore_candidate_reason(
         candidate,
         today=today,
         witness_status=witness_status,
         witness=witness,
         witness_reason=str(witness_reason or ""),
+        require_no_decrease=True,
     )
 
 
@@ -519,12 +525,30 @@ def stop_fallback_path(state_dir: str | os.PathLike) -> Path:
 
     PKL1-RP-P0-04 N3: on a read-only state dir the ``STOP`` write failed and
     ``stop_files`` came back empty, so nothing at all recorded that the loop had
-    been halted.  The name is derived from the state dir path so the trace can be
-    traced back to it, and it stays inside the OS temp dir (no personal data).
+    been halted.  The derivation lives in ``lab.stop_state`` so the same marker
+    is recognised on restart (PKL1-RP-OPS-001).
     """
-    resolved = str(Path(state_dir).resolve())
-    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / (STOP_FALLBACK_PREFIX + digest + ".json")
+    return _stop_state.stop_fallback_path(state_dir)
+
+
+def stop_marker_present(state_dir: str | os.PathLike) -> bool:
+    """True when ``<state_dir>/STOP`` or its temp-dir fallback exists (fail-closed).
+
+    Any stat error other than “not found” also counts as STOP.  Restart-safe:
+    a halt recorded only in the temp-dir fallback is still honoured.
+    """
+    return _stop_state.stop_present(state_dir)
+
+
+def clear_stop_markers(
+    state_dir: str | os.PathLike,
+    *,
+    worker_dir: str | os.PathLike | None = None,
+) -> dict[str, Any]:
+    """Operator resume: remove the state-dir STOP, the worker-dir STOP and the temp
+    fallback marker together (PKL3-RP-008 R5 convention)."""
+    extras = [worker_dir] if worker_dir is not None else []
+    return _stop_state.clear_stop_markers(state_dir, extra_dirs=extras, fallback_key=state_dir)
 
 
 def write_stop_files(state_dir: str | os.PathLike, reason: str, worker_dir: str | os.PathLike | None = None) -> list[str]:
@@ -533,36 +557,10 @@ def write_stop_files(state_dir: str | os.PathLike, reason: str, worker_dir: str 
     When the state dir's own ``STOP`` cannot be written (read-only or full disk),
     a fallback marker is written under the OS temp dir instead and returned in the
     list, so the halt always leaves a trace somewhere (PKL1-RP-P0-04 N3).
+    ``lab.stop_state.stop_present`` recognises that fallback after a restart
+    (PKL1-RP-OPS-001).
     """
-    written: list[str] = []
-    payload = {"at": _iso_utc(datetime.now(timezone.utc).timestamp()), "reason": str(reason)[:200], "source": "backup_fail_closed"}
-    state_target = Path(state_dir) / "STOP"
-    targets = [state_target]
-    if worker_dir is not None:
-        targets.append(Path(worker_dir) / "STOP")
-    for target in targets:
-        try:
-            _atomic_json(target, payload)
-            written.append(str(target))
-        except OSError:
-            continue
-    if str(state_target) not in written:
-        fallback = stop_fallback_path(state_dir)
-        try:
-            _atomic_json(
-                fallback,
-                {
-                    **payload,
-                    "source": "backup_fail_closed_fallback",
-                    "intended_path": str(state_target),
-                    "state_dir": str(Path(state_dir).resolve()),
-                    "attempted": [str(item) for item in targets],
-                },
-            )
-            written.append(str(fallback))
-        except OSError:
-            pass
-    return written
+    return _stop_state.write_stop_files(state_dir, reason, worker_dir=worker_dir)
 
 
 def recover(

@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
+from . import stop_state as _stop_state
+
 SERVICE = "ai-lab-queue"
 SERVER_VERSION = "0.6.5"
 
@@ -425,18 +427,32 @@ class QueueStore:
     # STOP flag
     # ------------------------------------------------------------------
     def stop_requested(self) -> bool:
-        return self.stop_path.exists()
+        """Fail-closed STOP check (PKL1-RP-OPS-001).
+
+        Honours ``<state_dir>/STOP``, the temp-dir fallback marker written when
+        the state dir was read-only, and treats an unreadable STOP/stat failure
+        as STOP (``Path.exists()`` used to swallow PermissionError as False).
+        """
+        return _stop_state.stop_present(self.state_dir)
+
+    def stop_detail(self) -> dict:
+        """Diagnostic view of which STOP marker is active (read-only)."""
+        return _stop_state.stop_status(self.state_dir)
 
     def set_stop(self, active: bool, reason: str = "manual") -> dict:
         with self._lock:
             if active:
                 self.state_dir.mkdir(parents=True, exist_ok=True)
-                self.stop_path.write_text(
-                    json.dumps({"at": iso_utc(self.clock()), "reason": str(reason)[:200]}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-            elif self.stop_path.exists():
-                self.stop_path.unlink()
+                written = _stop_state.write_stop_files(self.state_dir, reason, now=self.clock())
+                if not written:
+                    raise QueueError("STOP_WRITE_FAILED", "STOP 기록을 쓰지 못했습니다", 500)
+            else:
+                # Resume clears the state-dir STOP and the temp-dir fallback
+                # marker together (PKL3-RP-008 R5); a hidden fallback STOP would
+                # otherwise keep the next process halted.
+                cleared = _stop_state.clear_stop_markers(self.state_dir)
+                if not cleared.get("ok"):
+                    raise QueueError("STOP_CLEAR_FAILED", "STOP 기록을 지우지 못했습니다", 500)
             return {"ok": True, "stop": self.stop_requested()}
 
     # ------------------------------------------------------------------

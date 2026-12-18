@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from lab.optimization import DailyCallBudget, RetryPolicy, TTLCache
 from lab.timeutil import iso_now
+from lab import stop_state as _stop_state
 
 from .guard import GIB, HARD_MIN_FREE_DISK_GB, ResourceGuard
 from .queue import HttpQueueTransport, QueueAuthError, QueueError, detect_api_style, resolve_token
@@ -278,23 +279,47 @@ class LocalWorker:
         return self.work_dir / self.config.stop_file
 
     def is_stopped(self) -> bool:
-        return self.stop_requested or self.stop_flag_path().exists()
+        """Fail-closed STOP (PKL1-RP-OPS-001): own flag, STOP marker or temp fallback.
+
+        A damaged STOP entry still counts and a stat error other than “not
+        found” is treated as STOP instead of quietly meaning “keep running”.
+        """
+        if self.stop_requested:
+            return True
+        return _stop_state.stop_present(self.work_dir)
 
     def request_stop(self, reason: str = "manual") -> str:
         self.stop_requested = True
-        self.stop_flag_path().write_text(json.dumps({"at": iso_now(), "reason": reason}), encoding="utf-8")
+        written = _stop_state.write_stop_files(self.work_dir, reason)
+        path = self.stop_flag_path()
+        if str(path) not in written and not path.exists():
+            # custom stop_file name: also write the canonical STOP marker
+            try:
+                path.write_text(json.dumps({"at": iso_now(), "reason": reason}), encoding="utf-8")
+            except OSError:
+                pass
         self._log("stop_requested", reason=reason)
-        return str(self.stop_flag_path())
+        return str(path)
 
     def resume(self) -> bool:
-        """Clear the STOP flag (own control file). Returns True if a flag was removed."""
-        self.stop_requested = False
+        """Clear the STOP flag and its temp-dir fallback together (own control file)."""
+        cleared = _stop_state.clear_stop_markers(self.work_dir)
         path = self.stop_flag_path()
-        if path.exists():
-            path.unlink()
+        removed = bool(cleared.get("removed"))
+        if path.exists() and cleared.get("ok"):
+            try:
+                path.unlink()
+                removed = True
+            except OSError:
+                return False
+        if not cleared.get("ok"):
+            # a marker could not be removed: stay fail-closed (do not resume)
+            self.stop_requested = True
+            return False
+        self.stop_requested = False
+        if removed:
             self._log("resumed")
-            return True
-        return False
+        return removed
 
     # ------------------------------------------------------------------
     # Heartbeat
