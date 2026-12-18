@@ -30,6 +30,7 @@
 | STOP 내용이 손상(`{broken`)되거나 STOP이 디렉터리·dangling symlink이면 해석에 따라 "없음"으로 오인할 수 있음. | lstat 상 **엔트리가 존재하면 무조건 STOP**. 손상 내용은 사유 텍스트로만 쓰고 판정은 STOP 유지(N8 R6). |
 | 해제 절차가 `<state_dir>/STOP`만 지움 → 숨은 temp 대체 STOP이 남아 다음 시작을 막음. | `clear_stop_markers()`/`backup.clear_stop_markers()`/`QueueStore.set_stop(False)`/`worker.resume()`이 state-dir STOP·stop_dir STOP·temp 대체 파일을 **함께** 제거하고, 제거 실패는 `ok=false`/`STOP_CLEAR_FAILED`로 알려 재개를 가장하지 않음(N8 R5). |
 | Orchestrator `_stop_outcome`이 `stop_dir`(워커 폴더)에 STOP을 쓰지 않음. | `write_stop_files(state_dir, reason, worker_dir=stop_dir)`로 양쪽에 기록(같은 경로 중복 기록은 제거). |
+| `LocalWorker.is_stopped()`가 `<work_dir>/STOP`만 확인해 `config.stop_file`(예: `HALT`) 마커를 무시(fail-open, `PKL3-RP-043 STOP-17`). | `stop_state.stop_status()`/`stop_present()`에 `extra_markers`를 추가하고 `LocalWorker.is_stopped()`·`request_stop()`·`resume()`·`read_status()`·CLI `--stop/--resume`이 `config.stop_file` 경로(상대경로는 `work_dir` 기준, 절대경로 그대로)를 함께 본다. 해당 경로의 dangling symlink·디렉터리·손상 내용·stat 오류는 STOP(fail-closed), `FileNotFoundError`만 없음. `write_marker()`는 기존 엔트리를 덮거나 symlink를 따라가지 않는다. |
 
 ### 2.2 사용량 원장(ledger) 단조 비감소 (monotonic non-decreasing)
 
@@ -76,7 +77,7 @@
 **코드 목록(카탈로그)**: `STOP_ACTIVE`, `CIRCUIT_OPEN`, `STATE_CORRUPT`, `STATE_UNWRITABLE`, `BUDGET_STATE_CORRUPT`, `BUDGET_STATE_UNWRITABLE`, `BUDGET_STATE_LOCKED`, `LEDGER_REGRESSION`(이상 P0), `DAILY_CALL_LIMIT`, `PAID_API_BLOCKED`, `RATE_LIMITED`, `TOKEN_EXPIRED`, `CONSENT_REQUIRED`, `CONSENT_REVOKED`, `TTL_EXPIRED`, `WINDOW_CHANGED`, `SENSITIVE_WINDOW`, `EGRESS_BLOCKED`, `TASK_ERROR`(P1), `CONSENT_GRANTED`(P2).
 사용자 조치 필요(True): STOP_ACTIVE·CIRCUIT_OPEN·상태/예산 손상·STATE_UNWRITABLE·TOKEN_EXPIRED·CONSENT_REQUIRED·TTL_EXPIRED·WINDOW_CHANGED·SENSITIVE_WINDOW·EGRESS_BLOCKED. 불필요(False): CONSENT_REVOKED·RATE_LIMITED·DAILY_CALL_LIMIT·PAID_API_BLOCKED·TASK_ERROR·CONSENT_GRANTED.
 
-**비밀·개인정보 위생**: 제목·본문·필드의 이메일·한국 휴대전화·`Bearer`·API 키 모양·40자 이상 토큰·`password=`류 값을 `[REDACTED]`로 마스킹하고 개행을 공백으로 접는다. `validate_alert_event`는 직렬화 결과에 그런 패턴이 남으면 거부한다.
+**비밀·개인정보 위생**(`PKL3-RP-043 ALT-04/06/07/08` 보강): 입력 텍스트의 제로폭·소프트하이픈·제어문자(`Cf`/`Cc`)를 먼저 제거·정규화한 뒤 다음을 `[REDACTED]`로 마스킹한다 — 이메일 · 국내/+82 국제·한글 인접 전화번호(모바일·지역번호) · 주민등록번호(하이픈 유무·외국인 7번째 자리 5-8 포함) · 로컬 파일 경로(Windows `C:\...`·UNC `\\...` · POSIX `/Users`·`/home`·`/var`·`/etc`·`/tmp` 등 · `%ENV%`·`~`) · `Bearer` · JWT · AWS `AKIA...` · Slack `xoxb-/xoxp-/xoxa-...` · Google `ya29.` · API 키 모양 · 40자 이상 토큰 · `password=`류 · 한국어 `비밀번호=`/`비번=`/`비밀번호는 ...`. `validate_alert_event`는 같은 정규화·패턴으로 직렬화 결과(JSON 이스케이프된 Windows 경로 포함)에 잔존 시 거부한다.
 
 **억제 게이트(`AlertOutbox`, `VOOY1-RP-PKLVOOY002` 준용)**: 같은 코드 1시간 1건(억제 건은 타이머 미갱신) · KST 하루 최대 5건(마지막 1건 P0 예약) · 야간 22:00~08:00 KST P0 전용 · ACK/재시도/DEAD_LETTER 기록 · `sent` 항상 0.
 
@@ -96,12 +97,12 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 PYTHONPATH=. python3 -m unittest tests.test_security -v
 ```
 
-- `pytest -q`: **564 passed, 6 subtests passed** (기존 527 + 신규 37; 3회 반복 동일).
-- 신규 테스트 `tests/test_ops_hardening_2106.py` 37건:
-  - STOP: 손상/디렉터리/dangling symlink STOP · stat 권한 오류 fail-closed(QueueStore/autostart/Supervisor) · 읽기전용 state_dir 대체 STOP **재시작 인지**·양쪽 마커 동시 해제 · 해제 실패 시 정지 유지 · stop_dir 기록
+- `pytest -q`: **573 passed, 6 subtests passed** (기존 527 + 신규 46; 3회 반복 동일).
+- 신규 테스트 `tests/test_ops_hardening_2106.py` 46건:
+  - STOP: 손상/디렉터리/dangling symlink STOP · stat 권한 오류 fail-closed(QueueStore/autostart/Supervisor) · 읽기전용 state_dir 대체 STOP **재시작 인지**·양쪽 마커 동시 해제 · 해제 실패 시 정지 유지 · stop_dir 기록 · **custom `stop_file`(`HALT`, 상대 하위경로, 절대경로) fail-closed·CLI `--stop/--resume`·`read_status`(4건)**
   - 원장: 같은 날 낮은 스냅샷 전체 복구 거부 · `BudgetGuard` 클램프 즉시 디스크 영속 + `LEDGER_REGRESSION` 알림 · 유효 카운터 역행 클램프·영속 · 확장 증인(blocked/paid/agent) 클램프 · 삭제 카운터 클램프·알림 1회 · 증인 쓰기 실패 fail-closed · 손상 알림 · 4스레드 동시 60회 유실 0 · schema1 하위 호환
   - 시트: read 429 Retry-After 재시도·소진·batch 429·AUTH 429 fail-closed · `coalesced_reads`/`429_retries`/`dedup_skipped_writes` 별칭
-  - 알림: P0 STOP 6필드·제목·dedupe 버킷·ACK·delivery NOT_SENT · 카탈로그 17코드 검증 · 동의/철회 필드 · 비밀 마스킹 · 길이 상한(6줄 보존) · 검증기 거부 · 네트워크 import 0 · outbox 중복/1시간/야간/일 5건/P0 예약/억제 미갱신/ACK/재시도/DEAD_LETTER · Orchestrator STOP·회로 차단·역행 알림 라우팅
+  - 알림: P0 STOP 6필드·제목·dedupe 버킷·ACK·delivery NOT_SENT · 카탈로그 17코드 검증 · 동의/철회 필드 · 비밀 마스킹 · 길이 상한(6줄 보존) · 검증기 거부 · 네트워크 import 0 · outbox 중복/1시간/야간/일 5건/P0 예약/억제 미갱신/ACK/재시도/DEAD_LETTER · Orchestrator STOP·회로 차단·역행 알림 라우팅 · **마스킹 회귀: +82/한글 인접/제로폭 전화·주민등록번호(하이픈 유무·외국인)·Windows/UNC/POSIX 경로·AWS/Slack/Google/JWT·한글 비밀번호=(5건)**
 - 비밀 스캔: `tests.test_security` 2/2 OK(저장소 전체 이메일·전화·토큰·키 패턴 0건).
 
 ## 5. 미검증 / 한계 (정직)

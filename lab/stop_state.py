@@ -54,6 +54,8 @@ __all__ = [
     "stop_present",
     "clear_stop_markers",
     "write_stop_files",
+    "write_marker",
+    "marker_path_present",
     "marker_reason",
 ]
 
@@ -104,28 +106,52 @@ def marker_reason(path: Path) -> str:
     return "non_object_stop_marker"
 
 
+def marker_path_present(path: str | os.PathLike) -> bool:
+    """Fail-closed presence check for one marker path (PKL3-RP-043 STOP-17).
+
+    Only a genuine ``FileNotFoundError`` means "no marker"; an entry that is
+    present (regular file, directory, dangling symlink, damaged content) or a
+    stat failure (permission/ACL error) all count as a marker.
+    """
+    status, _detail = _lstat(Path(path))
+    return status != "missing"
+
+
 def stop_status(
     work_dir: str | os.PathLike,
     *,
     fallback_key: str | os.PathLike | None = None,
+    extra_markers: Iterable[str | os.PathLike] = (),
 ) -> dict[str, Any]:
     """Return the fail-closed STOP status for ``work_dir``.
 
     ``fallback_key`` is the state dir the temp-dir fallback marker is derived
     from; it defaults to ``work_dir`` itself.  The fallback is always consulted
     so a process that restarted after a read-only-dir halt still sees STOP.
+    ``extra_markers`` are additional marker paths (for example the worker's
+    custom ``config.stop_file`` such as ``HALT``); they follow the same
+    fail-closed rule as the canonical ``STOP``.
     """
     folder = Path(work_dir)
     stop_path = folder / STOP_FILENAME
     fallback = stop_fallback_path(fallback_key if fallback_key is not None else folder)
+    extra_paths: list[Path] = []
+    for item in extra_markers or ():
+        candidate = Path(item)
+        if candidate in (stop_path, fallback) or candidate in extra_paths:
+            continue
+        extra_paths.append(candidate)
     result: dict[str, Any] = {
         "stop": False,
         "present": False,
         "fallback_present": False,
+        "extra_present": False,
+        "extra_markers": [str(path) for path in extra_paths],
         "unreadable": False,
         "path": str(stop_path),
         "fallback_path": str(fallback),
         "reason": "",
+        "detail": "",
     }
     status, detail = _lstat(stop_path)
     if status == "present":
@@ -136,6 +162,19 @@ def stop_status(
         result["unreadable"] = True
         result["stop"] = True
         result["reason"] = "stop_stat_failed:" + detail
+
+    for extra_path in extra_paths:
+        ex_status, ex_detail = _lstat(extra_path)
+        if ex_status == "present":
+            result["extra_present"] = True
+            result["stop"] = True
+            if not result["reason"]:
+                result["reason"] = "custom_stop_file_present"
+        elif ex_status == "unreadable":
+            result["unreadable"] = True
+            result["stop"] = True
+            if not result["reason"]:
+                result["reason"] = "custom_stop_stat_failed:" + ex_detail
 
     fb_status, fb_detail = _lstat(fallback)
     if fb_status == "present":
@@ -151,6 +190,11 @@ def stop_status(
 
     if result["present"]:
         result["detail"] = marker_reason(stop_path)
+    elif result["extra_present"]:
+        for extra_path in extra_paths:
+            if _lstat(extra_path)[0] == "present":
+                result["detail"] = marker_reason(extra_path)
+                break
     elif result["fallback_present"]:
         result["detail"] = marker_reason(fallback)
     return result
@@ -160,9 +204,10 @@ def stop_present(
     work_dir: str | os.PathLike,
     *,
     fallback_key: str | os.PathLike | None = None,
+    extra_markers: Iterable[str | os.PathLike] = (),
 ) -> bool:
     """Fail-closed boolean form of :func:`stop_status`."""
-    return bool(stop_status(work_dir, fallback_key=fallback_key)["stop"])
+    return bool(stop_status(work_dir, fallback_key=fallback_key, extra_markers=extra_markers)["stop"])
 
 
 def clear_stop_markers(
@@ -170,17 +215,23 @@ def clear_stop_markers(
     *,
     extra_dirs: Iterable[str | os.PathLike] = (),
     fallback_key: str | os.PathLike | None = None,
+    extra_markers: Iterable[str | os.PathLike] = (),
 ) -> dict[str, Any]:
     """Remove STOP markers for a deliberate resume (both state and fallback).
 
     Resume is an operator action; it must clear the state-dir ``STOP``, any
-    extra worker dir ``STOP`` and the temp-dir fallback marker together, or a
-    hidden temp STOP would keep the next started process halted.  Failures are
-    reported in ``failed`` (``ok`` is False) instead of pretending to resume.
+    extra worker dir ``STOP``, custom marker paths (``extra_markers``) and the
+    temp-dir fallback marker together, or a hidden temp STOP would keep the
+    next started process halted.  Failures are reported in ``failed`` (``ok``
+    is False) instead of pretending to resume.
     """
     targets: list[Path] = [Path(work_dir) / STOP_FILENAME]
     for extra in extra_dirs:
         candidate = Path(extra) / STOP_FILENAME
+        if candidate not in targets:
+            targets.append(candidate)
+    for extra_marker in extra_markers:
+        candidate = Path(extra_marker)
         if candidate not in targets:
             targets.append(candidate)
     fallback = stop_fallback_path(fallback_key if fallback_key is not None else work_dir)
@@ -202,6 +253,33 @@ def clear_stop_markers(
             continue
         removed.append(str(target))
     return {"ok": not failed, "removed": removed, "failed": failed}
+
+
+def _marker_payload(reason: str, source: str, *, now: float | None = None) -> dict[str, Any]:
+    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
+    return {
+        "at": datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds"),
+        "reason": str(reason)[:200],
+        "source": source,
+    }
+
+
+def write_marker(path: str | os.PathLike, reason: str, *, now: float | None = None) -> bool:
+    """Atomically write one STOP marker unless an entry already exists there.
+
+    An existing entry (regular file, directory, dangling symlink) already
+    counts as STOP and is never overwritten or followed.  Returns True only
+    when a new marker was written.
+    """
+    target = Path(path)
+    status, _detail = _lstat(target)
+    if status != "missing":
+        return False
+    try:
+        _atomic_json(target, _marker_payload(reason, "stop_marker", now=now))
+    except OSError:
+        return False
+    return True
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -237,12 +315,7 @@ def write_stop_files(
     restarted process stays stopped.
     """
     written: list[str] = []
-    epoch = float(now if now is not None else datetime.now(timezone.utc).timestamp())
-    payload = {
-        "at": datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds"),
-        "reason": str(reason)[:200],
-        "source": "backup_fail_closed",
-    }
+    payload = _marker_payload(reason, "backup_fail_closed", now=now)
     state_target = Path(state_dir) / STOP_FILENAME
     targets = [state_target]
     if worker_dir is not None:

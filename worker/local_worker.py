@@ -67,6 +67,23 @@ def default_work_dir() -> str:
     return str(Path.home() / ".ai-lab-worker")
 
 
+def resolve_stop_file(work_dir: Path, stop_file: str) -> Path:
+    """Resolve ``config.stop_file`` (PKL3-RP-043 STOP-17).
+
+    An absolute path is used as-is; a relative path is anchored at
+    ``work_dir``.  Parent traversal (``..``) stays rejected.
+    """
+    raw = str(stop_file or "").strip()
+    if not raw:
+        raise ValueError("stop_file must not be empty")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    if any(part == ".." for part in candidate.parts):
+        raise ValueError("stop_file must stay inside the work folder or be an absolute path")
+    return Path(work_dir) / candidate
+
+
 def _as_number(value: Any, name: str = "value") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TaskRejected(f"{name} must be a number")
@@ -123,8 +140,12 @@ class WorkerConfig:
         if str(self.api_style).strip().lower() not in ("auto", "routes", "exec"):
             raise ValueError("api_style must be 'auto', 'routes' or 'exec'")
         self.api_style = str(self.api_style).strip().lower()
-        if Path(self.stop_file).name != self.stop_file:
-            raise ValueError("stop_file must be a plain filename inside the work folder")
+        raw_stop_file = str(self.stop_file or "").strip()
+        if raw_stop_file == "":
+            raise ValueError("stop_file must not be empty")
+        stop_candidate = Path(raw_stop_file)
+        if not stop_candidate.is_absolute() and any(part == ".." for part in stop_candidate.parts):
+            raise ValueError("stop_file must stay inside the work folder or be an absolute path")
         if Path(self.sandbox_subdir).name != self.sandbox_subdir:
             raise ValueError("sandbox_subdir must be a single folder name")
 
@@ -276,46 +297,39 @@ class LocalWorker:
     # Emergency stop (STOP file or flag)
     # ------------------------------------------------------------------
     def stop_flag_path(self) -> Path:
-        return self.work_dir / self.config.stop_file
+        return resolve_stop_file(self.work_dir, self.config.stop_file)
 
     def is_stopped(self) -> bool:
-        """Fail-closed STOP (PKL1-RP-OPS-001): own flag, STOP marker or temp fallback.
+        """Fail-closed STOP (PKL1-RP-OPS-001, PKL3-RP-043 STOP-17).
 
-        A damaged STOP entry still counts and a stat error other than “not
-        found” is treated as STOP instead of quietly meaning “keep running”.
+        Checks own flag, the canonical ``STOP`` marker, the configured
+        ``stop_file`` marker (e.g. ``HALT``) and the temp fallback together.
+        A dangling symlink, directory, damaged content or stat error at any of
+        them still counts as STOP instead of quietly meaning “keep running”.
         """
         if self.stop_requested:
             return True
-        return _stop_state.stop_present(self.work_dir)
+        return _stop_state.stop_present(self.work_dir, extra_markers=[self.stop_flag_path()])
 
     def request_stop(self, reason: str = "manual") -> str:
         self.stop_requested = True
         written = _stop_state.write_stop_files(self.work_dir, reason)
         path = self.stop_flag_path()
-        if str(path) not in written and not path.exists():
-            # custom stop_file name: also write the canonical STOP marker
-            try:
-                path.write_text(json.dumps({"at": iso_now(), "reason": reason}), encoding="utf-8")
-            except OSError:
-                pass
+        if str(path) not in written:
+            # custom stop_file name (relative to work_dir or absolute): write it too
+            if _stop_state.write_marker(path, reason):
+                written.append(str(path))
         self._log("stop_requested", reason=reason)
         return str(path)
 
     def resume(self) -> bool:
-        """Clear the STOP flag and its temp-dir fallback together (own control file)."""
-        cleared = _stop_state.clear_stop_markers(self.work_dir)
-        path = self.stop_flag_path()
-        removed = bool(cleared.get("removed"))
-        if path.exists() and cleared.get("ok"):
-            try:
-                path.unlink()
-                removed = True
-            except OSError:
-                return False
+        """Clear the STOP flag, custom marker and temp-dir fallback together (own control files)."""
+        cleared = _stop_state.clear_stop_markers(self.work_dir, extra_markers=[self.stop_flag_path()])
         if not cleared.get("ok"):
             # a marker could not be removed: stay fail-closed (do not resume)
             self.stop_requested = True
             return False
+        removed = bool(cleared.get("removed"))
         self.stop_requested = False
         if removed:
             self._log("resumed")
@@ -763,11 +777,16 @@ def read_status(config: WorkerConfig) -> dict:
     work_dir = config.resolve_work_dir()
     state_path = work_dir / "state" / "worker_state.json"
     budget_path = work_dir / "state" / "budget.json"
+    stop_path = resolve_stop_file(work_dir, config.stop_file)
+    stop_detail = _stop_state.stop_status(work_dir, extra_markers=[stop_path])
     status: dict[str, Any] = {
         "worker_id": config.worker_id,
         "agent_id": config.agent_id,
         "work_dir": str(work_dir),
-        "stop_flag": (work_dir / config.stop_file).exists(),
+        "stop_flag": _stop_state.marker_path_present(stop_path),
+        "stop_file_path": str(stop_path),
+        "stop_present": bool(stop_detail["stop"]),
+        "stop_reason": str(stop_detail.get("reason") or ""),
         "queue_url_configured": bool(config.queue_url),
         "api_style": config.api_style,
         "api_style_resolved": detect_api_style(config.queue_url) if config.api_style == "auto" and config.queue_url else config.api_style,
@@ -803,20 +822,19 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config(args.config)
     work_dir = config.resolve_work_dir()
+    stop_path = resolve_stop_file(work_dir, config.stop_file)
     if args.stop:
         work_dir.mkdir(parents=True, exist_ok=True)
-        path = work_dir / config.stop_file
-        path.write_text(json.dumps({"at": iso_now(), "reason": "cli"}), encoding="utf-8")
-        print(json.dumps({"ok": True, "stop_file": str(path)}, ensure_ascii=False))
+        written = _stop_state.write_stop_files(work_dir, "cli")
+        if str(stop_path) not in written and _stop_state.write_marker(stop_path, "cli"):
+            written.append(str(stop_path))
+        print(json.dumps({"ok": True, "stop_file": str(stop_path), "written": written}, ensure_ascii=False))
         return 0
     if args.resume:
-        path = work_dir / config.stop_file
-        removed = False
-        if path.exists():
-            path.unlink()
-            removed = True
-        print(json.dumps({"ok": True, "resumed": removed}, ensure_ascii=False))
-        return 0
+        cleared = _stop_state.clear_stop_markers(work_dir, extra_markers=[stop_path])
+        ok = bool(cleared.get("ok"))
+        print(json.dumps({"ok": ok, "resumed": ok and bool(cleared.get("removed")), "cleared": cleared}, ensure_ascii=False))
+        return 0 if ok else 1
     if args.status:
         print(json.dumps(read_status(config), ensure_ascii=False, indent=2))
         return 0

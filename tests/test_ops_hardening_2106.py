@@ -37,6 +37,10 @@ from lab.sheets_bridge import MemorySheetsBackend, RateLimitError
 from lab.sheets_transport import RetryPolicy, SheetsTransport, WriteQueue
 from tests.support import FakeClock
 from worker import autostart, backup
+from worker.guard import ResourceSnapshot
+from worker.local_worker import LocalWorker, WorkerConfig, read_status
+from worker.local_worker import main as worker_main
+from worker.queue import InMemoryQueueTransport
 
 KST = alert_events.KST
 RANGE_A = "MESSAGES!A1:C3"
@@ -844,6 +848,202 @@ class OrchestratorAlertIntegrationTests(TempDirCase):
         snap = orch.alert_snapshot()
         self.assertIn("LEDGER_REGRESSION", snap["last_codes"])
         self.assertEqual(snap["sent"], 0)
+
+
+# ---------------------------------------------------------------------------
+# 5. PKL3-RP-043 follow-up: custom stop_file (STOP-17) + alert masking P2s
+# ---------------------------------------------------------------------------
+class _StaticProbe:
+    def snapshot(self) -> ResourceSnapshot:
+        return ResourceSnapshot(
+            disk_free_gb=120.0, disk_total_gb=500.0, ram_used_percent=10.0,
+            gpu_available=False, gpu_name="", captured_at=0.0,
+        )
+
+
+class CustomStopFileTests(TempDirCase):
+    def _make_worker(self, stop_file: str):
+        work = self.dir / "worker"
+        config = WorkerConfig(
+            worker_id="win-pc-01", agent_id="pickle-1", work_dir=str(work),
+            stop_file=stop_file, poll_interval_seconds=30.0, heartbeat_interval_seconds=60.0,
+            daily_call_budget=5, reserve_for_user=2, cache_ttl_seconds=300.0,
+        )
+        worker = LocalWorker(
+            config, InMemoryQueueTransport(), probe=_StaticProbe(),
+            clock=lambda: 1000.0, sleep=lambda _seconds: None,
+        )
+        return worker, config, work
+
+    def test_custom_stop_file_marker_is_honoured_fail_closed(self):
+        worker, _config, work = self._make_worker("HALT")
+        self.assertFalse(worker.is_stopped())
+        halt = work / "HALT"
+        halt.write_text("{}", encoding="utf-8")
+        self.assertTrue(worker.is_stopped())
+        # a stopped worker must not poll the queue
+        outcome = worker.poll_once()
+        self.assertTrue(outcome.get("stopped"))
+        self.assertEqual(worker.transport.pending, [])
+        # damaged content, a directory and a dangling symlink still mean STOP
+        halt.write_text("{broken", encoding="utf-8")
+        self.assertTrue(worker.is_stopped())
+        halt.unlink()
+        halt.mkdir()
+        self.assertTrue(worker.is_stopped())
+        halt.rmdir()
+        if hasattr(os, "symlink"):
+            os.symlink(str(work / "missing-target"), str(halt))
+            self.assertTrue(worker.is_stopped())
+            halt.unlink()
+        self.assertFalse(worker.is_stopped())
+        # request_stop writes STOP + HALT; resume clears both together
+        worker.request_stop("custom marker")
+        self.assertTrue(halt.is_file())
+        self.assertTrue((work / "STOP").is_file())
+        self.assertTrue(worker.resume())
+        self.assertFalse(halt.exists())
+        self.assertFalse((work / "STOP").exists())
+        self.assertFalse(worker.is_stopped())
+
+    def test_custom_stop_file_relative_subpath_and_absolute_path(self):
+        worker, _config, work = self._make_worker("cfg/HALT")
+        halt = work / "cfg" / "HALT"
+        halt.parent.mkdir(parents=True, exist_ok=True)
+        halt.write_text("{}\n", encoding="utf-8")
+        self.assertTrue(worker.is_stopped())
+        status = read_status(worker.config)
+        self.assertTrue(status["stop_flag"])
+        self.assertTrue(status["stop_present"])
+        self.assertEqual(status["stop_file_path"], str(halt))
+        # absolute path is used as-is (not anchored under work_dir)
+        outside = self.dir / "elsewhere" / "HALT_ABS"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_text("{}", encoding="utf-8")
+        worker2, _config2, _work2 = self._make_worker(str(outside))
+        self.assertEqual(worker2.stop_flag_path(), outside)
+        self.assertTrue(worker2.is_stopped())
+        worker2.request_stop("abs")
+        self.assertTrue(worker2.resume())
+        self.assertFalse(outside.exists())
+
+    def test_custom_stop_file_cli_stop_and_resume(self):
+        work = self.dir / "cli-worker"
+        work.mkdir()
+        config_path = self.dir / "worker.json"
+        config_path.write_text(
+            json.dumps({"work_dir": str(work), "stop_file": "HALT", "queue_url": ""}), encoding="utf-8"
+        )
+        self.assertEqual(worker_main(["--config", str(config_path), "--stop"]), 0)
+        self.assertTrue((work / "HALT").is_file())
+        self.assertTrue(stop_state.stop_present(work, extra_markers=[work / "HALT"]))
+        self.assertEqual(worker_main(["--config", str(config_path), "--resume"]), 0)
+        self.assertFalse((work / "HALT").exists())
+        self.assertFalse(stop_state.stop_present(work, extra_markers=[work / "HALT"]))
+
+    def test_custom_stop_file_stat_failure_is_fail_closed(self):
+        worker, _config, work = self._make_worker("HALT")
+        real_lstat = os.lstat
+
+        def flaky_lstat(path, *args, **kwargs):
+            if Path(path).name == "HALT":
+                raise PermissionError("ACL denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("lab.stop_state.os.lstat", side_effect=flaky_lstat):
+            self.assertTrue(worker.is_stopped())
+            self.assertTrue(stop_state.stop_present(work, extra_markers=[work / "HALT"]))
+
+
+class AlertMaskingRegressionTests(unittest.TestCase):
+    def _assert_masked(self, text: str, secret: str) -> None:
+        masked = alert_events.sanitize_alert_text(text, limit=400)
+        self.assertNotIn(secret, masked)
+        self.assertIn("[REDACTED]", masked)
+
+    def test_intl_hangul_adjacent_zero_width_phone_masking(self):
+        plus82 = "+82 10-" + "1234-" + "5678"
+        self._assert_masked("연락 " + plus82 + " 로 연락", plus82)
+        plus82_dash = "+82-010-" + "2345-" + "6789"
+        self._assert_masked("국제 " + plus82_dash, plus82_dash)
+        adjacent = "010-" + "5678-" + "1234"
+        self._assert_masked("연락처" + adjacent + "입니다", adjacent)
+        dotted = "02-" + "555-" + "6666"
+        self._assert_masked("사무실 " + dotted, dotted)
+        zero_width = "010\u200b-" + "2222\u00ad-" + "3333"
+        self._assert_masked("제로폭 " + zero_width, "2222")
+
+    def test_resident_registration_number_masking(self):
+        with_hyphen = "900101-" + "1234567"
+        self._assert_masked("주민 " + with_hyphen + " 확인", with_hyphen)
+        without_hyphen = "850505" + "2345678"
+        self._assert_masked("주민 " + without_hyphen, without_hyphen)
+        foreigner = "900101-" + "5234567"
+        self._assert_masked("외국인 " + foreigner, foreigner)
+
+    def test_local_file_path_masking(self):
+        win = "C:\\" + "Users\\" + "alice\\" + "secret.txt"
+        self._assert_masked("파일 " + win + " 열기", win)
+        unc = "\\\\" + "fileserver\\" + "share\\" + "credit.csv"
+        self._assert_masked("공유 " + unc, unc)
+        for posix in (
+            "/Users/" + "alice/.ssh/id_rsa",
+            "/home/" + "bob/.bashrc",
+            "/var/" + "log/app.log",
+            "/etc/" + "passwd",
+            "/tmp/" + "upload.bin",
+        ):
+            self._assert_masked("경로 " + posix, posix)
+
+    def test_cloud_tokens_jwt_and_korean_password_masking(self):
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        self._assert_masked("AWS " + aws, aws)
+        slack_bot = "xoxb-" + "123456789012-abcdefghijk"
+        self._assert_masked("Slack " + slack_bot, slack_bot)
+        slack_user = "xoxp-" + "223344556677-zyxwvutsrq"
+        self._assert_masked("Slack " + slack_user, slack_user)
+        google = "ya29." + "a0AfH6SMBx1234567890"
+        self._assert_masked("Google " + google, google)
+        jwt = (
+            "eyJ" + "hbGciOiJIUzI1NiJ9."
+            + "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            + "SflKxwRJSMeKKF2Q" + "T4fwpMeJf36POk6yJV"
+        )
+        self._assert_masked("JWT " + jwt, "hbGciOiJIUzI1NiJ9")
+        for text, secret in (
+            ("비밀번호=" + "abc123456", "abc123456"),
+            ("비번:" + "pass9876", "pass9876"),
+            ("비밀번호는 " + "hunter2" + " 입니다", "hunter2"),
+        ):
+            self._assert_masked(text, secret)
+
+    def test_masked_event_validates_and_unmasked_event_is_rejected(self):
+        moment = kst_epoch(2026, 12, 18, 12, 0)
+        secret_text = (
+            "연락처010-" + "1234-" + "5678 "
+            + "C:\\" + "Users\\" + "alice\\" + "x.txt "
+            + "900101-" + "1234567 "
+            + "AKIA" + "IOSFODNN7EXAMPLE "
+            + "비밀번호=" + "abc123456"
+        )
+        event = alert_events.build_alert_event("TASK_ERROR", now=moment, summary=secret_text, scope=secret_text)
+        self.assertEqual(alert_events.validate_alert_event(event), [])
+        serialized = json.dumps(event, ensure_ascii=False)
+        for leaked in ("1234-" + "5678", "alice", "1234567", "IOSFODNN7EXAMPLE", "abc123456"):
+            self.assertNotIn(leaked, serialized)
+        # a hand-built event that bypasses sanitize is rejected by the validator
+        bad_phone = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad_phone["fields"]["impact_scope"] = "연락처010-" + "1234-" + "5678"
+        self.assertTrue(any("phone" in p for p in alert_events.validate_alert_event(bad_phone)))
+        bad_path = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad_path["fields"]["impact_scope"] = "C:\\" + "Users\\" + "alice\\" + "x.txt"
+        self.assertTrue(any("path" in p for p in alert_events.validate_alert_event(bad_path)))
+        bad_rrn = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad_rrn["fields"]["impact_scope"] = "900101-" + "1234567"
+        self.assertTrue(any("resident_number" in p for p in alert_events.validate_alert_event(bad_rrn)))
+        bad_kv = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad_kv["fields"]["impact_scope"] = "비밀번호=" + "abc123456"
+        self.assertTrue(any("kr_secret_kv" in p for p in alert_events.validate_alert_event(bad_kv)))
 
 
 if __name__ == "__main__":

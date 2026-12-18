@@ -36,6 +36,7 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -58,30 +59,118 @@ TITLE_MAX_CHARS = 120
 DEFAULT_DEDUP_WINDOW_SECONDS = 3600
 
 # --- content hygiene (no secrets / personal data in an alert) ---------------
+# PKL3-RP-043 ALT-04/06/07/08: broaden masking beyond the first five patterns.
+# Text is normalised first by dropping Unicode format/control characters
+# (zero-width space/joiner, soft hyphen, bidi controls...) so a secret cannot
+# hide behind them; validate_alert_event runs the same normalisation.
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_KR_PHONE_RE = re.compile(r"\b01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}\b")
+# Korean phone numbers: domestic mobile/landline (010-####-####, 02-###-####)
+# and +82 international (+82 10-####-####, +82-010-...).  No \b: Hangul glyphs
+# are word chars in Python re, so "연락처010-..." has no word boundary.
+_KR_PHONE_RE = re.compile(
+    r"(?<![0-9])(?:"
+    r"(?:\+?82[-.\s]?0?|0)(?:1[016789]|[2-9]\d?)|"
+    r"1[016789]"
+    r")[-.\s]?\d{3,4}[-.\s]?\d{4}(?![0-9])"
+)
+# Korean resident registration number (주민등록번호): 6 birth digits + optional
+# hyphen + 7 serial digits.  The 7th digit is 1-4 for citizens and 5-8 for
+# registered foreigners (외국인등록번호), so allow 1-8.
+_RRN_RE = re.compile(r"(?<![0-9])\d{6}[- ]?[1-8]\d{6}(?![0-9])")
+# Local filesystem paths: Windows drive/UNC, POSIX user/system dirs, env-home.
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|?*]+")
+_UNC_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])[\\/]{2}[^\s\\/\"'<>|?*]+[\\/][^\s\"'<>|?*]+")
+_ENV_PATH_RE = re.compile(r"(?:%[A-Za-z_][A-Za-z0-9_]*%|\$[A-Za-z_][A-Za-z0-9_]*|~)[\\/][^\s\"'<>|?*]+")
+_POSIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/])/(?:Users|home|var|etc|tmp|root|opt|mnt|srv|private|Volumes|Library|Applications|workspace|run|proc|sys|dev|data)(?:/[^\s\"'<>|?*]+)*"
+)
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}")
-_KEYLIKE_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{20,}|(?:ghp_|gho_|ghs_|github_pat_)[0-9A-Za-z_]{10,}|sk-[A-Za-z0-9_\-]{10,})")
-_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
+_AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}(?![A-Za-z0-9])")
+_SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9_-]{4,}")
+_GOOGLE_OAUTH_RE = re.compile(r"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_\-=]{4,}")
+_JWT_RE = re.compile(r"(?<![A-Za-z0-9_\-=])eyJ[A-Za-z0-9_\-=]*\.[A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]*")
+_KEYLIKE_RE = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{20,}|"
+    r"(?:ghp_|gho_|ghs_|github_pat_)[0-9A-Za-z_]{10,}|"
+    r"sk-[A-Za-z0-9_\-]{10,}|"
+    r"eyJ[A-Za-z0-9_\-]{12,})"
+)
+_KR_SECRET_RE = re.compile(r"(?:비밀\s*번호|비번|패스워드|암호)\s*(?:[:=：]|은|는|이|가)\s*\S+")
 _SECRET_WORD_RE = re.compile(r"(?i)(password|passwd|token|secret|api[_-]?key|authorization)\s*[:=]\s*\S+")
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
+# Invisible characters not always classified as Cf across Python versions.
+_ZERO_WIDTH_EXTRA = {"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u180e"}
 REDACTED = "[REDACTED]"
+
+# Masking order matters: paths first so long path segments are not half-masked.
+_MASK_PATTERNS = (
+    _WIN_PATH_RE,
+    _UNC_PATH_RE,
+    _ENV_PATH_RE,
+    _POSIX_PATH_RE,
+    _EMAIL_RE,
+    _KR_PHONE_RE,
+    _RRN_RE,
+    _BEARER_RE,
+    _JWT_RE,
+    _AWS_KEY_RE,
+    _SLACK_TOKEN_RE,
+    _GOOGLE_OAUTH_RE,
+    _KEYLIKE_RE,
+    _KR_SECRET_RE,
+    _SECRET_WORD_RE,
+    _LONG_TOKEN_RE,
+)
+
+_VALIDATE_PATTERNS = (
+    ("email", _EMAIL_RE),
+    ("phone", _KR_PHONE_RE),
+    ("resident_number", _RRN_RE),
+    ("win_path", _WIN_PATH_RE),
+    ("unc_path", _UNC_PATH_RE),
+    ("env_path", _ENV_PATH_RE),
+    ("posix_path", _POSIX_PATH_RE),
+    ("bearer", _BEARER_RE),
+    ("jwt", _JWT_RE),
+    ("aws_key", _AWS_KEY_RE),
+    ("slack_token", _SLACK_TOKEN_RE),
+    ("google_oauth", _GOOGLE_OAUTH_RE),
+    ("keylike", _KEYLIKE_RE),
+    ("kr_secret_kv", _KR_SECRET_RE),
+    ("secret_kv", _SECRET_WORD_RE),
+    ("long_token", _LONG_TOKEN_RE),
+)
+
+
+def _normalize_alert_text(value: Any) -> str:
+    """Drop invisible format/control characters and fold whitespace to spaces."""
+    text = "" if value is None else str(value)
+    out: list[str] = []
+    for ch in text:
+        if ch.isspace():
+            out.append(" ")
+            continue
+        if ch in _ZERO_WIDTH_EXTRA:
+            continue
+        category = unicodedata.category(ch)
+        if category in ("Cf", "Cc", "Cs", "Co", "Cn"):
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 def sanitize_alert_text(value: Any, *, limit: int = 200) -> str:
     """Mask secret-shaped text, collapse newlines, and truncate to ``limit``.
 
     Alerts carry one-line summaries and counts only.  Anything that looks like
-    an e-mail address, phone number, bearer token, API key or ``key=value``
-    secret is replaced before the text reaches the event.
+    an e-mail address, phone number (domestic or +82), resident registration
+    number, local file path, bearer/API token (AWS/Slack/Google/JWT), or
+    ``key=value`` / Korean ``비밀번호=`` secret is replaced before the text
+    reaches the event.
     """
-    text = "" if value is None else str(value)
-    text = text.replace("\r", " ").replace("\n", " ").strip()
-    text = _EMAIL_RE.sub(REDACTED, text)
-    text = _KR_PHONE_RE.sub(REDACTED, text)
-    text = _BEARER_RE.sub(REDACTED, text)
-    text = _KEYLIKE_RE.sub(REDACTED, text)
-    text = _SECRET_WORD_RE.sub(REDACTED, text)
-    text = _LONG_TOKEN_RE.sub(REDACTED, text)
+    text = _normalize_alert_text(value).strip()
+    for pattern in _MASK_PATTERNS:
+        text = pattern.sub(REDACTED, text)
     text = re.sub(r"\s{2,}", " ", text)
     max_len = max(1, int(limit))
     if len(text) > max_len:
@@ -469,15 +558,13 @@ def validate_alert_event(event: Any) -> list[str]:
         if delivery.get("status") != "NOT_SENT":
             problems.append("delivery.status must be NOT_SENT")
     serialized = json.dumps(event, ensure_ascii=False)
-    for name, pattern in (
-        ("email", _EMAIL_RE),
-        ("phone", _KR_PHONE_RE),
-        ("bearer", _BEARER_RE),
-        ("keylike", _KEYLIKE_RE),
-        ("long_token", _LONG_TOKEN_RE),
-        ("secret_kv", _SECRET_WORD_RE),
-    ):
-        if pattern.search(serialized):
+    scan_texts = [serialized]
+    if "\\\\" in serialized:
+        # JSON escapes Windows backslashes (C:\\Users -> C:\\\\Users); also scan the unescaped form
+        scan_texts.append(serialized.replace("\\\\", "\\"))
+    normalized_scan = [_normalize_alert_text(text) for text in scan_texts]
+    for name, pattern in _VALIDATE_PATTERNS:
+        if any(pattern.search(text) for text in normalized_scan):
             problems.append("forbidden content in event: " + name)
     return problems
 
