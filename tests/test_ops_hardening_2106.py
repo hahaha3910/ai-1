@@ -23,6 +23,7 @@ import re
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -787,6 +788,131 @@ class AlertOutboxTests(unittest.TestCase):
         self.assertEqual(snap["dead_lettered"], 1)
         self.assertEqual(snap["sent"], 0)
 
+    def test_hourly_cap_non_critical_emits_one_bundled_summary(self):
+        outbox = alert_events.AlertOutbox()
+        base = kst_epoch(2026, 12, 19, 10, 0)
+        codes = (
+            "RATE_LIMITED", "TOKEN_EXPIRED", "TASK_ERROR", "EGRESS_BLOCKED", "WINDOW_CHANGED",
+            "SENSITIVE_WINDOW", "TTL_EXPIRED", "CONSENT_REQUIRED", "DAILY_CALL_LIMIT", "PAID_API_BLOCKED",
+        )
+        decisions = []
+        for index, code in enumerate(codes):
+            moment = base + index * 30
+            decisions.append(outbox.submit(self._event(code, moment), now=moment))
+        # first five non-P0 alerts fill the KST hour bucket
+        self.assertEqual([d["decision"] for d in decisions[:5]], ["EMIT"] * 5)
+        # overflow (6th..10th) is capped and folded into ONE hourly bundled summary
+        self.assertEqual([d["decision"] for d in decisions[5:]], ["SUPPRESSED_HOURLY_CAP"] * 5)
+        self.assertTrue(decisions[5]["digest_created"])
+        self.assertFalse(decisions[6]["digest_created"])
+        self.assertEqual(decisions[5]["digest_event_id"], decisions[6]["digest_event_id"])
+        self.assertEqual(decisions[5]["digest_count"], 1)
+        self.assertEqual(decisions[9]["digest_count"], 5)
+        self.assertTrue(all(d.get("sent") is False for d in decisions))
+        digest = outbox.get_digest("20261219T10")
+        self.assertEqual(digest["hour_bucket"], "20261219T10")
+        self.assertEqual(digest["count"], 5)
+        self.assertEqual(digest["codes"]["SENSITIVE_WINDOW"], 1)
+        self.assertEqual(digest["event"]["code"], "ALERT_DIGEST")
+        self.assertEqual(digest["event"]["dedupe_key"], "alert:ALERT_DIGEST:20261219T10")
+        self.assertIs(digest["event"]["delivery"]["sent"], False)
+        self.assertIs(digest["event"]["delivery"]["live_verified"], False)
+        self.assertEqual(alert_events.validate_alert_event(digest["event"]), [])
+        self.assertIn("5건", digest["event"]["title"])
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted"], 5)
+        self.assertEqual(snap["suppressed"]["hourly_cap"], 5)
+        self.assertEqual(snap["digests_emitted"], 1)
+        self.assertEqual(snap["sent"], 0)
+        self.assertFalse(snap["live_verified"])
+        self.assertEqual(snap["policy"]["max_per_hour"], 5)
+        self.assertEqual(snap["policy"]["hourly_exempt_severities"], ["P0"])
+        self.assertEqual(snap["policy"]["dedup_window_seconds"], 3600)
+        self.assertEqual(len(outbox.digests()), 1)
+        self.assertIs(outbox.digests()[0]["event"]["delivery"]["sent"], False)
+
+    def test_hourly_cap_exempts_p0_critical(self):
+        outbox = alert_events.AlertOutbox()
+        base = kst_epoch(2026, 12, 19, 13, 0)
+        for index, code in enumerate(
+            ("RATE_LIMITED", "TOKEN_EXPIRED", "TASK_ERROR", "EGRESS_BLOCKED", "WINDOW_CHANGED")
+        ):
+            moment = base + index * 10
+            self.assertEqual(outbox.submit(self._event(code, moment), now=moment)["decision"], "EMIT", code)
+        capped = base + 60
+        self.assertEqual(
+            outbox.submit(self._event("SENSITIVE_WINDOW", capped), now=capped)["decision"],
+            "SUPPRESSED_HOURLY_CAP",
+        )
+        # P0 (critical) is exempt from the hourly cap even when the hour is full
+        p0_a = base + 70
+        self.assertEqual(outbox.submit(self._event("STOP_ACTIVE", p0_a), now=p0_a)["decision"], "EMIT")
+        p0_b = base + 80
+        self.assertEqual(outbox.submit(self._event("STATE_CORRUPT", p0_b), now=p0_b)["decision"], "EMIT")
+        snap = outbox.snapshot()
+        # P0 does not consume the non-P0 hourly counter
+        self.assertEqual(snap["emitted_this_hour"]["20261219T13"], 5)
+        self.assertEqual(snap["emitted"], 7)
+        self.assertIs(snap["hourly_digests"][0]["sent"], False)
+
+    def test_hourly_cap_resets_at_kst_hour_boundary_and_dedupe_stays_3600s(self):
+        outbox = alert_events.AlertOutbox()
+        base = kst_epoch(2026, 12, 19, 10, 0)
+        for index, code in enumerate(
+            ("RATE_LIMITED", "TOKEN_EXPIRED", "TASK_ERROR", "EGRESS_BLOCKED", "WINDOW_CHANGED")
+        ):
+            moment = base + index
+            self.assertEqual(outbox.submit(self._event(code, moment), now=moment)["decision"], "EMIT", code)
+        over = base + 1800
+        self.assertEqual(
+            outbox.submit(self._event("SENSITIVE_WINDOW", over), now=over)["decision"],
+            "SUPPRESSED_HOURLY_CAP",
+        )
+        next_hour = kst_epoch(2026, 12, 19, 11, 0)
+        self.assertEqual(outbox.snapshot()["emitted_this_hour"]["20261219T10"], 5)
+        # dedup (3600s rolling) still applies: emitted 10:00:01 -> 11:00:00 is 3599s later
+        dup = outbox.submit(self._event("TOKEN_EXPIRED", next_hour), now=next_hour)
+        self.assertEqual(dup["decision"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(
+            outbox.submit(self._event("TOKEN_EXPIRED", next_hour + 1), now=next_hour + 1)["decision"], "EMIT"
+        )
+        # new KST hour bucket resets the hourly counter for a fresh code
+        fresh = next_hour + 2
+        self.assertEqual(outbox.submit(self._event("TTL_EXPIRED", fresh), now=fresh)["decision"], "EMIT")
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted_this_hour"]["20261219T11"], 2)
+        self.assertEqual(snap["emitted_this_hour"]["20261219T10"], 5)
+        self.assertEqual(snap["suppressed"]["duplicate"], 1)
+        self.assertEqual(snap["suppressed"]["hourly_cap"], 1)
+
+    def test_daily_outer_cap_default_and_legacy_explicit_values(self):
+        default = alert_events.AlertOutbox()
+        self.assertEqual(default.snapshot()["policy"]["max_per_day"], 20)
+        self.assertEqual(default.snapshot()["policy"]["p0_reserve"], 1)
+        self.assertEqual(default.snapshot()["policy"]["dedup_window_seconds"], 3600)
+        with self.assertRaises(ValueError):
+            alert_events.AlertOutbox(max_per_hour=0)
+        # hourly cap + daily outer bound with an explicit legacy daily=5 / reserve=1
+        outbox = alert_events.AlertOutbox(max_per_hour=1, max_per_day=5, p0_reserve=1)
+        for index in range(4):
+            moment = kst_epoch(2026, 12, 19, 8 + index, 0)
+            self.assertEqual(
+                outbox.submit(self._event("TASK_ERROR", moment, summary="slot " + str(index)), now=moment)["decision"],
+                "EMIT",
+            )
+        noon = kst_epoch(2026, 12, 19, 12, 0)
+        self.assertEqual(
+            outbox.submit(self._event("RATE_LIMITED", noon), now=noon)["decision"], "SUPPRESSED_P0_RESERVED"
+        )
+        p0 = alert_events.build_alert_event("STOP_ACTIVE", now=noon)
+        self.assertEqual(outbox.submit(p0, now=noon)["decision"], "EMIT")
+        capped = alert_events.build_alert_event("STATE_CORRUPT", now=noon + 5)
+        self.assertEqual(outbox.submit(capped, now=noon + 5)["decision"], "SUPPRESSED_DAILY_CAP")
+        snap = outbox.snapshot()
+        self.assertEqual(snap["emitted"], 5)
+        self.assertEqual(snap["suppressed"]["p0_reserved"], 1)
+        self.assertEqual(snap["suppressed"]["daily_cap"], 1)
+
     def test_invalid_event_is_refused_by_outbox(self):
         outbox = alert_events.AlertOutbox()
         moment = kst_epoch(2026, 12, 18, 12, 0)
@@ -1044,6 +1170,111 @@ class AlertMaskingRegressionTests(unittest.TestCase):
         bad_kv = alert_events.build_alert_event("TASK_ERROR", now=moment)
         bad_kv["fields"]["impact_scope"] = "비밀번호=" + "abc123456"
         self.assertTrue(any("kr_secret_kv" in p for p in alert_events.validate_alert_event(bad_kv)))
+
+
+class AlertMaskingNormalizationTests(unittest.TestCase):
+    """PKL3-RP-044 P2 5 items (AMN-03/06/08/15/22) + over-masking regression."""
+
+    def _assert_masked(self, text: str, secret: str) -> str:
+        masked = alert_events.sanitize_alert_text(text, limit=400)
+        self.assertNotIn(secret, masked)
+        self.assertIn("[REDACTED]", masked)
+        return masked
+
+    def test_control_char_whitespace_does_not_bypass_phone_or_rrn(self):
+        for sep in ("\n", "\t", "\r\n", "\x0b", "\x01", "\x1f"):
+            phone = "010-" + sep + "1234-" + "5678"
+            self._assert_masked("연락 " + phone + " 끝", "1234-")
+            rrn = "900101" + sep + "1234567"
+            self._assert_masked("주민 " + rrn, "1234567")
+        mixed = "010 - " + "1234 - " + "5678"
+        self._assert_masked("연락 " + mixed, "1234 -")
+        # runs of whitespace / control chars collapse to one space
+        self.assertEqual(alert_events.sanitize_alert_text("a    b\t\t\nc", limit=100), "a b c")
+
+    def test_fullwidth_nfkc_digits_and_punctuation_are_masked(self):
+        fw_phone = "\uff10\uff11\uff10-\uff11\uff12\uff13\uff14-\uff15\uff16\uff17\uff18"
+        masked = self._assert_masked("연락 " + fw_phone, "\uff11\uff12\uff13")
+        self.assertNotIn(fw_phone, masked)
+        fw_rrn = "\uff19\uff10\uff10\uff11\uff10\uff11-\uff11\uff12\uff13\uff14\uff15\uff16\uff17"
+        self._assert_masked("주민 " + fw_rrn, "\uff11\uff12\uff13\uff14")
+        self._assert_masked("주민 900101\uff0d1234567", "1234567")
+
+    def test_nfd_hangul_keywords_are_recomposed_and_masked(self):
+        nfd_secret_word = unicodedata.normalize("NFD", "비밀번호")
+        self.assertNotEqual(nfd_secret_word, "비밀번호")
+        self._assert_masked(nfd_secret_word + "=" + "abc123456", "abc123456")
+        self._assert_masked(unicodedata.normalize("NFD", "패스워드") + ": " + "pass9876", "pass9876")
+        self._assert_masked(nfd_secret_word + "는 " + "hunter2", "hunter2")
+
+    def test_rrn_and_phone_separator_variants(self):
+        for text, secret in (
+            ("900101." + "1234567", "1234567"),
+            ("900101 - " + "1234567", "1234567"),
+            ("900101/" + "1234567", "1234567"),
+            ("900101\u2013" + "1234567", "1234567"),
+            ("+82 10 - " + "1234 - 5678", "1234"),
+        ):
+            self._assert_masked(text, secret)
+
+    def test_percent_encoded_tokens_are_decoded_and_masked(self):
+        self._assert_masked("%2Fhome%2Falice%2Fid_rsa", "alice")
+        self._assert_masked("C%3A%5CUsers%5Calice%5Csecret.txt", "alice")
+        self._assert_masked("url %2FUsers%2Fbob%2F.ssh%2Fid_rsa end", "bob")
+        # benign percent text is not altered
+        self.assertEqual(alert_events.sanitize_alert_text("진행률 100%25 완료", limit=100), "진행률 100%25 완료")
+
+    def test_validator_rejects_normalisation_and_escape_bypass(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        probes = [
+            "010-\n1234-" + "5678",
+            "010-\\n1234-" + "5678",  # literal JSON-escaped newline
+            "010-\x011234-" + "5678",
+            "010-\u000b1234-" + "5678",
+            "\uff19\uff10\uff10\uff11\uff10\uff11-\uff11\uff12\uff13\uff14\uff15\uff16\uff17",
+            "900101." + "1234567",
+            "900101 - " + "1234567",
+            "900101\uff0d1234567",
+            "%2Fhome%2Falice%2Fid_rsa",
+            "C%3A%5CUsers%5Calice%5Csecret.txt",
+            unicodedata.normalize("NFD", "비밀번호") + "=" + "abc123456",
+        ]
+        for probe in probes:
+            bad = alert_events.build_alert_event("TASK_ERROR", now=moment)
+            bad["fields"]["impact_scope"] = probe
+            self.assertTrue(alert_events.validate_alert_event(bad), repr(probe))
+        nested = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        nested["evidence"] = {"detail": [{"raw": "010-\n1234-" + "5678"}]}
+        self.assertTrue(alert_events.validate_alert_event(nested))
+
+    def test_normal_text_is_not_over_masked(self):
+        normal_texts = [
+            "일일 호출 상한에 도달했습니다.",
+            "2026-12-19 15:09 KST 갱신",
+            "오류 3건 · 재시도 2회 · 남은 예산 4/5건",
+            "TASK 189 DONE (feat/ops-hardening-2106@15f9afe)",
+            "v0.7.6 · 573 passed, 6 subtests passed",
+            "금액 1,234,567원 (0원 유지)",
+            "비율 99.9%, 응답 429회, 대기 3600초",
+            "alert:STOP_ACTIVE:20261219T09",
+            "PKL1-RP-OPS-002 / GPT-LAB-1218-21-06",
+            "https://example.com/report/2026-12",
+            "일자 2026.12.19 / 14자리 20261219090000",
+            "010 없음, 02-123 부분 숫자",
+            "update_20261219_1509 UTC",
+            "경로 아님: /status /report/summary",
+            "id alr-1051442186ca1d34",
+        ]
+        for text in normal_texts:
+            masked = alert_events.sanitize_alert_text(text, limit=400)
+            self.assertEqual(masked, text, text)
+            self.assertNotIn("[REDACTED]", masked, text)
+        # full-width benign text is NFKC-normalised but never redacted
+        compat = alert_events.sanitize_alert_text("ＡＢＣ １２３", limit=100)
+        self.assertEqual(compat, "ABC 123")
+        self.assertNotIn("[REDACTED]", compat)
+        # mobile without leading 0 still masked when it has a separator
+        self._assert_masked("연락 10-" + "1234-" + "5678", "1234-")
 
 
 if __name__ == "__main__":

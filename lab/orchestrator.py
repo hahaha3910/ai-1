@@ -2105,7 +2105,8 @@ class Orchestrator:
         """Record a synthetic alert event via the outbox and the local JSONL log.
 
         Nothing is sent: ``delivery.sent`` stays False.  The outbox applies
-        dedup / night / daily-cap suppression and keeps ACK/retry bookkeeping.
+        dedup / night / hourly-cap (overflow → ALERT_DIGEST) / daily-cap
+        suppression and keeps ACK/retry bookkeeping.
         """
         decision = self.alert_outbox.submit(event, now=self.clock())
         if len(self.alerts) >= 100:
@@ -2120,6 +2121,17 @@ class Orchestrator:
             user_action_required=event.get("user_action_required"),
             sent=False,
         )
+        if decision.get("decision") == "SUPPRESSED_HOURLY_CAP":
+            # P1 flood cap: the overflow is bundled into one hourly ALERT_DIGEST
+            # summary (synthetic, never sent); record it in the local log too.
+            self._log(
+                "alert_digest",
+                hour_bucket=decision.get("hour_bucket_kst"),
+                digest_event_id=decision.get("digest_event_id"),
+                digest_count=decision.get("digest_count"),
+                digest_created=decision.get("digest_created"),
+                sent=False,
+            )
         return decision
 
     def alert_snapshot(self) -> dict[str, Any]:

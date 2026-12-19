@@ -77,9 +77,21 @@
 **코드 목록(카탈로그)**: `STOP_ACTIVE`, `CIRCUIT_OPEN`, `STATE_CORRUPT`, `STATE_UNWRITABLE`, `BUDGET_STATE_CORRUPT`, `BUDGET_STATE_UNWRITABLE`, `BUDGET_STATE_LOCKED`, `LEDGER_REGRESSION`(이상 P0), `DAILY_CALL_LIMIT`, `PAID_API_BLOCKED`, `RATE_LIMITED`, `TOKEN_EXPIRED`, `CONSENT_REQUIRED`, `CONSENT_REVOKED`, `TTL_EXPIRED`, `WINDOW_CHANGED`, `SENSITIVE_WINDOW`, `EGRESS_BLOCKED`, `TASK_ERROR`(P1), `CONSENT_GRANTED`(P2).
 사용자 조치 필요(True): STOP_ACTIVE·CIRCUIT_OPEN·상태/예산 손상·STATE_UNWRITABLE·TOKEN_EXPIRED·CONSENT_REQUIRED·TTL_EXPIRED·WINDOW_CHANGED·SENSITIVE_WINDOW·EGRESS_BLOCKED. 불필요(False): CONSENT_REVOKED·RATE_LIMITED·DAILY_CALL_LIMIT·PAID_API_BLOCKED·TASK_ERROR·CONSENT_GRANTED.
 
-**비밀·개인정보 위생**(`PKL3-RP-043 ALT-04/06/07/08` 보강): 입력 텍스트의 제로폭·소프트하이픈·제어문자(`Cf`/`Cc`)를 먼저 제거·정규화한 뒤 다음을 `[REDACTED]`로 마스킹한다 — 이메일 · 국내/+82 국제·한글 인접 전화번호(모바일·지역번호) · 주민등록번호(하이픈 유무·외국인 7번째 자리 5-8 포함) · 로컬 파일 경로(Windows `C:\...`·UNC `\\...` · POSIX `/Users`·`/home`·`/var`·`/etc`·`/tmp` 등 · `%ENV%`·`~`) · `Bearer` · JWT · AWS `AKIA...` · Slack `xoxb-/xoxp-/xoxa-...` · Google `ya29.` · API 키 모양 · 40자 이상 토큰 · `password=`류 · 한국어 `비밀번호=`/`비번=`/`비밀번호는 ...`. `validate_alert_event`는 같은 정규화·패턴으로 직렬화 결과(JSON 이스케이프된 Windows 경로 포함)에 잔존 시 거부한다.
+**비밀·개인정보 위생**(`PKL3-RP-043 ALT-04/06/07/08` + `PKL3-RP-044 P2 5건` 보강): 입력 텍스트를 **NFKC→NFC**로 정규화(전각 숫자·문자·구두점→ASCII, NFD 분해 한글 재결합)한 뒤 제로폭·소프트하이픈·변형 선택자·`Cf`는 제거하고 **제어문자(`Cc`, `\n`·`\t`·`\r` 포함)는 단일 공백으로 접고 연속 공백은 하나로 축약**한다. 전화·주민등록번호 정규식은 공백·하이픈·점·슬래시·유니코드 대시가 섞인 구분자 열(최대 3~4자)을 허용하고, `%XX` 토큰은 퍼센트 디코딩 후 다시 마스킹한다(표준 라이브러리만, 네트워크 import 0). 마스킹 대상은 이메일 · 국내/+82 국제·한글 인접 전화번호(모바일·지역번호) · 주민등록번호(구분자 없음·점·공백-하이픈·슬래시·전각하이픈·외국인 7번째 자리 5-8) · 로컬 파일 경로(Windows `C:\...`·UNC `\\...` · POSIX `/Users`·`/home`·`/var`·`/etc`·`/tmp` 등 · `%ENV%`·`~`) · `Bearer` · JWT · AWS `AKIA...` · Slack `xoxb-/xoxp-/xoxa-...` · Google `ya29.` · API 키 모양 · 40자 이상 토큰 · `password=`류 · 한국어 `비밀번호=`/`비번=`/`비밀번호는 ...`. 선두 `0` 없는 `1[016789]` 모바일(`10-1234-5678`)은 구분자가 있을 때만 매칭해 `alr-1051442186...` 같은 16진 `event_id`의 과마스킹을 막는다. `validate_alert_event`는 이벤트의 모든 문자열(중첩 dict/list 포함)·직렬화 JSON을 원문/JSON 언이스케이프(`\uXXXX`·`\n`·`\t`·`\\`)/퍼센트 디코딩 변형으로 모두 검사해 같은 우회를 거부한다.
 
-**억제 게이트(`AlertOutbox`, `VOOY1-RP-PKLVOOY002` 준용)**: 같은 코드 1시간 1건(억제 건은 타이머 미갱신) · KST 하루 최대 5건(마지막 1건 P0 예약) · 야간 22:00~08:00 KST P0 전용 · ACK/재시도/DEAD_LETTER 기록 · `sent` 항상 0.
+**억제 게이트(`AlertOutbox`, 정책 통일 `E`)**: 부이 1 설계(`VOOY1-MSG-GPT-LAB-21-04-SYN`: 시간당 5건 + 묶음 요약, CRITICAL 상한 예외, 시간 경계 리셋, `dedup 3600s`)와 기존 `VOOY1-RP-PKLVOOY002`(일별 상한·P0 예약·야간 P0 전용)를 **겹치지 않는 2계층**으로 통일했다.
+
+| 순서 | 규칙 | 동작 | 근거 |
+| --- | --- | --- | --- |
+| 1 | 같은 코드 1시간 1건(`same_code_window_seconds=3600`, `dedupe_key=alert:<CODE>:<YYYYMMDDTHH>`) | 억제(`SUPPRESSED_DUPLICATE`)·억제 건은 타이머 미갱신 | 두 정책 공통 |
+| 2 | 야간 22:00~08:00 KST | 비P0 `HELD_NIGHT`, P0 허용 | `VOOY1-RP-PKLVOOY002` 유지 |
+| 3 | **시간당 상한**(`max_per_hour=5`, **비P0만**·P0/CRITICAL 예외) | 초과 시 `SUPPRESSED_HOURLY_CAP`, 같은 KST 시간 버킷에 **`ALERT_DIGEST` 묶음 요약 1건**(첫 초과에 생성, 이후 건수·코드 누적 갱신) | `VOOY1-MSG-GPT-LAB-21-04-SYN` T2·T3·T4 |
+| 4 | **일별 외곽 상한**(`max_per_day=20`, 마지막 1건 `p0_reserve=1` P0 예약) | `SUPPRESSED_DAILY_CAP` / `SUPPRESSED_P0_RESERVED` | `VOOY1-RP-PKLVOOY002` 유지(기본값만 시간당 5건과 중첩되지 않도록 20으로 조정, 명시 `max_per_day=5`면 기존 거동) |
+| 5 | 그 외 | `EMIT` (비P0는 시간당 카운터 증가, 전원 일별 카운터 증가) | — |
+
+- 시간당 카운터는 KST 시간 버킷(`YYYYMMDDTHH`)별로 따로 세므로 정각에 자동 리셋된다(T4). P0는 시간당 카운터에 포함되지 않아 상한이 찬 시간에도 발송된다(T3). 일별 기본값을 5로 두면 비P0가 하루 4건에서 일별 예약에 막혀 시간당 상한이 절대 발동할 수 없어(정책 충돌) 외곽 상한을 20건(기존 웨이크 테스트 계획 `VOOY1-T-012`의 일일 20통 기준)으로 두고 시간당 5건을 1차 폭주 방지선으로 채택했다.
+- `ALERT_DIGEST`(P2, `state=DIGEST`, `dedupe_key=alert:ALERT_DIGEST:<YYYYMMDDTHH>`, `event_id=alr-digest-<YYYYMMDDTHH>`)도 표준 이벤트 빌더로 만들어 `delivery.sent=false`·`live_verified=false`·`NOT_SENT`를 그대로 유지한다. `outbox.digests()`/`get_digest(hour)`/`snapshot()["hourly_digests"]`로 조회하고, Orchestrator는 `SUPPRESSED_HOURLY_CAP`일 때 `logs/orchestrator.jsonl`에 `event="alert_digest"`(`sent=false`) 줄을 남긴다.
+- ACK/재시도/DEAD_LETTER 기록 · `sent` 항상 0 · `snapshot()["policy"]`로 적용 중인 정책 값 확인.
 
 **연결**: `BudgetGuard`(손상·역행·쓰기 실패)와 `Orchestrator._stop_outcome`·회로 차단(circuit open)이 합성 이벤트를 만들어 `Orchestrator.alert_outbox`와 `state_dir/logs/orchestrator.jsonl`(`event="alert_event"`, `sent=false`)에 남긴다. `Orchestrator.alert_snapshot()`으로 조회.
 
@@ -97,8 +109,8 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 PYTHONPATH=. python3 -m unittest tests.test_security -v
 ```
 
-- `pytest -q`: **573 passed, 6 subtests passed** (기존 527 + 신규 46; 3회 반복 동일).
-- 신규 테스트 `tests/test_ops_hardening_2106.py` 46건:
+- `pytest -q`: **584 passed, 6 subtests passed** (기존 527 + 46 + B·E 11).
+- `tests/test_ops_hardening_2106.py` 57건 (B·E 11건 추가: 마스킹 정규화 7 = Cc공백 우회·NFKC 전각·NFD 한글·RRN 구분자·퍼센트 디코딩·검증기 이스케이프 거부·정상 문자열 과마스킹 회귀, 정책 통일 4 = 시간당 상한+묶음 요약·P0 예외·시간 경계 리셋+dedup 3600s·일별 외곽 상한/명시 legacy). 기존 46건:
   - STOP: 손상/디렉터리/dangling symlink STOP · stat 권한 오류 fail-closed(QueueStore/autostart/Supervisor) · 읽기전용 state_dir 대체 STOP **재시작 인지**·양쪽 마커 동시 해제 · 해제 실패 시 정지 유지 · stop_dir 기록 · **custom `stop_file`(`HALT`, 상대 하위경로, 절대경로) fail-closed·CLI `--stop/--resume`·`read_status`(4건)**
   - 원장: 같은 날 낮은 스냅샷 전체 복구 거부 · `BudgetGuard` 클램프 즉시 디스크 영속 + `LEDGER_REGRESSION` 알림 · 유효 카운터 역행 클램프·영속 · 확장 증인(blocked/paid/agent) 클램프 · 삭제 카운터 클램프·알림 1회 · 증인 쓰기 실패 fail-closed · 손상 알림 · 4스레드 동시 60회 유실 0 · schema1 하위 호환
   - 시트: read 429 Retry-After 재시도·소진·batch 429·AUTH 429 fail-closed · `coalesced_reads`/`429_retries`/`dedup_skipped_writes` 별칭

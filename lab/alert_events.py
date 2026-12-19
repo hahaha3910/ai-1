@@ -17,6 +17,13 @@ Aligned with the field tables already recorded in the shared lab sheet:
 * ``VOOY1-RP-PKLVOOY002`` (REPORT row 58) — suppression rules: same code at
   most once per hour, at most 5 per KST day with the last slot reserved for P0,
   night 22:00–08:00 KST P0 only, suppressed events do not refresh the timer.
+* ``VOOY1-MSG-GPT-LAB-21-04-SYN`` (MESSAGES row 426) — Vooy-1 design: dedup 1h
+  (3600s), at most 5 non-CRITICAL alerts per KST hour, CRITICAL (P0) exempt
+  from the hourly cap, and overflow is bundled into one hourly summary.
+  Unified policy (no conflict): hourly cap = inner flood limiter (non-P0 only,
+  overflow → ``ALERT_DIGEST`` bundled summary, reset at the KST hour boundary);
+  daily cap = outer total bound (default 20/day, last slot reserved for P0);
+  night 22:00–08:00 KST P0-only and 3600s dedup are shared by both.
 * ``PKL3-RP-008`` (REPORT row 69) — ``code`` field ``[A-Z0-9_-]{2,40}`` and
   ``dedupe_key = alert:<CODE>:<YYYYMMDDTHH>`` (KST hour bucket), severity
   mapping P0→critical/P1→warn/P2→info, STOP as ``run_mode=stop`` + state.
@@ -57,26 +64,40 @@ BODY_LABELS = (
 BODY_MAX_CHARS = 400
 TITLE_MAX_CHARS = 120
 DEFAULT_DEDUP_WINDOW_SECONDS = 3600
+DEFAULT_MAX_PER_HOUR = 5
+DEFAULT_MAX_PER_DAY = 20
 
 # --- content hygiene (no secrets / personal data in an alert) ---------------
-# PKL3-RP-043 ALT-04/06/07/08: broaden masking beyond the first five patterns.
-# Text is normalised first by dropping Unicode format/control characters
-# (zero-width space/joiner, soft hyphen, bidi controls...) so a secret cannot
-# hide behind them; validate_alert_event runs the same normalisation.
+# PKL3-RP-043 ALT-04/06/07/08 + PKL3-RP-044 P2 5 items (AMN-03/06/08/15/22):
+# text is NFKC→NFC normalised first (full-width → ASCII, NFD Hangul recomposed);
+# invisible format chars (Cf, zero-width, variation selectors) are dropped and
+# control chars (Cc, including \n \t \r) become single spaces with runs of
+# whitespace collapsed to one space.  Phone/RRN patterns accept mixed separator
+# runs (space/hyphen/dot/slash/unicode dash), and percent-encoded tokens are
+# decoded and re-masked.  validate_alert_event reuses the same pipeline.
+_SEP_CHARS = "\\s\\-./\\u2010-\\u2015\\u2212"
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # Korean phone numbers: domestic mobile/landline (010-####-####, 02-###-####)
-# and +82 international (+82 10-####-####, +82-010-...).  No \b: Hangul glyphs
-# are word chars in Python re, so "연락처010-..." has no word boundary.
+# and +82 international (+82 10-####-####, +82-010-...).  No word boundary:
+# Hangul glyphs are word chars in Python re, so "연락처010-..." has no \b.
+# Separator runs allow spaces around hyphen/dot ("010 - 1234 - 5678") and
+# collapsed control chars ("010-\n1234-5678" -> "010- 1234-5678").
 _KR_PHONE_RE = re.compile(
     r"(?<![0-9])(?:"
-    r"(?:\+?82[-.\s]?0?|0)(?:1[016789]|[2-9]\d?)|"
-    r"1[016789]"
-    r")[-.\s]?\d{3,4}[-.\s]?\d{4}(?![0-9])"
+    r"(?:\+?82[" + _SEP_CHARS + r"]{0,3}0?|0)(?:1[016789]|[2-9]\d?)"
+    r"[" + _SEP_CHARS + r"]{0,3}\d{3,4}[" + _SEP_CHARS + r"]{0,3}\d{4}"
+    # mobile without the leading 0 (e.g. "10-1234-5678") needs a separator so
+    # a plain 10-digit run like a hex event id ("alr-1051442186...") is not over-masked
+    r"|1[016789][" + _SEP_CHARS + r"]{1,3}\d{3,4}[" + _SEP_CHARS + r"]{0,3}\d{4}"
+    r")(?![0-9])"
 )
 # Korean resident registration number (주민등록번호): 6 birth digits + optional
-# hyphen + 7 serial digits.  The 7th digit is 1-4 for citizens and 5-8 for
+# separator run (hyphen, dot, slash, unicode dash, spaces around hyphen —
+# AMN-15) + 7 serial digits.  The 7th digit is 1-4 for citizens and 5-8 for
 # registered foreigners (외국인등록번호), so allow 1-8.
-_RRN_RE = re.compile(r"(?<![0-9])\d{6}[- ]?[1-8]\d{6}(?![0-9])")
+_RRN_RE = re.compile(
+    r"(?<![0-9])\d{6}[" + _SEP_CHARS + r"]{0,4}[1-8]\d{6}(?![0-9])"
+)
 # Local filesystem paths: Windows drive/UNC, POSIX user/system dirs, env-home.
 _WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|?*]+")
 _UNC_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])[\\/]{2}[^\s\\/\"'<>|?*]+[\\/][^\s\"'<>|?*]+")
@@ -100,6 +121,10 @@ _SECRET_WORD_RE = re.compile(r"(?i)(password|passwd|token|secret|api[_-]?key|aut
 _LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{40,}\b")
 # Invisible characters not always classified as Cf across Python versions.
 _ZERO_WIDTH_EXTRA = {"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u180e"}
+_VARIATION_SELECTOR_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_JSON_ESCAPE_RE = re.compile(r"\\(u[0-9A-Fa-f]{4}|[\\\"/bfnrt])")
+_JSON_SIMPLE_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 REDACTED = "[REDACTED]"
 
 # Masking order matters: paths first so long path segments are not half-masked.
@@ -142,20 +167,95 @@ _VALIDATE_PATTERNS = (
 )
 
 
+def _is_variation_selector(ch: str) -> bool:
+    code = ord(ch)
+    return any(start <= code <= end for start, end in _VARIATION_SELECTOR_RANGES)
+
+
 def _normalize_alert_text(value: Any) -> str:
-    """Drop invisible format/control characters and fold whitespace to spaces."""
+    """NFKC/NFC-normalise and drop control/invisible characters.
+
+    * NFKC turns full-width digits/letters/punctuation into ASCII (AMN-06).
+    * NFC recomposes decomposed Hangul so NFD keywords match (AMN-08).
+    * Control characters (Cc — including newline/tab/CR) become a single space
+      and runs of whitespace collapse to one space (AMN-03).
+    * Format characters (Cf), zero-width extras, surrogates/private/unassigned
+      and variation selectors are dropped so a secret cannot hide behind them.
+    """
     text = "" if value is None else str(value)
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = unicodedata.normalize("NFC", text)
     out: list[str] = []
     for ch in text:
-        if ch.isspace():
-            out.append(" ")
-            continue
-        if ch in _ZERO_WIDTH_EXTRA:
+        if ch in _ZERO_WIDTH_EXTRA or _is_variation_selector(ch):
             continue
         category = unicodedata.category(ch)
-        if category in ("Cf", "Cc", "Cs", "Co", "Cn"):
+        if category == "Cc" or ch.isspace():
+            if out and out[-1] != " ":
+                out.append(" ")
+            continue
+        if category in ("Cf", "Cs", "Co", "Cn"):
             continue
         out.append(ch)
+    return "".join(out)
+
+
+def _percent_decode(text: str) -> str:
+    """Decode %XX escapes (stdlib only, network-free: no URL library import)."""
+    if "%" not in text or not _PERCENT_ESCAPE_RE.search(text):
+        return text
+    raw = bytearray()
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "%" and index + 2 < length:
+            hex_pair = text[index + 1:index + 3]
+            if all(c in "0123456789abcdefABCDEF" for c in hex_pair):
+                raw.append(int(hex_pair, 16))
+                index += 3
+                continue
+        raw.extend(ch.encode("utf-8", errors="ignore"))
+        index += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def _json_unescape_text(text: str) -> str:
+    """Undo JSON escapes (\\uXXXX, \\n, \\t, \\\\) for validation scanning."""
+    if "\\" not in text:
+        return text
+
+    def _replace(match: "re.Match[str]") -> str:
+        seq = match.group(1)
+        if seq[0] == "u":
+            return chr(int(seq[1:], 16))
+        return _JSON_SIMPLE_ESCAPES.get(seq, seq)
+
+    return _JSON_ESCAPE_RE.sub(_replace, text)
+
+
+def _mask_text(text: str) -> str:
+    for pattern in _MASK_PATTERNS:
+        text = pattern.sub(REDACTED, text)
+    return text
+
+
+def _mask_percent_tokens(text: str) -> str:
+    """Decode percent-encoded tokens and re-mask them (AMN-22)."""
+    if "%" not in text:
+        return text
+    parts = re.split(r"(\s+)", text)
+    out: list[str] = []
+    for part in parts:
+        if part and not part.isspace() and _PERCENT_ESCAPE_RE.search(part):
+            decoded = _normalize_alert_text(_percent_decode(part)).strip()
+            masked = _mask_text(decoded)
+            if masked != decoded:
+                out.append(masked)
+                continue
+        out.append(part)
     return "".join(out)
 
 
@@ -169,8 +269,8 @@ def sanitize_alert_text(value: Any, *, limit: int = 200) -> str:
     reaches the event.
     """
     text = _normalize_alert_text(value).strip()
-    for pattern in _MASK_PATTERNS:
-        text = pattern.sub(REDACTED, text)
+    text = _mask_text(text)
+    text = _mask_percent_tokens(text)
     text = re.sub(r"\s{2,}", " ", text)
     max_len = max(1, int(limit))
     if len(text) > max_len:
@@ -305,6 +405,11 @@ ALERT_CATALOG: dict[str, dict[str, Any]] = {
         "severity": "P1", "state": "ERROR", "label": "작업 처리 중 오류가 발생했습니다.",
         "required_action": "없음(재시도 정책 적용)", "user_action_required": False,
         "auto_action_result": "오류 기록·재시도/중단", "run_mode": "running",
+    },
+    "ALERT_DIGEST": {
+        "severity": "P2", "state": "DIGEST", "label": "시간당 알림 상한을 넘은 항목을 묶음 요약으로 정리했습니다.",
+        "required_action": "없음(묶음 요약)", "user_action_required": False,
+        "auto_action_result": "시간당 상한 초과 알림 억제·묶음 요약 1건 생성", "run_mode": "running",
     },
 }
 
@@ -497,6 +602,39 @@ def serialize_alert_event(event: dict[str, Any], *, indent: int | None = None) -
     return json.dumps(event, ensure_ascii=False, sort_keys=True, indent=indent)
 
 
+def _iter_strings(value: Any):
+    """Yield every string (keys and values) inside a JSON-like structure."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _validation_texts(event: Any) -> list[str]:
+    """Normalised scan variants: raw, JSON-unescaped and percent-decoded."""
+    raw_texts: list[str] = list(_iter_strings(event))
+    raw_texts.append(json.dumps(event, ensure_ascii=False))
+    normalized: list[str] = []
+    for text in raw_texts:
+        variants = [text]
+        unescaped = _json_unescape_text(text)
+        if unescaped != text:
+            variants.append(unescaped)
+        for variant in list(variants):
+            decoded = _percent_decode(variant)
+            if decoded != variant:
+                variants.append(decoded)
+        for variant in variants:
+            normalized.append(_normalize_alert_text(variant))
+    return normalized
+
+
 def validate_alert_event(event: Any) -> list[str]:
     """Return a list of contract problems (empty = valid)."""
     problems: list[str] = []
@@ -557,12 +695,7 @@ def validate_alert_event(event: Any) -> list[str]:
             problems.append("delivery must stay sent=false, live_verified=false (실발송 금지)")
         if delivery.get("status") != "NOT_SENT":
             problems.append("delivery.status must be NOT_SENT")
-    serialized = json.dumps(event, ensure_ascii=False)
-    scan_texts = [serialized]
-    if "\\\\" in serialized:
-        # JSON escapes Windows backslashes (C:\\Users -> C:\\\\Users); also scan the unescaped form
-        scan_texts.append(serialized.replace("\\\\", "\\"))
-    normalized_scan = [_normalize_alert_text(text) for text in scan_texts]
+    normalized_scan = _validation_texts(event)
     for name, pattern in _VALIDATE_PATTERNS:
         if any(pattern.search(text) for text in normalized_scan):
             problems.append("forbidden content in event: " + name)
@@ -573,19 +706,35 @@ class AlertOutbox:
     """In-memory alert gate: dedup + ACK + retry bookkeeping + flood caps.
 
     Nothing is sent.  ``submit()`` only decides EMIT / SUPPRESSED_DUPLICATE /
-    HELD_NIGHT / SUPPRESSED_DAILY_CAP / SUPPRESSED_P0_RESERVED and keeps the
-    record for later ACK/retry inspection.  The suppression rules follow
-    ``VOOY1-RP-PKLVOOY002`` (same code once per hour, 5/day with the last slot
-    reserved for P0, night 22:00–08:00 KST P0 only, suppressed events do not
-    refresh the timer).
+    HELD_NIGHT / SUPPRESSED_HOURLY_CAP (overflow → ``ALERT_DIGEST`` bundled
+    summary) / SUPPRESSED_DAILY_CAP / SUPPRESSED_P0_RESERVED and keeps the
+    record for later ACK/retry inspection.
+
+    Unified policy (Vooy-1 ``VOOY1-MSG-GPT-LAB-21-04-SYN`` ⇄
+    ``VOOY1-RP-PKLVOOY002``), evaluated in this order:
+
+    1. dedup — same code once per rolling hour (3600s), suppressed events do
+       not refresh the timer (both policies agree);
+    2. night — 22:00–08:00 KST P0 only;
+    3. hourly flood cap — at most ``max_per_hour`` (default 5) non-P0 alerts
+       per KST hour bucket; P0/critical is exempt (Vooy-1 T3).  Overflow is
+       not dropped silently: it is accumulated into one bundled summary event
+       (``ALERT_DIGEST``, one per KST hour, ``digest_created`` on the first
+       overflow) and the decision is ``SUPPRESSED_HOURLY_CAP``.  The counter
+       lives per KST hour bucket so it resets at the hour boundary (T4);
+    4. daily outer bound — at most ``max_per_day`` (default 20) emitted alerts
+       per KST day with the last ``p0_reserve`` (default 1) slot kept for P0;
+    5. otherwise EMIT (counted against both hourly non-P0 and daily totals).
     """
 
     def __init__(
         self,
         *,
-        max_per_day: int = 5,
+        max_per_hour: int = DEFAULT_MAX_PER_HOUR,
+        max_per_day: int = DEFAULT_MAX_PER_DAY,
         p0_reserve: int = 1,
-        same_code_window_seconds: float = 3600.0,
+        hourly_exempt_severities: tuple[str, ...] = ("P0",),
+        same_code_window_seconds: float = DEFAULT_DEDUP_WINDOW_SECONDS,
         night_start_hour: int = 22,
         night_end_hour: int = 8,
         max_attempts: int = 3,
@@ -595,8 +744,12 @@ class AlertOutbox:
     ) -> None:
         if int(max_per_day) < 1:
             raise ValueError("max_per_day must be >= 1")
+        if int(max_per_hour) < 1:
+            raise ValueError("max_per_hour must be >= 1")
+        self.max_per_hour = int(max_per_hour)
         self.max_per_day = int(max_per_day)
         self.p0_reserve = max(0, min(int(p0_reserve), self.max_per_day))
+        self.hourly_exempt_severities = tuple(str(v).upper() for v in hourly_exempt_severities)
         self.same_code_window_seconds = max(0.0, float(same_code_window_seconds))
         self.night_start_hour = int(night_start_hour)
         self.night_end_hour = int(night_end_hour)
@@ -607,13 +760,22 @@ class AlertOutbox:
         self._records: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
         self._emitted_today: dict[str, int] = {}
+        self._emitted_this_hour: dict[str, int] = {}
         self._last_emit_by_code: dict[str, float] = {}
         self._emitted_keys: set[str] = set()
+        self._digests: dict[str, dict[str, Any]] = {}
         self.emitted = 0
         self.acked = 0
         self.retries_scheduled = 0
         self.dead_lettered = 0
-        self.suppressed = {"duplicate": 0, "night": 0, "daily_cap": 0, "p0_reserved": 0}
+        self.digests_emitted = 0
+        self.suppressed = {
+            "duplicate": 0,
+            "night": 0,
+            "hourly_cap": 0,
+            "daily_cap": 0,
+            "p0_reserved": 0,
+        }
 
     def is_night(self, epoch: float) -> bool:
         hour = _kst(epoch).hour
@@ -641,6 +803,30 @@ class AlertOutbox:
             self.suppressed["night"] += 1
             return {"decision": "HELD_NIGHT", "reason": "night_is_p0_only", "dedupe_key": key}
 
+        hour = hour_bucket_kst(epoch)
+        if hour not in self._emitted_this_hour and len(self._emitted_this_hour) >= 48:
+            # hour buckets only need the recent past; drop the oldest keys
+            for stale in list(self._emitted_this_hour)[: len(self._emitted_this_hour) - 47]:
+                del self._emitted_this_hour[stale]
+        hourly_exempt = severity in self.hourly_exempt_severities
+        used_hour = int(self._emitted_this_hour.get(hour, 0))
+        if not hourly_exempt and used_hour >= self.max_per_hour:
+            self.suppressed["hourly_cap"] += 1
+            digest, created = self._record_hourly_cap(event, epoch, hour)
+            return {
+                "decision": "SUPPRESSED_HOURLY_CAP",
+                "reason": "hourly_cap_reached",
+                "dedupe_key": key,
+                "hour_bucket_kst": hour,
+                "emitted_this_hour": used_hour,
+                "max_per_hour": self.max_per_hour,
+                "digest_event_id": digest["event_id"],
+                "digest_count": digest["count"],
+                "digest_created": created,
+                "digest": copy.deepcopy(digest["event"]),
+                "sent": False,
+            }
+
         used = int(self._emitted_today.get(day, 0))
         if used >= self.max_per_day:
             self.suppressed["daily_cap"] += 1
@@ -656,6 +842,8 @@ class AlertOutbox:
         if len(self._order) > self.max_records:
             self._order.pop(0)
         self._emitted_today[day] = used + 1
+        if not hourly_exempt:
+            self._emitted_this_hour[hour] = used_hour + 1
         self._last_emit_by_code[code] = epoch
         self._emitted_keys.add(key)
         self.emitted += 1
@@ -664,8 +852,70 @@ class AlertOutbox:
             "event_id": record["event_id"],
             "dedupe_key": key,
             "emitted_today": used + 1,
+            "hour_bucket_kst": hour,
+            "emitted_this_hour": self._emitted_this_hour.get(hour, 0),
             "sent": False,
         }
+
+    def _record_hourly_cap(
+        self, event: dict[str, Any], epoch: float, hour: str
+    ) -> tuple[dict[str, Any], bool]:
+        """Accumulate one hourly-capped event into the hour's bundled summary."""
+        digest = self._digests.get(hour)
+        code = str(event["code"])
+        if digest is None:
+            digest = {
+                "hour_bucket": hour,
+                "event_id": "alr-digest-" + hour,
+                "created_at": iso_kst(epoch),
+                "updated_at": iso_kst(epoch),
+                "count": 0,
+                "codes": {},
+                "max_per_hour": self.max_per_hour,
+                "sent": False,
+            }
+            self._digests[hour] = digest
+            self.digests_emitted += 1
+            created = True
+            # keep the digest table bounded like the record ring buffer
+            if len(self._digests) > self.max_records:
+                oldest = next(iter(self._digests))
+                if oldest != hour:
+                    del self._digests[oldest]
+        else:
+            created = False
+        codes: dict[str, int] = digest["codes"]
+        codes[code] = int(codes.get(code, 0)) + 1
+        digest["count"] = int(digest["count"]) + 1
+        digest["updated_at"] = iso_kst(epoch)
+        code_summary = ", ".join(
+            c + " x" + str(n) if n > 1 else c for c, n in sorted(codes.items())
+        )
+        summary = (
+            "시간당 " + str(self.max_per_hour) + "건 초과로 억제된 알림 "
+            + str(digest["count"]) + "건 묶음 요약 (" + code_summary + ")"
+        )
+        digest["event"] = build_alert_event(
+            "ALERT_DIGEST",
+            now=epoch,
+            occurred_at=epoch,
+            summary=summary,
+            scope="알림 아웃박스 시간당 상한(비P0)",
+            required_action="없음(묶음 요약)",
+            auto_action_result="시간당 상한 초과 알림 억제·묶음 요약 1건",
+            next_check_at=epoch + 3600.0,
+            source="lab.alert_events.AlertOutbox",
+            event_id=digest["event_id"],
+        )
+        return digest, created
+
+    def digests(self) -> list[dict[str, Any]]:
+        """Bundled hourly summaries created for cap overflow (synthetic, unsent)."""
+        return [copy.deepcopy(item) for item in self._digests.values()]
+
+    def get_digest(self, hour_bucket: str) -> dict[str, Any] | None:
+        digest = self._digests.get(hour_bucket)
+        return copy.deepcopy(digest) if digest is not None else None
 
     def submit(self, event: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         """Evaluate and store an event if allowed.  Never delivers anything."""
@@ -743,4 +993,27 @@ class AlertOutbox:
             "dead_lettered": self.dead_lettered,
             "sent": 0,
             "live_verified": False,
+            "policy": {
+                "dedup_window_seconds": self.same_code_window_seconds,
+                "max_per_hour": self.max_per_hour,
+                "hourly_exempt_severities": list(self.hourly_exempt_severities),
+                "max_per_day": self.max_per_day,
+                "p0_reserve": self.p0_reserve,
+                "night_p0_only": [self.night_start_hour, self.night_end_hour],
+            },
+            "emitted_this_hour": dict(self._emitted_this_hour),
+            "digests_emitted": self.digests_emitted,
+            "hourly_digests": [
+                {
+                    "hour_bucket": item["hour_bucket"],
+                    "event_id": item["event_id"],
+                    "count": item["count"],
+                    "codes": dict(item["codes"]),
+                    "created_at": item["created_at"],
+                    "updated_at": item["updated_at"],
+                    "sent": False,
+                    "live_verified": False,
+                }
+                for item in self._digests.values()
+            ],
         }
