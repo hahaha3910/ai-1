@@ -524,18 +524,25 @@ def test_egress_gate_enforces_payload_contract_and_size():
     assert_blocked(lambda p: p.pop("untrusted_ui_text"), "INVALID_OUTPUT_SCHEMA")
     assert_blocked(lambda p: p.update({"local_image_bytes": b"x"}), "INVALID_OUTPUT_SCHEMA")
     assert_blocked(lambda p: p.update({"window_title": "가" * 20000}), "WINDOW_STATE_CHANGED")
-    assert_blocked(lambda p: p.update({"session_id": "가" * 20000}), "PAYLOAD_LIMIT_EXCEEDED")
+    # A huge/mismatched session_id is now rejected at session binding (before size measurement).
+    assert_blocked(lambda p: p.update({"session_id": "가" * 20000}), "SESSION_MISMATCH")
+    assert_blocked(lambda p: p.update({"session_id": "sess-other"}), "SESSION_MISMATCH")
 
     stats = gate.stats()
     assert stats["allowed_count"] == 0
-    assert stats["blocked_count"] == 12
+    assert stats["blocked_count"] == 13
     assert stats["block_reasons"]["COST_POLICY_VIOLATION"] == 3
     assert stats["block_reasons"]["INVALID_OUTPUT_SCHEMA"] == 5
     assert stats["block_reasons"]["WINDOW_STATE_CHANGED"] == 1
-    assert stats["block_reasons"]["PAYLOAD_LIMIT_EXCEEDED"] == 1
-    assert stats["measured_count"] == 1
-    assert stats["last_attempt_bytes"] > MAX_PAYLOAD_BYTES
-    assert stats["max_attempt_bytes"] == stats["last_attempt_bytes"]
+    assert stats["block_reasons"]["SESSION_MISMATCH"] == 2
+    assert stats["measured_count"] == 0
+    assert stats["last_attempt_bytes"] == 0
+    assert stats["max_attempt_bytes"] == 0
+
+    # The output contract itself still enforces the 32KB ceiling on untrimmable fields.
+    oversize = _to_plain(res)
+    oversize["session_id"] = "가" * 20000
+    assert _enforce_output_contract(oversize)["reason"] == "PAYLOAD_LIMIT_EXCEEDED"
 
 
 def test_consent_revocation_blocks_observation_and_egress_immediately():
@@ -1293,7 +1300,9 @@ def test_single_egress_chokepoint_seal_and_delivery():
     assert other_decision["status"] == "EGRESS_ALLOWED"
     replay_calls: list[bytes] = []
     replay = deliver_egress_payload(session, other_decision, replay_calls.append, now_ts=1011.0, is_locked=False)
-    assert replay["status"] == "BLOCKED" and replay["reason"] == "UNSELECTED_WINDOW"
+    # The seal is bound to the issuing session instance, so a cross-session decision fails
+    # seal verification before any window comparison.
+    assert replay["status"] == "BLOCKED" and replay["reason"] == "INVALID_EGRESS_SEAL"
     assert replay_calls == []
 
     # Revoke / lock / expiry after the gate decision blocks delivery without calling the sink.
@@ -1341,3 +1350,286 @@ def test_output_contract_digest_field_types():
         assert _enforce_output_contract(payload).get("status") != "BLOCKED", key
 
 
+def test_egress_session_binding_payload_session_id_strict_check():
+    session = _base_session(selected_window_title="메모")
+    before = SyntheticWindowSnapshot("win-notepad-1", "메모")
+    after = SyntheticWindowSnapshot("win-notepad-1", "메모", ocr_lines=["추가"])
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK" and res["session_id"] == "sess-001"
+    gate = EgressGate()
+    assert gate.prepare(session, res, now_ts=1011.0, is_locked=False)["status"] == "EGRESS_ALLOWED"
+
+    def blocked(payload, reason="SESSION_MISMATCH"):
+        decision = gate.prepare(session, payload, now_ts=1011.0, is_locked=False)
+        assert decision["status"] == "BLOCKED" and decision["reason"] == reason, decision["reason"]
+        return decision
+
+    plain = _to_plain(res)
+    plain["session_id"] = "sess-other"
+    blocked(plain)
+    plain = _to_plain(res)
+    plain.pop("session_id")
+    blocked(plain)
+    plain = _to_plain(res)
+    plain["session_id"] = None
+    blocked(plain)
+    plain = _to_plain(res)
+    plain["session_id"] = res["session_id"] + " "
+    blocked(plain)
+    plain = _to_plain(res)
+    plain["session_id"] = 123
+    blocked(plain)
+
+    # Blank/whitespace session_id never passes the gate even with its own summary.
+    blank_sid = _base_session(session_id="   ", selected_window_title="메모")
+    blank_res = compare_synthetic_snapshots(blank_sid, before, after, now_ts=1010.0)
+    d_blank = EgressGate().prepare(blank_sid, blank_res, now_ts=1011.0, is_locked=False)
+    assert d_blank["status"] == "BLOCKED" and d_blank["reason"] == "SESSION_MISMATCH"
+
+    # Non-ASCII session ids compare byte-wise (no Unicode compare_digest TypeError) and bind.
+    korean_sid = _base_session(session_id="세션-가", selected_window_title="메모")
+    k_res = compare_synthetic_snapshots(korean_sid, before, after, now_ts=1010.0)
+    assert k_res["status"] == "OK" and k_res["session_id"] == "세션-가"
+    assert EgressGate().prepare(korean_sid, k_res, now_ts=1011.0, is_locked=False)["status"] == "EGRESS_ALLOWED"
+    k_other = _to_plain(k_res)
+    k_other["session_id"] = "세션-나"
+    assert EgressGate().prepare(korean_sid, k_other, now_ts=1011.0, is_locked=False)["reason"] == "SESSION_MISMATCH"
+
+
+def test_observe_and_prepare_egress_rejects_session_id_mismatch(monkeypatch):
+    session = _base_session(selected_window_title="메모")
+    before = SyntheticWindowSnapshot("win-notepad-1", "메모")
+    after = SyntheticWindowSnapshot("win-notepad-1", "메모", ocr_lines=["추가"])
+    real_compare = observer_poc.compare_synthetic_snapshots
+
+    def forged_compare(s, b, a, now_ts=None):
+        out = _to_plain(real_compare(s, b, a, now_ts=now_ts))
+        out["session_id"] = "sess-forged"
+        return out
+
+    monkeypatch.setattr(observer_poc, "compare_synthetic_snapshots", forged_compare)
+    decision = observer_poc.observe_and_prepare_egress(session, before, after, now_ts=1010.0, is_locked=False)
+    assert decision["status"] == "BLOCKED" and decision["reason"] == "SESSION_MISMATCH"
+
+
+def test_egress_seal_session_instance_binding_and_one_time_consumption():
+    session = _base_session(selected_window_title="메모")
+    before = SyntheticWindowSnapshot("win-notepad-1", "메모")
+    after = SyntheticWindowSnapshot("win-notepad-1", "메모", ocr_lines=["추가 줄"])
+    decision = observe_and_prepare_egress(session, before, after, now_ts=1010.0, is_locked=False)
+    assert decision["status"] == "EGRESS_ALLOWED"
+    assert decision["egress_seq"] == 1
+    seal = decision["egress_seal"]
+
+    # Fresh session B with identical parameters/session_id (0 observations) cannot use A's decision.
+    session_b = _base_session(selected_window_title="메모")
+    calls_b: list[bytes] = []
+    db = deliver_egress_payload(session_b, decision, calls_b.append, now_ts=1011.0, is_locked=False)
+    assert db["status"] == "BLOCKED" and db["reason"] == "INVALID_EGRESS_SEAL"
+    assert calls_b == []
+
+    # Even if B observes the same window first, A's decision stays bound to A's instance nonce.
+    assert compare_synthetic_snapshots(session_b, before, after, now_ts=1010.0)["status"] == "OK"
+    db2 = deliver_egress_payload(session_b, decision, calls_b.append, now_ts=1011.0, is_locked=False)
+    assert db2["status"] == "BLOCKED" and db2["reason"] == "INVALID_EGRESS_SEAL"
+    assert calls_b == []
+
+    # Different session_id instance also rejected.
+    session_d = _base_session(session_id="sess-002", selected_window_title="메모")
+    calls_d: list[bytes] = []
+    assert deliver_egress_payload(session_d, decision, calls_d.append, now_ts=1011.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    assert calls_d == []
+
+    # New expired session C (same parameters) rejects with INVALID_EGRESS_SEAL, sink 0.
+    session_c = _base_session(selected_window_title="메모", ttl_sec=60)
+    calls_c: list[bytes] = []
+    assert deliver_egress_payload(session_c, decision, calls_c.append, now_ts=1200.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    assert calls_c == []
+
+    # First delivery on A succeeds exactly once.
+    calls_a: list[bytes] = []
+    first = deliver_egress_payload(session, decision, calls_a.append, now_ts=1011.0, is_locked=False)
+    assert first["status"] == "DELIVERED" and first["delivered"] is True
+    assert len(calls_a) == 1
+    assert session.egress_issued_count == 1 and session.egress_consumed_count == 1
+
+    # Replay of the same decision (or a copied mapping with the same seal) is blocked.
+    replay = deliver_egress_payload(session, decision, calls_a.append, now_ts=1012.0, is_locked=False)
+    assert replay["status"] == "BLOCKED" and replay["reason"] == "EGRESS_REPLAY_BLOCKED"
+    copied = _to_plain(decision)
+    copied["payload"] = _to_plain(decision["payload"])
+    replay2 = deliver_egress_payload(session, copied, calls_a.append, now_ts=1012.0, is_locked=False)
+    assert replay2["status"] == "BLOCKED" and replay2["reason"] == "EGRESS_REPLAY_BLOCKED"
+    assert len(calls_a) == 1
+
+    # Tampering egress_seq (or dropping it) invalidates the seal.
+    tampered_seq = _to_plain(decision)
+    tampered_seq["egress_seq"] = 2
+    assert deliver_egress_payload(session, tampered_seq, calls_a.append, now_ts=1012.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    for bad_seq in (None, True, 0, "1"):
+        bad_seq_decision = _to_plain(decision)
+        bad_seq_decision["egress_seq"] = bad_seq
+        assert deliver_egress_payload(session, bad_seq_decision, calls_a.append, now_ts=1012.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    missing_seq = _to_plain(decision)
+    missing_seq.pop("egress_seq")
+    assert deliver_egress_payload(session, missing_seq, calls_a.append, now_ts=1012.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    assert len(calls_a) == 1
+
+    # A fresh gate approval issues a new sequence/seal that is again deliverable once.
+    gate = EgressGate()
+    res2 = compare_synthetic_snapshots(session, before, after, now_ts=1012.0)
+    decision2 = gate.prepare(session, res2, now_ts=1012.0, is_locked=False)
+    assert decision2["status"] == "EGRESS_ALLOWED" and decision2["egress_seq"] == 2
+    assert decision2["egress_seal"] != seal
+    calls2: list[bytes] = []
+    assert deliver_egress_payload(session, decision2, calls2.append, now_ts=1013.0, is_locked=False)["status"] == "DELIVERED"
+    assert deliver_egress_payload(session, decision2, calls2.append, now_ts=1013.0, is_locked=False)["reason"] == "EGRESS_REPLAY_BLOCKED"
+    assert len(calls2) == 1
+
+    # Blocked delivery attempts (lock/revoked/expired) do not consume the seal; it stays deliverable.
+    s3 = _base_session(selected_window_title="메모")
+    d3 = observe_and_prepare_egress(s3, before, after, now_ts=1010.0, is_locked=False)
+    assert d3["status"] == "EGRESS_ALLOWED"
+    calls3: list[bytes] = []
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1011.0, is_locked=True)["reason"] == "WORKSTATION_LOCKED"
+    assert calls3 == []
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1011.0, is_locked=False)["status"] == "DELIVERED"
+    assert len(calls3) == 1
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1012.0, is_locked=False)["reason"] == "EGRESS_REPLAY_BLOCKED"
+    assert len(calls3) == 1
+
+    # Egress ledger is read-only and frozen with the session.
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        session._egress = observer_poc._EgressState()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        session._egress._consumed = frozenset()  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        session._egress._issued_seq = 0  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        del session._egress._consumed  # type: ignore[attr-defined]
+    # Replacing the ledger cell via reflection fails closed: no issuance/consumption possible.
+    object.__setattr__(session, "_egress", observer_poc._EgressState())
+    assert session._consume_egress_seal(decision2["egress_seal"]) is False
+    assert session._issue_egress_seq() is None
+    assert session.egress_issued_count == 0 and session.egress_consumed_count == 0
+
+
+def test_gate_lock_signals_are_anded_l06():
+    title = "메모"
+    before = SyntheticWindowSnapshot("win-notepad-1", title)
+    after = SyntheticWindowSnapshot("win-notepad-1", title, ocr_lines=["추가"])
+
+    def mk_session(**kwargs):
+        return _base_session(selected_window_title=title, **kwargs)
+
+    def raising_checker():
+        raise RuntimeError("lock probe failed")
+
+    gate = EgressGate()
+
+    # 1) explicit is_locked=False must NOT override a locked session.lock_checker.
+    session_locked = mk_session(lock_checker=lambda: True)
+    res = compare_synthetic_snapshots(session_locked, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    d1 = gate.prepare(session_locked, res, now_ts=1011.0, is_locked=False)
+    assert d1["status"] == "BLOCKED" and d1["reason"] == "WORKSTATION_LOCKED"
+    d1b = gate.prepare(session_locked, res, now_ts=1011.0, is_locked=False, lock_checker=lambda: False)
+    assert d1b["status"] == "BLOCKED" and d1b["reason"] == "WORKSTATION_LOCKED"
+
+    # 2) explicit is_locked=False must NOT override a locked explicit lock_checker.
+    session = mk_session()
+    res2 = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert gate.prepare(session, res2, now_ts=1011.0, is_locked=False, lock_checker=lambda: True)["reason"] == "WORKSTATION_LOCKED"
+
+    # 3) non-bool / raising / non-callable session checker blocks even with is_locked=False.
+    for bad_checker in (lambda: 1, lambda: "false", lambda: None, raising_checker, True, "checker"):
+        s_bad = mk_session(lock_checker=bad_checker)
+        r_bad = compare_synthetic_snapshots(s_bad, before, after, now_ts=1010.0)
+        assert r_bad["status"] == "OK"
+        d_bad = gate.prepare(s_bad, r_bad, now_ts=1011.0, is_locked=False)
+        assert d_bad["status"] == "BLOCKED" and d_bad["reason"] == "WORKSTATION_LOCKED", bad_checker
+
+    # 4) All supplied signals must be strictly False to allow (AND).
+    s_ok = mk_session(lock_checker=lambda: False)
+    r_ok = compare_synthetic_snapshots(s_ok, before, after, now_ts=1010.0)
+    assert gate.prepare(s_ok, r_ok, now_ts=1011.0, is_locked=False, lock_checker=lambda: False)["status"] == "EGRESS_ALLOWED"
+    assert gate.prepare(_base_session(selected_window_title=title), res2, now_ts=1011.0, is_locked=False)["status"] == "EGRESS_ALLOWED"
+    # explicit lock_checker False + session checker False + is_locked False all together -> allowed
+    assert gate.prepare(s_ok, r_ok, now_ts=1011.0, is_locked=False, lock_checker=lambda: False)["status"] == "EGRESS_ALLOWED"
+
+    # 5) A checker flipping locked after prepare blocks delivery even with is_locked=False.
+    state = {"locked": False}
+    s_del = mk_session(lock_checker=lambda: state["locked"])
+    r_del = compare_synthetic_snapshots(s_del, before, after, now_ts=1010.0)
+    dec = gate.prepare(s_del, r_del, now_ts=1011.0, is_locked=False)
+    assert dec["status"] == "EGRESS_ALLOWED"
+    state["locked"] = True
+    calls: list[bytes] = []
+    d_locked = deliver_egress_payload(s_del, dec, calls.append, now_ts=1012.0, is_locked=False)
+    assert d_locked["status"] == "BLOCKED" and d_locked["reason"] == "WORKSTATION_LOCKED"
+    state["locked"] = False
+    d_explicit = deliver_egress_payload(s_del, dec, calls.append, now_ts=1012.0, is_locked=False, lock_checker=lambda: True)
+    assert d_explicit["status"] == "BLOCKED" and d_explicit["reason"] == "WORKSTATION_LOCKED"
+    assert calls == []
+    # Once unlocked, the still-unconsumed decision can be delivered.
+    assert deliver_egress_payload(s_del, dec, calls.append, now_ts=1012.0, is_locked=False)["status"] == "DELIVERED"
+    assert len(calls) == 1
+
+
+def test_selected_window_title_control_and_format_only_rejected():
+    gate = EgressGate()
+    bad_titles = ["\x00\x01\x02", "\u200b\u200d\ufeff", "\u00ad\u2060", "\u3000\u200b \t\n", "\u202e\u200e", " \u200b\u3000"]
+    for title in bad_titles:
+        snap = SyntheticWindowSnapshot("win-notepad-1", title)
+        session = _base_session(selected_window_title=title)
+        res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
+        assert res["status"] == "BLOCKED" and res["reason"] == "INVALID_WINDOW_TITLE", repr(title)
+        ok, reason = session.validate("win-notepad-1", now_ts=1010.0)
+        assert ok is False and reason == "INVALID_WINDOW_TITLE", repr(title)
+        assert gate.prepare(session, {}, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE", repr(title)
+        assert observe_and_prepare_egress(session, snap, snap, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE", repr(title)
+
+    # A title with visible content plus zero-width/control chars is still valid at observe-time
+    # (raw codepoint equality is still required by binding).
+    visible = "메\u200b모\x00"
+    v_snap = SyntheticWindowSnapshot("win-notepad-1", visible)
+    v_session = _base_session(selected_window_title=visible)
+    v_res = compare_synthetic_snapshots(v_session, v_snap, v_snap, now_ts=1010.0)
+    assert v_res["status"] == "OK"
+    assert gate.prepare(v_session, v_res, now_ts=1011.0, is_locked=False)["status"] == "EGRESS_ALLOWED"
+
+
+def test_deliver_egress_uses_hmac_compare_digest_for_digest_checks(monkeypatch):
+    session = _base_session(selected_window_title="메모")
+    before = SyntheticWindowSnapshot("win-notepad-1", "메모")
+    after = SyntheticWindowSnapshot("win-notepad-1", "메모", ocr_lines=["추가"])
+    decision = observe_and_prepare_egress(session, before, after, now_ts=1010.0, is_locked=False)
+    assert decision["status"] == "EGRESS_ALLOWED"
+
+    calls = {"n": 0}
+    real_cmp = observer_poc.hmac.compare_digest
+
+    def counting_cmp(left, right):
+        calls["n"] += 1
+        return real_cmp(left, right)
+
+    monkeypatch.setattr(observer_poc.hmac, "compare_digest", counting_cmp)
+    delivered: list[bytes] = []
+    out = deliver_egress_payload(session, decision, delivered.append, now_ts=1011.0, is_locked=False)
+    assert out["status"] == "DELIVERED" and len(delivered) == 1
+    # seal + payload_sha256 + session_id + window_id_sha256 + window_title_sha256
+    assert calls["n"] >= 5
+
+    res2 = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    d2 = EgressGate().prepare(session, res2, now_ts=1012.0, is_locked=False)
+    assert d2["status"] == "EGRESS_ALLOWED"
+    bad_sha = _to_plain(d2)
+    bad_sha["payload_sha256"] = "0" * 64
+    assert deliver_egress_payload(session, bad_sha, delivered.append, now_ts=1013.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    missing_sha = _to_plain(d2)
+    missing_sha.pop("payload_sha256")
+    assert deliver_egress_payload(session, missing_sha, delivered.append, now_ts=1013.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    bad_bytes = _to_plain(d2)
+    bad_bytes["payload_bytes"] = True
+    assert deliver_egress_payload(session, bad_bytes, delivered.append, now_ts=1013.0, is_locked=False)["reason"] == "INVALID_EGRESS_SEAL"
+    assert len(delivered) == 1

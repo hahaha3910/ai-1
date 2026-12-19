@@ -321,6 +321,63 @@ def _safe_sha256_hex(text: Any) -> str | None:
         return None
 
 
+def _title_has_visible_content(title: Any) -> bool:
+    """True only when a title carries a character beyond whitespace and Cc/Cf controls.
+
+    Whitespace (ASCII/full-width spaces, tabs, newlines) plus Unicode control (``Cc``)
+    and zero-width/format (``Cf``) characters alone are treated as a blank title and
+    fail closed as ``INVALID_WINDOW_TITLE``.
+    """
+    if not isinstance(title, str):
+        return False
+    for ch in title:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        return True
+    return False
+
+
+def _const_eq_text(left: Any, right: Any) -> bool:
+    """Constant-time equality for arbitrary Unicode text (never raises on non-ASCII)."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    try:
+        return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+    except (UnicodeEncodeError, TypeError):
+        return False
+
+
+def _expected_session_id_display(session: "ObservationSession") -> str | None:
+    """Serialized payload form of the session id (masked + truncated to 120 chars).
+
+    Returns None (fail closed) when the session id is missing/blank or not a string.
+    """
+    sid = getattr(session, "session_id", None)
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    return _truncate_text(mask_sensitive_text(sid), 120)
+
+
+def _compute_egress_seal(session: "ObservationSession", seq: int, raw: bytes) -> str:
+    """HMAC seal bound to the payload bytes AND the exact session instance/issuance.
+
+    Including the raw session id, the per-instance nonce and the per-issuance sequence
+    means another ObservationSession instance (even with the same session_id), a
+    different gate approval, or a replayed decision cannot reuse the seal.
+    """
+    session_id = session.session_id if isinstance(session.session_id, str) else ""
+    nonce = session._nonce if isinstance(session._nonce, str) else ""
+    meta = json.dumps(
+        {"session_id": session_id, "nonce": nonce, "seq": seq},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(_EGRESS_SEAL_KEY, _EGRESS_SEAL_PREFIX + meta + b"\x00" + raw, hashlib.sha256).hexdigest()
+
+
 class _RevocationState:
     """Per-session revocation cell that cannot be reassigned or cleared from outside.
 
@@ -370,6 +427,61 @@ class _RevocationState:
         object.__setattr__(self, "_reason", reason)
         object.__setattr__(self, "_revoked_at_ts", ts)
         return True
+
+
+class _EgressState:
+    """Per-session egress ledger: issuance sequence + one-time seal consumption.
+
+    Lives inside the frozen session like ``_RevocationState`` and is bound to the
+    session nonce. Attributes cannot be reassigned/deleted; the consumed set is
+    replaced (never mutated in place) through ``_try_consume`` so the state cannot be
+    cleared from outside and a seal can be delivered at most once.
+    """
+
+    __slots__ = ("_issued_seq", "_consumed", "_nonce")
+
+    def __init__(self, nonce: str = "") -> None:
+        object.__setattr__(self, "_issued_seq", 0)
+        object.__setattr__(self, "_consumed", frozenset())
+        object.__setattr__(self, "_nonce", nonce)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("egress state is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("egress state is read-only")
+
+    def _is_bound_to(self, nonce: str) -> bool:
+        return isinstance(nonce, str) and bool(nonce) and self._nonce == nonce
+
+    def _issue_seq(self) -> int | None:
+        current = self._issued_seq
+        if type(current) is not int or current < 0:
+            return None
+        new_seq = current + 1
+        object.__setattr__(self, "_issued_seq", new_seq)
+        return new_seq
+
+    def _try_consume(self, seal: str) -> bool:
+        consumed = self._consumed
+        if not isinstance(consumed, frozenset):
+            return False
+        if not isinstance(seal, str) or not seal:
+            return False
+        if seal in consumed:
+            return False
+        object.__setattr__(self, "_consumed", consumed | {seal})
+        return True
+
+    @property
+    def issued_count(self) -> int:
+        seq = self._issued_seq
+        return seq if type(seq) is int and seq >= 0 else 0
+
+    @property
+    def consumed_count(self) -> int:
+        consumed = self._consumed
+        return len(consumed) if isinstance(consumed, frozenset) else 0
 
 
 class _ObservationState:
@@ -442,6 +554,7 @@ class ObservationSession:
     _nonce: str = field(init=False, repr=False, compare=False)
     _revocation: _RevocationState = field(init=False, repr=False, compare=False)
     _observation: _ObservationState = field(init=False, repr=False, compare=False)
+    _egress: _EgressState = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -472,6 +585,7 @@ class ObservationSession:
         object.__setattr__(self, "_nonce", nonce)
         object.__setattr__(self, "_revocation", _RevocationState(nonce))
         object.__setattr__(self, "_observation", _ObservationState(nonce))
+        object.__setattr__(self, "_egress", _EgressState(nonce))
 
     @property
     def revoked(self) -> bool:
@@ -518,6 +632,32 @@ class ObservationSession:
             return None
         return obs.digest
 
+    def _issue_egress_seq(self) -> int | None:
+        state = self._egress
+        if not isinstance(state, _EgressState) or not state._is_bound_to(self._nonce):
+            return None
+        return state._issue_seq()
+
+    def _consume_egress_seal(self, seal: str) -> bool:
+        state = self._egress
+        if not isinstance(state, _EgressState) or not state._is_bound_to(self._nonce):
+            return False
+        return state._try_consume(seal)
+
+    @property
+    def egress_issued_count(self) -> int:
+        state = self._egress
+        if not isinstance(state, _EgressState) or not state._is_bound_to(self._nonce):
+            return 0
+        return state.issued_count
+
+    @property
+    def egress_consumed_count(self) -> int:
+        state = self._egress
+        if not isinstance(state, _EgressState) or not state._is_bound_to(self._nonce):
+            return 0
+        return state.consumed_count
+
     def validate(self, target_window_id: str, now_ts: float | None = None) -> tuple[bool, str]:
         if is_stop_active(self.stop_active, work_dir=self.work_dir, stop_checker=self.stop_checker):
             return False, "STOP_ACTIVE"
@@ -532,8 +672,8 @@ class ObservationSession:
         if not isinstance(target_window_id, str) or not target_window_id.strip():
             return False, "INVALID_WINDOW_ID"
         # FAIL-CLOSED: the selected window title is mandatory. An unset/blank/non-string
-        # title no longer skips title binding.
-        if not isinstance(self.selected_window_title, str) or not self.selected_window_title.strip():
+        # title no longer skips title binding; control/format-only titles are blank too.
+        if not _title_has_visible_content(self.selected_window_title):
             return False, "INVALID_WINDOW_TITLE"
 
         if isinstance(self.ttl_sec, bool) or not isinstance(self.ttl_sec, (int, float)):
@@ -883,22 +1023,40 @@ class EgressGate:
     ) -> bool:
         """Return True when the workstation is (or may be) locked; False only when proven unlocked.
 
-        Precedence: explicit ``is_locked`` kwarg (strict ``False`` required) > explicit
-        ``lock_checker`` callable > session-level ``lock_checker`` > observation-time
-        unlocked evidence recorded by a successful compare for the same raw window
-        digests. Anything else fails closed (True).
+        L-06 (AND combination): every live lock signal supplied is evaluated and ALL
+        must prove unlocked. Signals are the explicit ``is_locked`` kwarg (strict
+        ``False`` only), the explicit ``lock_checker`` callable and the session-level
+        ``lock_checker``. If ANY signal is locked (not strict ``False``), non-callable,
+        returns a non-bool, or raises, the result is locked (True) immediately — an
+        explicit ``is_locked=False`` can never override a True ``lock_checker``.
+        Only when NO live signal is supplied at all does the observation-time
+        unlocked evidence (same raw window digests) apply; otherwise fail closed.
         """
+        live_signal_seen = False
         if is_locked is not _UNSET:
-            return False if is_locked is False else True
-        checker = lock_checker if lock_checker is not None else getattr(session, "lock_checker", None)
-        if checker is not None:
+            live_signal_seen = True
+            if is_locked is not False:
+                return True
+
+        checkers: list[Any] = []
+        if lock_checker is not None:
+            checkers.append(lock_checker)
+        session_checker = getattr(session, "lock_checker", None)
+        if session_checker is not None:
+            checkers.append(session_checker)
+        for checker in checkers:
+            live_signal_seen = True
             if not callable(checker):
                 return True
             try:
                 value = checker()
             except Exception:
                 return True
-            return False if value is False else True
+            if value is not False:
+                return True
+
+        if live_signal_seen:
+            return False
         evidence = session._unlocked_observation_digest()
         if evidence is None:
             return True
@@ -920,6 +1078,13 @@ class EgressGate:
         ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
         if not ok:
             return self._blocked(reason)
+
+        # 3a) session binding: the payload must carry this exact session's id.
+        #     A decision/summary produced for another session is rejected here.
+        expected_session_id = _expected_session_id_display(session)
+        payload_session_id = payload.get("session_id")
+        if expected_session_id is None or not _const_eq_text(payload_session_id, expected_session_id):
+            return self._blocked("SESSION_MISMATCH")
 
         # 3b) raw window binding. selected_window_title is mandatory (validate already
         #     rejects None/blank). Gate compares the RAW ids/titles through SHA-256 digests
@@ -1009,14 +1174,22 @@ class EgressGate:
             return self._blocked("STOP_ACTIVE")
 
         # 7) record allowed delivery, measured bytes and an HMAC seal over the exact
-        #    serialized payload bytes. Only a sealed EGRESS_ALLOWED decision can be passed
-        #    to deliver_egress_payload(), the single delivery chokepoint.
+        #    serialized payload bytes bound to this session instance (raw session_id,
+        #    per-instance nonce, per-issuance sequence). Only a sealed EGRESS_ALLOWED
+        #    decision can be passed to deliver_egress_payload(), the single delivery
+        #    chokepoint, and each seal can be consumed only once.
+        seq = session._issue_egress_seq()
+        if seq is None:
+            return self._blocked("INVALID_EGRESS_SEAL")
+        try:
+            seal = _compute_egress_seal(session, seq, raw)
+        except (TypeError, ValueError, UnicodeEncodeError, AttributeError):
+            return self._blocked("INVALID_EGRESS_SEAL")
         self._allowed_count += 1
         self._allowed_bytes_total += size
         self._last_allowed_bytes = size
         if size > self._max_allowed_bytes:
             self._max_allowed_bytes = size
-        seal = hmac.new(_EGRESS_SEAL_KEY, _EGRESS_SEAL_PREFIX + raw, hashlib.sha256).hexdigest()
         return _deep_freeze(
             {
                 "status": "EGRESS_ALLOWED",
@@ -1026,6 +1199,7 @@ class EgressGate:
                 "payload_bytes": size,
                 "payload_sha256": hashlib.sha256(raw).hexdigest(),
                 "egress_seal": seal,
+                "egress_seq": seq,
                 "external_image_sent": False,
                 "image_bytes": None,
                 "cost_krw": 0,
@@ -1070,6 +1244,9 @@ def observe_and_prepare_egress(
     summary = compare_synthetic_snapshots(session, before, after, now_ts=now_ts)
     if summary.get("status") != "OK":
         return _frozen_blocked_response(str(summary.get("reason", "INVALID_OUTPUT_SCHEMA")))
+    expected_session_id = _expected_session_id_display(session)
+    if expected_session_id is None or not _const_eq_text(summary.get("session_id"), expected_session_id):
+        return _frozen_blocked_response("SESSION_MISMATCH")
     active_gate = gate if isinstance(gate, EgressGate) else EgressGate()
     return active_gate.prepare(
         session, summary, now_ts=now_ts, is_locked=is_locked, lock_checker=lock_checker
@@ -1088,8 +1265,11 @@ def deliver_egress_payload(
     """The only delivery chokepoint: hands sealed gate-approved bytes to ``sink``.
 
     Unsealed observation summaries (direct compare output) and forged/tampered decisions
-    are rejected. STOP/revocation (and a live lock signal when provided) are re-checked
-    immediately before the sink is called.
+    are rejected. The HMAC seal is bound to the exact session instance (raw session id,
+    per-instance nonce, issuance sequence) so a decision issued for session A cannot be
+    delivered under another ObservationSession instance (``INVALID_EGRESS_SEAL``), and
+    each seal is consumed on first delivery (``EGRESS_REPLAY_BLOCKED`` on replay).
+    STOP/revocation/lock are re-checked immediately before the sink is called.
     """
 
     def denied(reason: str) -> Mapping[str, Any]:
@@ -1118,13 +1298,26 @@ def deliver_egress_payload(
     except (TypeError, ValueError, UnicodeEncodeError):
         return denied("INVALID_EGRESS_SEAL")
     seal = decision.get("egress_seal")
-    expected_seal = hmac.new(_EGRESS_SEAL_KEY, _EGRESS_SEAL_PREFIX + raw, hashlib.sha256).hexdigest()
+    seq = decision.get("egress_seq")
+    if type(seq) is not int or seq < 1:
+        return denied("INVALID_EGRESS_SEAL")
+    try:
+        expected_seal = _compute_egress_seal(session, seq, raw)
+    except (TypeError, ValueError, UnicodeEncodeError, AttributeError):
+        return denied("INVALID_EGRESS_SEAL")
     if not isinstance(seal, str) or not HEX64_RE.match(seal) or not hmac.compare_digest(seal, expected_seal):
         return denied("INVALID_EGRESS_SEAL")
-    if decision.get("payload_bytes") != len(raw):
+    if type(decision.get("payload_bytes")) is not int or decision.get("payload_bytes") != len(raw):
         return denied("INVALID_EGRESS_SEAL")
-    if decision.get("payload_sha256") != hashlib.sha256(raw).hexdigest():
+    decision_sha = decision.get("payload_sha256")
+    if not isinstance(decision_sha, str) or not HEX64_RE.match(decision_sha) or not hmac.compare_digest(
+        decision_sha, hashlib.sha256(raw).hexdigest()
+    ):
         return denied("INVALID_EGRESS_SEAL")
+
+    expected_session_id = _expected_session_id_display(session)
+    if expected_session_id is None or not _const_eq_text(payload.get("session_id"), expected_session_id):
+        return denied("SESSION_MISMATCH")
 
     ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
     if not ok:
@@ -1135,21 +1328,33 @@ def deliver_egress_payload(
         return denied("INVALID_WINDOW_ID")
     if bound_title_digest is None:
         return denied("INVALID_WINDOW_TITLE")
-    if payload.get("window_id_sha256") != bound_window_digest:
+    payload_window_digest = payload.get("window_id_sha256")
+    if (
+        not isinstance(payload_window_digest, str)
+        or not HEX64_RE.match(payload_window_digest)
+        or not hmac.compare_digest(payload_window_digest, bound_window_digest)
+    ):
         return denied("UNSELECTED_WINDOW")
-    if payload.get("window_title_sha256") != bound_title_digest:
+    payload_title_digest = payload.get("window_title_sha256")
+    if (
+        not isinstance(payload_title_digest, str)
+        or not HEX64_RE.match(payload_title_digest)
+        or not hmac.compare_digest(payload_title_digest, bound_title_digest)
+    ):
         return denied("WINDOW_STATE_CHANGED")
     if payload.get("window_id") != _truncate_text(mask_sensitive_text(session.selected_window_id), 120):
         return denied("UNSELECTED_WINDOW")
     if payload.get("window_title") != _truncate_text(mask_sensitive_text(session.selected_window_title)):
         return denied("WINDOW_STATE_CHANGED")
-    if is_locked is not _UNSET or lock_checker is not None or getattr(session, "lock_checker", None) is not None:
-        if EgressGate._lock_state(session, bound_window_digest, bound_title_digest, is_locked, lock_checker) is not False:
-            return denied("WORKSTATION_LOCKED")
+    if EgressGate._lock_state(session, bound_window_digest, bound_title_digest, is_locked, lock_checker) is not False:
+        return denied("WORKSTATION_LOCKED")
     if session.revoked:
         return denied("CONSENT_REVOKED")
     if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
         return denied("STOP_ACTIVE")
+    # One-time consumption: each egress_seal decision can be delivered at most once.
+    if not session._consume_egress_seal(seal):
+        return denied("EGRESS_REPLAY_BLOCKED")
     try:
         sink(raw)
     except Exception:
@@ -1222,7 +1427,7 @@ def compare_synthetic_snapshots(
     # Raw (unmasked, unnormalized) title binding is mandatory: any difference in
     # codepoints (zero-width, NFC/NFD, case, spacing) is WINDOW_STATE_CHANGED.
     bound_title = session.selected_window_title
-    if not isinstance(bound_title, str) or not bound_title.strip():
+    if not _title_has_visible_content(bound_title):
         return _frozen_blocked_response("INVALID_WINDOW_TITLE")
     if before.window_title != bound_title or after.window_title != bound_title:
         return _frozen_blocked_response("WINDOW_STATE_CHANGED")

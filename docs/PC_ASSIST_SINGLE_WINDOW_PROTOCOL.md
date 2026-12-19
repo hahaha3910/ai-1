@@ -2,7 +2,7 @@
 
 > **과제 ID**: `GPT-LAB-1218-21-01` ② 단일창 읽기전용 프로토콜·승인 체크리스트·합성 테스트  
 > **브랜치**: `feat/pc-assist-poc` (`main 9839325` 미변경)  
-> **기준 구현**: `569165c` (EgressGate·동의 철회·P0 경계 강제) + `ae056ed`(잠금 차단·창 제목 바인딩·프로토콜 문서) + 본 커밋(잔여 P2 보강: 제목 필수화·게이트 원문 제목/창 ID 바인딩·게이트 잠금 재확인·세션 불변화·철회/STOP 경쟁 재확인·원본 바이트 비보관·단일 egress 강제경로)
+> **기준 구현**: `569165c` (EgressGate·동의 철회·P0 경계 강제) + `ae056ed`(잠금 차단·창 제목 바인딩·프로토콜 문서) + `af5d6dd`(1차 잔여 P2 보강: 제목 필수화·게이트 원문 제목/창 ID 바인딩·게이트 잠금 재확인·세션 불변화·철회/STOP 경쟁 재확인·원본 바이트 비보관·단일 egress 강제경로) + 본 커밋(2차 P2/P3 보강: `egress_seal` 세션 바인딩·1회성 소비·`payload.session_id` 대조·잠금 신호 AND 결합·제어/포맷문자 제목 차단)
 > **상태**: 문서·프로토콜·승인 체크리스트·합성 테스트 완료. **실제 Windows PC 창 실험은 미실행(NO-GO)** — 원직 님 별도 승인 전에는 진행하지 않는다.  
 > **비용**: **0원** (유료 API·외부 비전 모델·결제 0건)  
 > **공통 안전 조건**: `STOP=TRUE` 유지, 실제 PC 캡처/조작·설치·배포·실발송 금지, 격리 브랜치·합성/모의 테스트만.
@@ -13,7 +13,7 @@
 
 이 문서는 Windows PC에서 **사용자가 명시적으로 선택한 단일 창 하나**를 **읽기전용**으로만 관찰(UIA + 로컬 OCR + 전/후 비교)하는 실험의 전·중·후 절차와 안전 게이트를 정의한다.
 
-- **이번 단계에서 한 것**: 프로토콜 문서, 승인 체크리스트, 합성 스냅샷 기반 전 생명주기 테스트(31/31 PASS).
+- **이번 단계에서 한 것**: 프로토콜 문서, 승인 체크리스트, 합성 스냅샷 기반 전 생명주기 테스트(37/37 PASS).
 - **이번 단계에서 하지 않은 것(별도 승인 전 금지)**:
   - 실제 Windows PC 화면 캡처, UIA/OCR 실측, 마우스·키보드 입력·조작
   - 설치·배포·원격 실행·`STOP` 해제
@@ -27,6 +27,7 @@
 | 프로토콜 개념 | 구현 위치(`lab/pc_assist/observer_poc.py`) | 역할 |
 | --- | --- | --- |
 | 세션(동의·TTL·선택 창) | `ObservationSession` | `selected_window_id`, `selected_window_title`(필수), `consent_granted`, `indicator_visible`, `created_at_ts`, `ttl_sec`, `stop_active`, `lock_checker`, `revoke()` — 모든 필드는 `init=False`, `slots=True`, `dataclasses.replace()` 거부 |
+| 세션 egress 원장 | `_EgressState` (세션 내부 `_egress`) | 세션 인스턴스별 봉인 발급 시퀀스(`egress_seq`)와 1회성 소비 기록. 세션 nonce에 바인딩된 일방향 셀로 외부 재할당·직접 초기화 불가 |
 | 합성 창 스냅샷 | `SyntheticWindowSnapshot` / `SyntheticUIElement` | `window_id`, `window_title`, `elements`, `ocr_lines`, `pixel_hash`, `is_focused`, `has_overlay`, `is_locked`. 원본 이미지 바이트 인자(`local_image_bytes`)는 호환용으로만 받고 **저장하지 않음** |
 | 관찰·비교 | `compare_synthetic_snapshots(session, before, after, now_ts)` | Fail-Closed 검증 → 로컬 마스킹 → 구조화 요약(깊은 불변, 원문 제목·창 ID의 SHA-256 다이제스트 포함) |
 | 동의 철회 | `ObservationSession.revoke(reason)` | 되돌릴 수 없는 즉시 철회(멱등). 내부 일방향 셀은 재할당·직접 변경 불가 |
@@ -34,8 +35,8 @@
 | 민감 창 차단목록 | `BLOCKED_WINDOW_KEYWORDS`, `_is_sensitive_window` | 창 제목·앱 이름 정규화 후 차단 |
 | 로컬 마스킹 | `mask_sensitive_text`, `sanitize_element_value` | 모든 텍스트 경로 선처리 |
 | 원문 바인딩 다이제스트 | `window_id_sha256`, `window_title_sha256` | 마스킹·정규화 전 원문의 SHA-256. `EgressGate`가 세션의 원문 제목·창 ID와 대조 |
-| 전송 경계 | `EgressGate`, `EgressGate.prepare(...)`, `prepare_egress_payload` | STOP·동의·TTL·원문 제목/창 ID·잠금·계약·32KB 실측 후 허용/차단, 허용 시 HMAC 봉인("egress_seal") 발급 |
-| 단일 전송 경로 | `observe_and_prepare_egress(...)`, `deliver_egress_payload(...)` | 관찰→게이트→전달을 한 경로로 묶음. 봉인 없는 compare 결과/위조 결정은 `deliver_egress_payload`가 거부 |
+| 전송 경계 | `EgressGate`, `EgressGate.prepare(...)`, `prepare_egress_payload` | STOP·동의·TTL·`payload.session_id` 대조(`SESSION_MISMATCH`)·원문 제목/창 ID·잠금(제공된 모든 실시간 신호 AND)·계약·32KB 실측 후 허용/차단, 허용 시 세션 인스턴스(`session_id`·nonce·발급 시퀀스 `egress_seq`)에 바인딩된 HMAC 봉인(`egress_seal`) 발급 |
+| 단일 전송 경로 | `observe_and_prepare_egress(...)`, `deliver_egress_payload(...)` | 관찰→게이트→전달을 한 경로로 묶음. 봉인 없는 compare 결과/위조 결정/다른 세션 인스턴스의 결정(`INVALID_EGRESS_SEAL`)과 이미 소비된 봉인의 재전송(`EGRESS_REPLAY_BLOCKED`)은 sink 호출 전에 거부 |
 | 출력 계약 | `_enforce_output_contract` | `image_bytes=None`, `external_image_sent=False`, `cost_krw==0`, `untrusted_ui_text=True`, 다이제스트 형식 검증 |
 
 ---
@@ -46,7 +47,7 @@
    - 사용자가 직접 고른 창의 **창 ID(`selected_window_id`)** 와 **선택 시점의 창 제목(`selected_window_title`)** 을 세션에 함께 바인딩한다.
    - 자동 선택, 목록 일괄 선택, 다중 창, 클래스/앱 이름만으로의 추측 선택은 허용하지 않는다.
    - `selected_window_id`가 비었거나 문자열이 아니면 `INVALID_WINDOW_ID`.
-   - `selected_window_title`은 **필수**다. 미설정(`None`)·빈/공백 문자열·비문자열은 모두 `INVALID_WINDOW_TITLE`로 Fail-Closed 차단한다(제목 바인딩을 건너뛰는 기본값은 없다).
+   - `selected_window_title`은 **필수**다. 미설정(`None`)·빈/공백 문자열·비문자열, 그리고 ASCII/전각 공백과 제어문자(`Cc`)·제로폭/포맷문자(`Cf`)만으로 이루어진 제목은 모두 `INVALID_WINDOW_TITLE`로 Fail-Closed 차단한다(제목 바인딩을 건너뛰는 기본값은 없다). 가시 문자가 하나라도 있으면 유효하며, 원문 코드포인트 비교는 그대로 적용된다.
 2. **선택한 1개 창 이외는 모두 차단한다.**
    - 세션이 선택하지 않은 창을 대상으로 한 관찰 시도 → `UNSELECTED_WINDOW`.
    - 전/후 스냅샷의 `window_id`가 다르면(창 전환) → `WINDOW_MISMATCH`.
@@ -139,8 +140,11 @@ session.revoke(reason="사용자 철회")  # 이후 관찰·전송 모두 CONSEN
 | 창 제목 변경 | `before.window_title != after.window_title` 또는 바인딩 제목 불일치 | `WINDOW_STATE_CHANGED` |
 | 포커스 이탈 | `before.is_focused is not True` 또는 `after.is_focused is not True` | `UNFOCUSED_WINDOW` |
 | **화면 잠금(관찰)** | `before.is_locked is not False` 또는 `after.is_locked is not False` | `WORKSTATION_LOCKED` |
-| **화면 잠금(전송 직전)** | `EgressGate.prepare(..., is_locked=...)`/`lock_checker`가 엄격한 `False`가 아니거나, 입력·관찰 근거가 없을 때 | `WORKSTATION_LOCKED` |
+| **화면 잠금(전송 직전)** | 제공된 실시간 신호(명시 `is_locked`, 명시 `lock_checker`, 세션 `lock_checker`) 중 하나라도 엄격한 `False`가 아니거나 비호출·예외, 또는 실시간 신호가 전혀 없고 관찰 근거도 없을 때 | `WORKSTATION_LOCKED` |
 | 창 제목·창 ID 원문 불일치 | 게이트의 `window_title_sha256`/`window_id_sha256` 또는 표시 필드 불일치·누락 | `WINDOW_STATE_CHANGED` / `UNSELECTED_WINDOW` |
+| 세션 불일치 | `payload.get("session_id")`가 세션의 `session_id` 표시값(마스킹·120자 절단)과 다르거나 누락·비문자열·세션 ID 공백 | `SESSION_MISMATCH` |
+| 봉인 세션 불일치 | 다른 `ObservationSession` 인스턴스(관찰 0회 새 세션, 만료 후 새 세션 포함)에 발급된 결정을 전달 시도 | `INVALID_EGRESS_SEAL` |
+| 봉인 재전송 | 동일 세션에서 이미 소비된 `egress_seal`/결정을 다시 전달 시도 | `EGRESS_REPLAY_BLOCKED` |
 | 오버레이 감지 | `before.has_overlay is not False` 또는 `after.has_overlay is not False` | `OVERLAY_DETECTED` |
 | 민감 창 | 제목·앱 이름이 `BLOCKED_WINDOW_KEYWORDS`에 매칭 | `SENSITIVE_WINDOW_BLOCKED` |
 | 입력 이상 | `None`·비정형 스냅샷·인코딩 불가 문자열 | `INVALID_INPUT` |
@@ -149,8 +153,8 @@ session.revoke(reason="사용자 철회")  # 이후 관찰·전송 모두 CONSEN
 | 전송 정책 위반 | 이미지 전송·비용 ≠ 0 등 | `EGRESS_POLICY_VIOLATION` / `IMAGE_EGRESS_BLOCKED` / `COST_POLICY_VIOLATION` |
 
 - 잠금·포커스 이탈·오버레이·창 전환·제목 변경 시 자동 재시도·자동 재개하지 않는다. 사용자가 상태를 확인하고 새 세션 동의를 하기 전까지 관찰하지 않는다.
-- **게이트 잠금 재확인(WL-10 보강)**: `EgressGate.prepare(session, payload, now_ts=..., is_locked=..., lock_checker=...)`와 `prepare_egress_payload`/`observe_and_prepare_egress`가 잠금 상태를 받는다. 우선순위는 ① 명시 `is_locked` (엄격한 `False`만 허용) ② 명시 `lock_checker()` ③ 세션의 `lock_checker` ④ 관찰 시 기록한 미잠금 근거(같은 원문 다이제스트에 한함). 어느 것도 없거나 비-`False`·예외이면 `WORKSTATION_LOCKED`로 차단한다. 게이트 시작 시와 허용 직전에 두 번 확인한다.
-  - **명시적 한계**: `is_locked`/`lock_checker`를 주지 않으면 게이트는 마지막으로 잠금 해제 상태에서 성공한 관찰 근거만 볼 수 있고, **관찰 이후 전송 전에 발생한 잠금은 감지하지 못한다**. 실제 실험에서는 반드시 실시간 잠금 확인 함수를 `lock_checker`로 전달해야 한다. 근거가 없는 세션·payload는 Fail-Closed로 차단된다.
+- **게이트 잠금 재확인(L-06 보강, AND 결합)**: `EgressGate.prepare(session, payload, now_ts=..., is_locked=..., lock_checker=...)`와 `prepare_egress_payload`/`observe_and_prepare_egress`/`deliver_egress_payload`가 잠금 상태를 받는다. 제공된 모든 실시간 잠금 신호를 **AND**로 결합한다: ① 명시 `is_locked` (제공 시 엄격한 `False`만 허용) ② 명시 `lock_checker()` ③ 세션의 `lock_checker`. 하나라도 잠금(`is True`), 비-bool, 비호출 가능, 예외 발생이면 즉시 `WORKSTATION_LOCKED`로 차단한다 — 명시 `is_locked=False`가 `lock_checker`의 `True` 판정을 덮어쓰지 않는다. 실시간 신호가 **하나도 없을 때만** 관찰 시 기록한 미잠금 근거(같은 원문 다이제스트에 한함)를 사용하고, 근거도 없으면 Fail-Closed로 차단한다. 게이트 시작 시와 허용 직전, 전달 시 sink 호출 직전에 확인한다.
+  - **명시적 한계**: `is_locked`/`lock_checker`를 주지 않으면 게이트는 마지막으로 잠금 해제 상태에서 성공한 관찰 근거만 볼 수 있고, **관찰 이후 전송 전에 발생한 잠금은 감지하지 못한다**. 실제 실험에서는 반드시 실시간 잠금 확인 함수를 `lock_checker`로 전달해야 하며(필수), 근거가 없는 세션·payload는 Fail-Closed로 차단된다.
 
 ---
 
@@ -170,8 +174,10 @@ session.revoke(reason="사용자 철회")  # 이후 관찰·전송 모두 CONSEN
 3. **전송 기본 차단(`EgressGate`)과 단일 강제경로**
    - 외부(AI/시트) 전달 직전에는 반드시 `EgressGate.prepare(session, payload, now_ts=..., is_locked=..., lock_checker=...)` 또는 `prepare_egress_payload(...)`/`observe_and_prepare_egress(...)`를 통과해야 한다.
    - `status == "EGRESS_ALLOWED"`와 `allowed is True`인 경우에만 전달한다. `BLOCKED`이면 **외부 전달 금지**(전달 시도 0건).
-   - 게이트는 STOP·동의/철회·표시 배지·TTL/만료·원문 창 제목/창 ID·잠금·출력 계약·실측 32KB를 모두 재검증하고, 허용/차단 횟수·사유별 카운트·실측 바이트를 `EgressGate.stats()`에 기록한다.
-   - **단일 경로 강제**: 게이트는 허용 시 정확한 직렬화 바이트에 대한 HMAC 봉인(`egress_seal`)과 `payload_sha256`을 발급한다. 외부 전달은 모듈의 단일 chokepoint인 `deliver_egress_payload(session, decision, sink, ...)`로만 할 수 있으며, 봉인이 없거나 변조·타세션·재전송인 결정은 sink 호출 전에 거부한다. `compare_synthetic_snapshots` 결과에는 봉인이 없으므로 그것을 직접 전달 경로에 넣을 수 없다. `observe_and_prepare_egress(...)`는 관찰→게이트를 한 번에 수행하는 진입점이다.
+   - 게이트는 STOP·동의/철회·표시 배지·TTL/만료·`payload.session_id` 대조·원문 창 제목/창 ID·잠금(실시간 신호 AND)·출력 계약·실측 32KB를 모두 재검증하고, 허용/차단 횟수·사유별 카운트·실측 바이트를 `EgressGate.stats()`에 기록한다.
+   - **세션 ID 대조(R-04/R-06)**: `EgressGate.prepare`, `observe_and_prepare_egress`, `deliver_egress_payload`는 `payload.get("session_id")`가 해당 세션의 `session_id` 표시값(`_truncate_text(mask_sensitive_text(session_id), 120)`, 일반 ID는 `session.session_id`와 동일)과 일치하는지 상수시간 비교(`hmac.compare_digest`, UTF-8 바이트)로 엄격 대조한다. 불일치·누락·세션 ID 공백은 `SESSION_MISMATCH`로 차단한다.
+   - **세션 바인딩 봉인과 단일 경로 강제**: 게이트는 허용 시 정확한 직렬화 바이트에 대한 HMAC 봉인(`egress_seal`)과 `payload_sha256`, 발급 시퀀스(`egress_seq`)를 발급한다. HMAC 입력에는 payload 바이트뿐 아니라 원문 `session_id`, 세션 인스턴스별 `_nonce`, 발급 시퀀스가 함께 들어가므로, 다른 `ObservationSession` 인스턴스(관찰 0회 새 세션, 만료 후 새 세션 포함)에 A의 결정을 넘기면 `INVALID_EGRESS_SEAL`로 차단된다(sink 호출 0회). 외부 전달은 모듈의 단일 chokepoint인 `deliver_egress_payload(session, decision, sink, ...)`로만 할 수 있으며, 봉인이 없거나 변조·타세션·타인스턴스 결정은 sink 호출 전에 거부한다.
+   - **1회성 소비(R-05)**: 세션 내부 egress 원장(`_EgressState`)이 발급 시퀀스와 소비된 봉인을 기록한다. `deliver_egress_payload`가 검증을 모두 통과해 sink를 호출하기 직전에 봉인을 소비하며, 같은 세션에서 이미 전달(소비)된 결정을 다시 전달하면 `EGRESS_REPLAY_BLOCKED`로 차단한다(sink 호출 0회). 잠금·철회·만료 등으로 검증 단계에서 차단된 시도는 봉인을 소비하지 않는다. 새 게이트 승인은 새 시퀀스·새 봉인을 받는다. `compare_synthetic_snapshots` 결과에는 봉인이 없으므로 그것을 직접 전달 경로에 넣을 수 없다. `observe_and_prepare_egress(...)`는 관찰→게이트를 한 번에 수행하는 진입점이다.
    - 현재 PoC에는 실제 외부 전송 코드 경로가 없으며, 합성 테스트에서도 외부 호출 0건이다.
 
 ---
@@ -251,7 +257,7 @@ PYTHONPATH=. python3 -m pytest -v tests/test_pc_assist_poc.py
 PYTHONPATH=. python3 -m pytest -q
 ```
 
-- `tests/test_pc_assist_poc.py`: **31 passed** (기존 24 + 신규 7: 제목 필수화 Fail-Closed, 게이트 원문 제목·창 ID 바인딩, 게이트 잠금 재확인, 세션 불변화·원본 바이트 비보관, 철회·STOP 경쟁, 단일 egress chokepoint·봉인 전달, 다이제스트 계약 형식)
-- 전체: **558 passed, 6 subtests passed** (`python3 -m unittest discover -s tests`: 527 tests OK — pytest 스타일 함수 31건은 unittest 수집 대상 외)
+- `tests/test_pc_assist_poc.py`: **37 passed** (기존 31 + 2차 보강 신규 6: `payload.session_id` 대조·`observe_and_prepare_egress` 세션 불일치 차단, `egress_seal` 세션 인스턴스 바인딩·1회성 소비(재전송 차단), 잠금 신호 AND 결합(L-06), 제어/포맷문자 전용 제목 차단, `deliver_egress_payload` 다이제스트 `hmac.compare_digest` 검증)
+- 전체: **564 passed, 6 subtests passed** (`python3 -m unittest discover -s tests`: 527 tests OK — pytest 스타일 함수 37건은 unittest 수집 대상 외)
 - 신규 합성 테스트 전 항목 PASS: 창 선택 → 동의 → 관찰 허용(마스킹·이미지 비보관) → `EgressGate` 통과 → 창 전환/제목 변경/포커스 이탈/잠금/오버레이 차단 → TTL 만료 → 철회 → 종료·복구 후 재사용 불가·STOP 유지·임시 파일 0.
 - **미검증(별도 승인 후에만)**: 실제 Windows PC UIA/OCR 실측, 실제 창 전환·잠금·오버레이 감지, 실제 32KB 직렬화·성능 실측, 실제 외부 전달 경로.
