@@ -4,7 +4,12 @@ import math
 from pathlib import Path
 from types import MappingProxyType
 
-import pytest
+# pytest 스타일 테스트(함수·tmp_path·monkeypatch 픽스처)는 pytest로만 수집된다.
+# stdlib unittest discover만 도는 환경(CI 등)에서도 모듈 import가 깨지지 않게 둔다.
+try:
+    import pytest
+except ModuleNotFoundError:  # pragma: no cover - pytest 미설치 환경
+    pytest = None
 
 import lab.pc_assist.observer_poc as observer_poc
 from lab.pc_assist.observer_poc import (
