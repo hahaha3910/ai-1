@@ -1,3 +1,5 @@
+import dataclasses
+import hashlib
 import math
 from pathlib import Path
 from types import MappingProxyType
@@ -19,8 +21,10 @@ from lab.pc_assist.observer_poc import (
     _safe_json_bytes,
     _to_plain,
     compare_synthetic_snapshots,
+    deliver_egress_payload,
     is_stop_active,
     mask_sensitive_text,
+    observe_and_prepare_egress,
     prepare_egress_payload,
 )
 
@@ -29,6 +33,7 @@ def _base_session(**overrides) -> ObservationSession:
     params = dict(
         session_id="sess-001",
         selected_window_id="win-notepad-1",
+        selected_window_title="창",
         consent_granted=True,
         indicator_visible=True,
         created_at_ts=1000.0,
@@ -40,7 +45,7 @@ def _base_session(**overrides) -> ObservationSession:
 
 
 def test_observe_and_mask_success():
-    session = _base_session()
+    session = _base_session(selected_window_title="신청 폼")
     before = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
         window_title="신청 폼",
@@ -148,17 +153,18 @@ def test_blocked_when_unselected_or_sensitive_or_changed_window():
 
     snap_b = SyntheticWindowSnapshot("win-notepad-1", "신청 폼")
     snap_a_title = SyntheticWindowSnapshot("win-notepad-1", "다른 창 제목")
-    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_a_title, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
+    form_session = _base_session(selected_window_title="신청 폼")
+    assert compare_synthetic_snapshots(form_session, snap_b, snap_a_title, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
 
     snap_unfocused = SyntheticWindowSnapshot("win-notepad-1", "신청 폼", is_focused=False)
-    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_unfocused, now_ts=1010.0)["reason"] == "UNFOCUSED_WINDOW"
+    assert compare_synthetic_snapshots(form_session, snap_b, snap_unfocused, now_ts=1010.0)["reason"] == "UNFOCUSED_WINDOW"
 
     snap_overlay = SyntheticWindowSnapshot("win-notepad-1", "신청 폼", has_overlay=True)
-    assert compare_synthetic_snapshots(_base_session(), snap_b, snap_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
+    assert compare_synthetic_snapshots(form_session, snap_b, snap_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
 
     # Empty window_id and None input -> BLOCKED (never raise)
     assert compare_synthetic_snapshots(_base_session(selected_window_id=""), snap_b, snap_b, now_ts=1010.0)["reason"] == "INVALID_WINDOW_ID"
-    assert compare_synthetic_snapshots(_base_session(), None, snap_b, now_ts=1010.0)["reason"] == "INVALID_INPUT"  # type: ignore[arg-type]
+    assert compare_synthetic_snapshots(form_session, None, snap_b, now_ts=1010.0)["reason"] == "INVALID_INPUT"  # type: ignore[arg-type]
 
 
 def test_mask_hangul_adjacent_and_extended_patterns():
@@ -191,7 +197,7 @@ def test_mask_hangul_adjacent_and_extended_patterns():
 
 
 def test_p0_1_plaintext_and_ocr_passwords_and_no_pin_overmasking():
-    session = _base_session()
+    session = _base_session(selected_window_title="로그인")
     before = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
         window_title="로그인",
@@ -263,26 +269,27 @@ def test_p1_p2_financial_windows_env_stop_zerowidth_and_robustness(monkeypatch):
     assert "glpat-" not in mask_sensitive_text("glpat-1234567890abcdef")
 
     # P2: Non-bool has_overlay / is_password / None lists / lone surrogate -> BLOCKED (no crash)
+    memo_session = _base_session(selected_window_title="일반 메모")
     bad_overlay = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", has_overlay=1)  # type: ignore[arg-type]
-    assert compare_synthetic_snapshots(_base_session(), snap_ok, bad_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
+    assert compare_synthetic_snapshots(memo_session, snap_ok, bad_overlay, now_ts=1010.0)["reason"] == "OVERLAY_DETECTED"
 
     bad_pw_elem = SyntheticWindowSnapshot(
         "win-notepad-1",
         "일반 메모",
         elements=[SyntheticUIElement("e1", "메모", "Edit", "topSecretVal", is_password="true")],  # type: ignore[arg-type]
     )
-    res_pw = compare_synthetic_snapshots(_base_session(), snap_ok, bad_pw_elem, now_ts=1010.0)
+    res_pw = compare_synthetic_snapshots(memo_session, snap_ok, bad_pw_elem, now_ts=1010.0)
     assert res_pw["status"] == "OK" and "topSecretVal" not in str(res_pw)
 
     bad_list = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", elements=None)  # type: ignore[arg-type]
-    assert compare_synthetic_snapshots(_base_session(), snap_ok, bad_list, now_ts=1010.0)["reason"] == "INVALID_INPUT"
+    assert compare_synthetic_snapshots(memo_session, snap_ok, bad_list, now_ts=1010.0)["reason"] == "INVALID_INPUT"
 
     surrogate = SyntheticWindowSnapshot("win-notepad-1", "일반 메모", ocr_lines=["bad\ud800text"])
-    assert compare_synthetic_snapshots(_base_session(), snap_ok, surrogate, now_ts=1010.0)["reason"] == "INVALID_INPUT"
+    assert compare_synthetic_snapshots(memo_session, snap_ok, surrogate, now_ts=1010.0)["reason"] == "INVALID_INPUT"
 
 
 def test_worst_case_32kb_fit_returns_ok_summary():
-    session = _base_session()
+    session = _base_session(selected_window_title="대량 테스트")
     before = SyntheticWindowSnapshot("win-notepad-1", "대량 테스트")
     after = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
@@ -308,7 +315,9 @@ def test_worst_case_32kb_fit_returns_ok_summary():
         ],
         ocr_lines=[f"OCR{i} " + ("B" * 350) for i in range(40)],
     )
-    res_ascii = compare_synthetic_snapshots(session, before_ascii, after_ascii, now_ts=1010.0)
+    res_ascii = compare_synthetic_snapshots(
+        _base_session(selected_window_title="ASCII WorstCase"), before_ascii, after_ascii, now_ts=1010.0
+    )
     assert res_ascii["status"] == "OK"
     assert res_ascii["payload_bytes"] <= MAX_PAYLOAD_BYTES
 
@@ -344,7 +353,7 @@ def test_p2_prefixed_password_security_card_and_contract_defenses():
 
 
 def test_worst_case_payload_capping_guard():
-    session = _base_session()
+    session = _base_session(selected_window_title="대량 테스트")
     before = SyntheticWindowSnapshot("win-notepad-1", "대량 테스트")
     after = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
@@ -365,7 +374,7 @@ def test_worst_case_payload_capping_guard():
 
 
 def _sample_observation():
-    session = _base_session()
+    session = _base_session(selected_window_title="메모")
     before = SyntheticWindowSnapshot(
         window_id="win-notepad-1",
         window_title="메모",
@@ -514,13 +523,15 @@ def test_egress_gate_enforces_payload_contract_and_size():
     assert_blocked(lambda p: p.pop("image_bytes"), "INVALID_OUTPUT_SCHEMA")
     assert_blocked(lambda p: p.pop("untrusted_ui_text"), "INVALID_OUTPUT_SCHEMA")
     assert_blocked(lambda p: p.update({"local_image_bytes": b"x"}), "INVALID_OUTPUT_SCHEMA")
-    assert_blocked(lambda p: p.update({"window_title": "가" * 20000}), "PAYLOAD_LIMIT_EXCEEDED")
+    assert_blocked(lambda p: p.update({"window_title": "가" * 20000}), "WINDOW_STATE_CHANGED")
+    assert_blocked(lambda p: p.update({"session_id": "가" * 20000}), "PAYLOAD_LIMIT_EXCEEDED")
 
     stats = gate.stats()
     assert stats["allowed_count"] == 0
-    assert stats["blocked_count"] == 11
+    assert stats["blocked_count"] == 12
     assert stats["block_reasons"]["COST_POLICY_VIOLATION"] == 3
     assert stats["block_reasons"]["INVALID_OUTPUT_SCHEMA"] == 5
+    assert stats["block_reasons"]["WINDOW_STATE_CHANGED"] == 1
     assert stats["block_reasons"]["PAYLOAD_LIMIT_EXCEEDED"] == 1
     assert stats["measured_count"] == 1
     assert stats["last_attempt_bytes"] > MAX_PAYLOAD_BYTES
@@ -528,7 +539,7 @@ def test_egress_gate_enforces_payload_contract_and_size():
 
 
 def test_consent_revocation_blocks_observation_and_egress_immediately():
-    session = _base_session()
+    session = _base_session(selected_window_title="메모")
     snap = SyntheticWindowSnapshot("win-notepad-1", "메모")
     ok_res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
     assert ok_res["status"] == "OK"
@@ -715,7 +726,7 @@ def test_default_work_dir_env_whitespace_and_partial_worker_import(tmp_path: Pat
 
 
 def test_observation_result_immutable_and_no_local_image_bytes():
-    session = _base_session()
+    session = _base_session(selected_window_title="메모")
     before = SyntheticWindowSnapshot(
         "win-notepad-1",
         "메모",
@@ -955,4 +966,378 @@ def test_single_window_readonly_protocol_full_lifecycle(tmp_path: Path, monkeypa
     assert list(tmp_path.iterdir()) == []
     recovered = _base_session(session_id="sess-002", selected_window_title=title, work_dir=work_dir)
     assert compare_synthetic_snapshots(recovered, before, after, now_ts=1100.0)["status"] == "OK"
+
+
+def test_selected_window_title_is_mandatory_fail_closed():
+    snap = SyntheticWindowSnapshot("win-notepad-1", "창")
+    gate = EgressGate()
+    for bad_title in (None, "", "   ", 123, True, 0, [], {}):
+        session = ObservationSession(
+            session_id="sess-title",
+            selected_window_id="win-notepad-1",
+            consent_granted=True,
+            indicator_visible=True,
+            created_at_ts=1000.0,
+            ttl_sec=300,
+            stop_active=False,
+            selected_window_title=bad_title,  # type: ignore[arg-type]
+        )
+        res = compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)
+        assert res["status"] == "BLOCKED" and res["reason"] == "INVALID_WINDOW_TITLE", bad_title
+        decision = gate.prepare(
+            session,
+            {"status": "OK", "window_id": "win-notepad-1", "window_title": "창"},
+            now_ts=1010.0,
+            is_locked=False,
+        )
+        assert decision["status"] == "BLOCKED" and decision["reason"] == "INVALID_WINDOW_TITLE", bad_title
+
+    # Constructing without any selected_window_title (default None) must never skip binding.
+    default_title_session = ObservationSession(
+        "sess-default", "win-notepad-1", True, True, 1000.0, 300, False
+    )
+    assert default_title_session.selected_window_title is None
+    assert compare_synthetic_snapshots(default_title_session, snap, snap, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE"
+    assert observe_and_prepare_egress(default_title_session, snap, snap, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE"
+    assert gate.prepare(default_title_session, {}, now_ts=1010.0)["reason"] == "INVALID_WINDOW_TITLE"
+
+
+def test_gate_raw_title_and_window_id_binding_resists_masking_and_normalization():
+    # Raw title/id contain zero-width + long/email-like content that masking/truncation changes
+    raw_title = "업무 메모\u200b - 메모장"
+    raw_window_id = "win-" + "user@" + "example.com-" + ("x" * 130)
+    session = _base_session(
+        selected_window_id=raw_window_id,
+        selected_window_title=raw_title,
+    )
+    before = SyntheticWindowSnapshot(raw_window_id, raw_title)
+    after = SyntheticWindowSnapshot(
+        raw_window_id,
+        raw_title,
+        ocr_lines=["추가 안내"],
+    )
+    res = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert res["status"] == "OK"
+    # Masked display fields differ from raw, but raw digests still bind and gate allows.
+    assert res["window_title"] == mask_sensitive_text(raw_title)
+    assert res["window_title_sha256"] == hashlib.sha256(raw_title.encode("utf-8")).hexdigest()
+    assert res["window_id"].endswith("...") and len(res["window_id"]) == 120
+    gate = EgressGate()
+    allowed = gate.prepare(session, res, now_ts=1011.0, is_locked=False)
+    assert allowed["status"] == "EGRESS_ALLOWED"
+
+    def blocked_with(mutator, expected_reason):
+        plain = _to_plain(res)
+        mutator(plain)
+        decision = gate.prepare(session, plain, now_ts=1011.0, is_locked=False)
+        assert decision["status"] == "BLOCKED" and decision["reason"] == expected_reason, decision["reason"]
+
+    # Zero-width-only different raw title (re-hashed as a different raw title) must be blocked.
+    zw_stripped = raw_title.replace("\u200b", "")
+    blocked_with(
+        lambda p: p.update({"window_title_sha256": hashlib.sha256(zw_stripped.encode("utf-8")).hexdigest()}),
+        "WINDOW_STATE_CHANGED",
+    )
+    # Missing digests are rejected rather than falling back to masked string comparison.
+    blocked_with(lambda p: p.pop("window_title_sha256"), "WINDOW_STATE_CHANGED")
+    blocked_with(lambda p: p.pop("window_id_sha256"), "UNSELECTED_WINDOW")
+    blocked_with(lambda p: p.update({"window_title_sha256": "가" * 64}), "WINDOW_STATE_CHANGED")
+    blocked_with(lambda p: p.update({"window_title": "다른 문서"}), "WINDOW_STATE_CHANGED")
+    blocked_with(lambda p: p.update({"window_id": "win-other"}), "UNSELECTED_WINDOW")
+
+    # NFC/NFD raw titles differ at codepoint level -> compare blocks; digest of the other form blocked.
+    import unicodedata
+
+    nfc_title = unicodedata.normalize("NFC", "한글 제목")
+    nfd_title = unicodedata.normalize("NFD", "한글 제목")
+    assert nfc_title != nfd_title
+    nfd_session = _base_session(selected_window_title=nfd_title)
+    nfc_snap = SyntheticWindowSnapshot("win-notepad-1", nfc_title)
+    assert compare_synthetic_snapshots(nfd_session, nfc_snap, nfc_snap, now_ts=1010.0)["reason"] == "WINDOW_STATE_CHANGED"
+    nfd_snap = SyntheticWindowSnapshot("win-notepad-1", nfd_title)
+    nfd_res = compare_synthetic_snapshots(nfd_session, nfd_snap, nfd_snap, now_ts=1010.0)
+    assert nfd_res["status"] == "OK" and nfd_res["window_title"] == nfc_title  # masked display normalizes
+    nfd_plain = _to_plain(nfd_res)
+    nfd_plain["window_title_sha256"] = hashlib.sha256(nfc_title.encode("utf-8")).hexdigest()
+    assert EgressGate().prepare(nfd_session, nfd_plain, now_ts=1011.0, is_locked=False)["reason"] == "WINDOW_STATE_CHANGED"
+
+
+def test_gate_workstation_lock_recheck():
+    session, res = _sample_observation()
+    gate = EgressGate()
+
+    assert gate.prepare(session, res, now_ts=1011.0, is_locked=False)["status"] == "EGRESS_ALLOWED"
+    for bad_lock in (True, 1, 0, "false", "true", None, [], {}):
+        decision = gate.prepare(session, res, now_ts=1011.0, is_locked=bad_lock)
+        assert decision["status"] == "BLOCKED" and decision["reason"] == "WORKSTATION_LOCKED", bad_lock
+
+    assert gate.prepare(session, res, now_ts=1011.0, lock_checker=lambda: True)["reason"] == "WORKSTATION_LOCKED"
+    assert gate.prepare(session, res, now_ts=1011.0, lock_checker=lambda: 1)["reason"] == "WORKSTATION_LOCKED"
+
+    def raising_checker():
+        raise RuntimeError("lock probe failed")
+
+    assert gate.prepare(session, res, now_ts=1011.0, lock_checker=raising_checker)["reason"] == "WORKSTATION_LOCKED"
+    assert gate.prepare(session, res, now_ts=1011.0, lock_checker=lambda: False)["status"] == "EGRESS_ALLOWED"
+
+    # Live lock flips while the gate is processing (entry False -> final recheck True).
+    calls = {"n": 0}
+
+    def flip_lock():
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    assert gate.prepare(session, res, now_ts=1011.0, lock_checker=flip_lock)["reason"] == "WORKSTATION_LOCKED"
+    assert calls["n"] == 2
+
+    # Session-level live checker is honored as well.
+    locked_session = _base_session(selected_window_title="메모", lock_checker=lambda: True)
+    assert gate.prepare(locked_session, res, now_ts=1011.0)["reason"] == "WORKSTATION_LOCKED"
+
+    # Fail-closed: no live lock signal AND no unlocked-observation evidence for this session.
+    unobserved = _base_session(selected_window_title="메모")
+    assert gate.prepare(unobserved, res, now_ts=1011.0)["reason"] == "WORKSTATION_LOCKED"
+
+    # Backward-compatible normal path: the same session observed unlocked via compare -> allowed.
+    assert gate.prepare(session, res, now_ts=1011.0)["status"] == "EGRESS_ALLOWED"
+
+
+def test_session_immutability_revocation_and_ttl_and_no_raw_image_retention():
+    session = _base_session(selected_window_title="창")
+    snap = SyntheticWindowSnapshot("win-notepad-1", "창")
+    assert compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)["status"] == "OK"
+
+    session.revoke("철회")
+    assert session.revoked is True and session.revocation_reason == "철회"
+    assert isinstance(session.revoked_at_ts, float)
+
+    # dataclasses.replace() cannot drop the revocation cell or rewrite any session field.
+    with pytest.raises(ValueError):
+        dataclasses.replace(session, _revocation={})
+    with pytest.raises(ValueError):
+        dataclasses.replace(session, _revocation={"revoked": False})
+    with pytest.raises(ValueError):
+        dataclasses.replace(session, consent_granted=True)
+    with pytest.raises(ValueError):
+        dataclasses.replace(session, ttl_sec=1800)
+    with pytest.raises(TypeError):
+        dataclasses.replace(session)
+    with pytest.raises(TypeError):
+        ObservationSession(
+            session_id="forged",
+            selected_window_id="win-notepad-1",
+            consent_granted=True,
+            indicator_visible=True,
+            created_at_ts=1000.0,
+            stop_active=False,
+            selected_window_title="창",
+            _revocation={},  # type: ignore[call-arg]
+        )
+
+    # Frozen fields and the internal revocation cell cannot be tampered with.
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        session.ttl_sec = 9999  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        session._revocation = {}  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        session._revocation._revoked = False  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        session._revocation.revoked = False  # type: ignore[attr-defined]
+    with pytest.raises(TypeError):
+        session._revocation["revoked"] = False  # type: ignore[index]
+    assert session.revoked is True
+    # Even reflection-level replacement of the internal cell fails closed (session nonce mismatch).
+    object.__setattr__(session, "_revocation", observer_poc._RevocationState())
+    assert session.revoked is True and session.revocation_reason is None
+    assert compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)["reason"] == "CONSENT_REVOKED"
+    object.__setattr__(session, "_revocation", {})
+    assert session.revoked is True
+    assert compare_synthetic_snapshots(session, snap, snap, now_ts=1010.0)["reason"] == "CONSENT_REVOKED"
+
+    # An expired session cannot be extended in place via replace().
+    expiring = _base_session(selected_window_title="창", ttl_sec=60)
+    assert compare_synthetic_snapshots(expiring, snap, snap, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
+    with pytest.raises(ValueError):
+        dataclasses.replace(expiring, ttl_sec=1800)
+    with pytest.raises(ValueError):
+        dataclasses.replace(expiring, created_at_ts=1059.0)
+    assert compare_synthetic_snapshots(expiring, snap, snap, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
+
+    # Original image bytes are never retained on snapshots (constructor-only legacy arg).
+    snap_img = SyntheticWindowSnapshot("win-notepad-1", "창", local_image_bytes=b"RAW_IMAGE_BYTES_JSON")
+    assert not hasattr(snap_img, "local_image_bytes")
+    assert "local_image_bytes" not in [f.name for f in dataclasses.fields(snap_img)]
+    assert "RAW_IMAGE_BYTES_JSON" not in repr(snap_img)
+    res_img = compare_synthetic_snapshots(_base_session(selected_window_title="창"), snap_img, snap_img, now_ts=1010.0)
+    assert res_img["status"] == "OK" and "RAW_IMAGE_BYTES_JSON" not in str(res_img)
+    # Observation evidence stores digests only.
+    obs_repr = repr(expiring._observation)
+    assert "한글" not in obs_repr and "win-notepad" not in obs_repr
+
+
+def test_revoke_and_stop_race_during_compare_and_gate():
+    snap = SyntheticWindowSnapshot("win-notepad-1", "창")
+    holder: dict[str, ObservationSession] = {}
+
+    def revoke_then_false() -> bool:
+        holder["s"].revoke("관찰 중 철회")
+        return False
+
+    race_session = _base_session(selected_window_title="창", stop_checker=revoke_then_false)
+    holder["s"] = race_session
+    res_race = compare_synthetic_snapshots(race_session, snap, snap, now_ts=1010.0)
+    assert res_race["status"] == "BLOCKED" and res_race["reason"] == "CONSENT_REVOKED"
+
+    # Revocation triggered mid-compare (after validation) is caught by the pre-return recheck.
+    class RevokeOnAccessSnapshot(SyntheticWindowSnapshot):
+        def __getattribute__(self, name: str):
+            if name == "ocr_lines":
+                holder["s2"].revoke("본문 처리 중 철회")
+            return object.__getattribute__(self, name)
+
+    session_mid = _base_session(selected_window_title="창")
+    holder["s2"] = session_mid
+    before_mid = SyntheticWindowSnapshot("win-notepad-1", "창")
+    after_mid = RevokeOnAccessSnapshot("win-notepad-1", "창", ocr_lines=["추가"])
+    res_mid = compare_synthetic_snapshots(session_mid, before_mid, after_mid, now_ts=1010.0)
+    assert res_mid["status"] == "BLOCKED" and res_mid["reason"] == "CONSENT_REVOKED"
+
+    # Gate: payload read triggers revoke during contract processing -> final recheck blocks.
+    session_gate, res_gate = _sample_observation()
+    plain = _to_plain(res_gate)
+
+    class RevokeOnPayloadRead(dict):
+        def get(self, key, default=None):
+            if key == "window_id":
+                session_gate.revoke("전송 직전 철회")
+            return super().get(key, default)
+
+    gate = EgressGate()
+    decision_revoked = gate.prepare(session_gate, RevokeOnPayloadRead(plain), now_ts=1011.0, is_locked=False)
+    assert decision_revoked["status"] == "BLOCKED" and decision_revoked["reason"] == "CONSENT_REVOKED"
+    assert gate.allowed_count == 0
+
+    # Gate: STOP flips active after the entry validation -> final recheck blocks with STOP_ACTIVE.
+    stop_calls = {"n": 0}
+
+    def stop_after_first() -> bool:
+        stop_calls["n"] += 1
+        return stop_calls["n"] >= 2
+
+    stop_session = _base_session(selected_window_title="메모", stop_checker=stop_after_first)
+    decision_stop = gate.prepare(stop_session, res_gate, now_ts=1011.0, is_locked=False)
+    assert decision_stop["status"] == "BLOCKED" and decision_stop["reason"] == "STOP_ACTIVE"
+    assert gate.allowed_count == 0
+
+
+def test_single_egress_chokepoint_seal_and_delivery():
+    session = _base_session(selected_window_title="메모")
+    before = SyntheticWindowSnapshot("win-notepad-1", "메모", elements=[SyntheticUIElement("e1", "내용", "Edit", "")])
+    after = SyntheticWindowSnapshot(
+        "win-notepad-1",
+        "메모",
+        elements=[SyntheticUIElement("e1", "내용", "Edit", "새 값")],
+        ocr_lines=["추가 줄"],
+    )
+
+    # Direct compare output is not deliverable: no gate seal exists yet.
+    raw_summary = compare_synthetic_snapshots(session, before, after, now_ts=1010.0)
+    assert raw_summary["status"] == "OK" and "egress_seal" not in raw_summary
+    no_delivery: list[bytes] = []
+    assert deliver_egress_payload(session, raw_summary, no_delivery.append, now_ts=1011.0)["reason"] == "EGRESS_NOT_ALLOWED"
+    assert no_delivery == []
+
+    # Single compare->egress chokepoint returns a sealed EGRESS_ALLOWED decision.
+    gate = EgressGate()
+    decision = observe_and_prepare_egress(session, before, after, now_ts=1010.0, gate=gate, is_locked=False)
+    assert decision["status"] == "EGRESS_ALLOWED" and decision["allowed"] is True
+    seal = decision["egress_seal"]
+    assert isinstance(seal, str) and len(seal) == 64
+    expected_bytes = _safe_json_bytes(_to_plain(decision["payload"]))
+    assert decision["payload_bytes"] == len(expected_bytes)
+    assert decision["payload_sha256"] == hashlib.sha256(expected_bytes).hexdigest()
+    assert gate.allowed_count == 1
+
+    delivered: list[bytes] = []
+    result = deliver_egress_payload(session, decision, delivered.append, now_ts=1011.0, is_locked=False)
+    assert result["status"] == "DELIVERED" and result["delivered"] is True
+    assert result["delivered_bytes"] == len(expected_bytes)
+    assert delivered == [expected_bytes]
+    assert result["cost_krw"] == 0 and result["image_bytes"] is None and result["external_image_sent"] is False
+    assert isinstance(result, MappingProxyType)
+
+    # Forged / tampered / unsealed decisions never reach the sink.
+    forged_calls: list[bytes] = []
+    fake_unsealed = _to_plain(decision)
+    fake_unsealed.pop("egress_seal")
+    assert deliver_egress_payload(session, fake_unsealed, forged_calls.append, now_ts=1011.0)["reason"] == "INVALID_EGRESS_SEAL"
+    fake_zero = _to_plain(decision)
+    fake_zero["egress_seal"] = "0" * 64
+    assert deliver_egress_payload(session, fake_zero, forged_calls.append, now_ts=1011.0)["reason"] == "INVALID_EGRESS_SEAL"
+    fake_tampered = _to_plain(decision)
+    fake_tampered["payload"] = _to_plain(fake_tampered["payload"])
+    fake_tampered["payload"]["added_ocr_lines"] = ["변조 줄"]
+    assert deliver_egress_payload(session, fake_tampered, forged_calls.append, now_ts=1011.0)["reason"] == "INVALID_EGRESS_SEAL"
+    fake_nonascii = _to_plain(decision)
+    fake_nonascii["egress_seal"] = "가" * 64
+    assert deliver_egress_payload(session, fake_nonascii, forged_calls.append, now_ts=1011.0)["reason"] == "INVALID_EGRESS_SEAL"
+    assert deliver_egress_payload(session, None, forged_calls.append, now_ts=1011.0)["reason"] == "INVALID_INPUT"  # type: ignore[arg-type]
+    assert deliver_egress_payload(session, decision, None, now_ts=1011.0)["reason"] == "INVALID_INPUT"  # type: ignore[arg-type]
+    assert forged_calls == []
+
+    # A validly sealed decision for another window cannot be replayed with this session.
+    other = _base_session(session_id="sess-other", selected_window_id="win-other-9", selected_window_title="다른 창")
+    other_before = SyntheticWindowSnapshot("win-other-9", "다른 창")
+    other_after = SyntheticWindowSnapshot("win-other-9", "다른 창", ocr_lines=["다른 줄"])
+    other_decision = observe_and_prepare_egress(other, other_before, other_after, now_ts=1010.0, is_locked=False)
+    assert other_decision["status"] == "EGRESS_ALLOWED"
+    replay_calls: list[bytes] = []
+    replay = deliver_egress_payload(session, other_decision, replay_calls.append, now_ts=1011.0, is_locked=False)
+    assert replay["status"] == "BLOCKED" and replay["reason"] == "UNSELECTED_WINDOW"
+    assert replay_calls == []
+
+    # Revoke / lock / expiry after the gate decision blocks delivery without calling the sink.
+    s2 = _base_session(selected_window_title="메모")
+    d2 = observe_and_prepare_egress(s2, before, after, now_ts=1010.0, is_locked=False)
+    assert d2["status"] == "EGRESS_ALLOWED"
+    s2.revoke("배달 직전 철회")
+    calls2: list[bytes] = []
+    assert deliver_egress_payload(s2, d2, calls2.append, now_ts=1011.0, is_locked=False)["reason"] == "CONSENT_REVOKED"
+    assert calls2 == []
+
+    s3 = _base_session(selected_window_title="메모")
+    d3 = observe_and_prepare_egress(s3, before, after, now_ts=1010.0, is_locked=False)
+    calls3: list[bytes] = []
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1011.0, is_locked=True)["reason"] == "WORKSTATION_LOCKED"
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1011.0, lock_checker=lambda: True)["reason"] == "WORKSTATION_LOCKED"
+    assert deliver_egress_payload(s3, d3, calls3.append, now_ts=1300.0, is_locked=False)["reason"] == "SESSION_EXPIRED"
+    assert calls3 == []
+
+    # A blocked observation never yields a deliverable decision.
+    blocked = observe_and_prepare_egress(
+        _base_session(selected_window_title="메모", stop_active=True), before, after, now_ts=1010.0
+    )
+    assert blocked["status"] == "BLOCKED" and blocked["reason"] == "STOP_ACTIVE"
+
+
+def test_output_contract_digest_field_types():
+    valid = {
+        "external_image_sent": False,
+        "image_bytes": None,
+        "cost_krw": 0,
+        "untrusted_ui_text": True,
+        "changed_elements": [],
+        "added_ocr_lines": [],
+        "truncated_elements_count": 0,
+        "truncated_ocr_count": 0,
+    }
+    for key in ("window_id_sha256", "window_title_sha256"):
+        for bad in (123, None, [], "abc", "Z" * 64, "0" * 63, "가" * 64):
+            payload = dict(valid)
+            payload[key] = bad
+            assert _enforce_output_contract(payload)["reason"] == "INVALID_OUTPUT_SCHEMA", (key, bad)
+        payload = dict(valid)
+        payload[key] = "0" * 64
+        assert _enforce_output_contract(payload).get("status") != "BLOCKED", key
+
 

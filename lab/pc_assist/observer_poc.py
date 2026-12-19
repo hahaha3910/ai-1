@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import hashlib
+import hmac
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import time
 from types import MappingProxyType
 from typing import Any, Callable
@@ -28,12 +31,18 @@ MAX_CHANGED_ELEMENTS = 30
 MAX_ADDED_OCR_LINES = 40
 MAX_TEXT_FIELD_CHARS = 300
 MAX_PAYLOAD_BYTES = 32768
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_EGRESS_SEAL_KEY = secrets.token_bytes(32)
+_EGRESS_SEAL_PREFIX = b"PC_ASSIST_EGRESS_V1\x00"
+_UNSET = object()
 ALLOWED_OUTPUT_KEYS = frozenset(
     {
         "status",
         "session_id",
         "window_id",
+        "window_id_sha256",
         "window_title",
+        "window_title_sha256",
         "changed_elements",
         "truncated_elements_count",
         "added_ocr_lines",
@@ -299,43 +308,215 @@ def _is_sensitive_window(title: str, app_name: str = "") -> bool:
     return any(keyword in compact or keyword in norm for keyword in BLOCKED_WINDOW_KEYWORDS)
 
 
-@dataclass(frozen=True)
-class ObservationSession:
-    session_id: str
-    selected_window_id: str
-    consent_granted: bool
-    indicator_visible: bool
-    created_at_ts: float
-    ttl_sec: int = 300
-    stop_active: bool = True  # Fail-closed default: STOP=TRUE
-    work_dir: str | None = None
-    stop_checker: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
-    # Mutable revocation cell inside a frozen dataclass: explicit revoke() flips it once
-    # and every later observation/egress attempt fails closed with CONSENT_REVOKED.
-    _revocation: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-    # Optional explicit window title bound at selection time (single-window protocol).
-    # When set, any snapshot/egress payload with a different title is BLOCKED.
-    selected_window_title: str | None = None
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _safe_sha256_hex(text: Any) -> str | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return None
+
+
+class _RevocationState:
+    """Per-session revocation cell that cannot be reassigned or cleared from outside.
+
+    The cell lives inside a frozen dataclass and only changes through ``_apply_revoke``,
+    which is one-way: once revoked the first reason is kept and later calls are no-ops.
+    Attribute assignment/deletion is rejected so a caller cannot flip ``revoked`` back to
+    False through the exposed field.
+    """
+
+    __slots__ = ("_revoked", "_reason", "_revoked_at_ts", "_nonce")
+
+    def __init__(self, nonce: str = "") -> None:
+        object.__setattr__(self, "_revoked", False)
+        object.__setattr__(self, "_reason", None)
+        object.__setattr__(self, "_revoked_at_ts", None)
+        object.__setattr__(self, "_nonce", nonce)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("revocation state is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("revocation state is read-only")
 
     @property
     def revoked(self) -> bool:
-        return self._revocation.get("revoked") is True
+        return self._revoked is True
+
+    @property
+    def reason(self) -> str | None:
+        reason = self._reason
+        return reason if isinstance(reason, str) else None
+
+    @property
+    def revoked_at_ts(self) -> float | None:
+        ts = self._revoked_at_ts
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            return None
+        return float(ts)
+
+    def _is_bound_to(self, nonce: str) -> bool:
+        return isinstance(nonce, str) and bool(nonce) and self._nonce == nonce
+
+    def _apply_revoke(self, reason: str, ts: float) -> bool:
+        if self._revoked is True:
+            return False
+        object.__setattr__(self, "_revoked", True)
+        object.__setattr__(self, "_reason", reason)
+        object.__setattr__(self, "_revoked_at_ts", ts)
+        return True
+
+
+class _ObservationState:
+    """Per-session evidence that one observation succeeded while the workstation was unlocked.
+
+    EgressGate uses this only as a fallback when the caller supplies no live lock signal;
+    it never stores raw screen content or window titles, only the raw-title digests.
+    """
+
+    __slots__ = ("_digest", "_ts", "_nonce")
+
+    def __init__(self, nonce: str = "") -> None:
+        object.__setattr__(self, "_digest", None)
+        object.__setattr__(self, "_ts", None)
+        object.__setattr__(self, "_nonce", nonce)
+
+    def _is_bound_to(self, nonce: str) -> bool:
+        return isinstance(nonce, str) and bool(nonce) and self._nonce == nonce
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("observation state is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("observation state is read-only")
+
+    @property
+    def digest(self) -> tuple[str, str] | None:
+        value = self._digest
+        if isinstance(value, tuple) and len(value) == 2 and all(isinstance(x, str) for x in value):
+            return value
+        return None
+
+    @property
+    def ts(self) -> float | None:
+        ts = self._ts
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            return None
+        return float(ts)
+
+    def _record(self, window_digest: str, title_digest: str, ts: float) -> None:
+        object.__setattr__(self, "_digest", (window_digest, title_digest))
+        object.__setattr__(self, "_ts", ts)
+
+
+@dataclass(frozen=True, init=False, slots=True)
+class ObservationSession:
+    """Immutable observation session.
+
+    Fields are declared ``init=False`` so ``dataclasses.replace()`` cannot re-issue a
+    session with a different TTL/created_at or a fresh revocation cell: passing any
+    changed field raises ``ValueError`` and a no-change replace fails the mandatory
+    constructor arguments. Construction goes through the explicit ``__init__`` below.
+    The only mutable state is the internal one-way revocation cell and the
+    unlocked-observation evidence, both exposed read-only.
+    """
+
+    session_id: str = field(init=False)
+    selected_window_id: str = field(init=False)
+    consent_granted: bool = field(init=False)
+    indicator_visible: bool = field(init=False)
+    created_at_ts: float = field(init=False)
+    ttl_sec: int = field(init=False, default=300)
+    stop_active: bool = field(init=False, default=True)  # Fail-closed default: STOP=TRUE
+    work_dir: str | None = field(init=False, default=None)
+    stop_checker: Callable[[], bool] | None = field(init=False, default=None, repr=False, compare=False)
+    lock_checker: Callable[[], Any] | None = field(init=False, default=None, repr=False, compare=False)
+    # Mandatory window-title binding (single-window protocol). Validated as a non-blank
+    # string on every observation/egress check; None is fail-closed (INVALID_WINDOW_TITLE).
+    selected_window_title: str | None = field(init=False, default=None)
+    _nonce: str = field(init=False, repr=False, compare=False)
+    _revocation: _RevocationState = field(init=False, repr=False, compare=False)
+    _observation: _ObservationState = field(init=False, repr=False, compare=False)
+
+    def __init__(
+        self,
+        session_id: str,
+        selected_window_id: str,
+        consent_granted: bool,
+        indicator_visible: bool,
+        created_at_ts: float,
+        ttl_sec: int = 300,
+        stop_active: bool = True,
+        work_dir: str | None = None,
+        stop_checker: Callable[[], bool] | None = None,
+        selected_window_title: str | None = None,
+        lock_checker: Callable[[], Any] | None = None,
+    ) -> None:
+        object.__setattr__(self, "session_id", session_id)
+        object.__setattr__(self, "selected_window_id", selected_window_id)
+        object.__setattr__(self, "consent_granted", consent_granted)
+        object.__setattr__(self, "indicator_visible", indicator_visible)
+        object.__setattr__(self, "created_at_ts", created_at_ts)
+        object.__setattr__(self, "ttl_sec", ttl_sec)
+        object.__setattr__(self, "stop_active", stop_active)
+        object.__setattr__(self, "work_dir", work_dir)
+        object.__setattr__(self, "stop_checker", stop_checker)
+        object.__setattr__(self, "lock_checker", lock_checker)
+        object.__setattr__(self, "selected_window_title", selected_window_title)
+        nonce = secrets.token_hex(16)
+        object.__setattr__(self, "_nonce", nonce)
+        object.__setattr__(self, "_revocation", _RevocationState(nonce))
+        object.__setattr__(self, "_observation", _ObservationState(nonce))
+
+    @property
+    def revoked(self) -> bool:
+        cell = self._revocation
+        nonce = self._nonce
+        if not isinstance(cell, _RevocationState) or not cell._is_bound_to(nonce):
+            return True  # fail-closed if the internal cell was tampered with or replaced
+        return cell.revoked
 
     @property
     def revocation_reason(self) -> str | None:
-        reason = self._revocation.get("reason")
-        return reason if isinstance(reason, str) else None
+        cell = self._revocation
+        if not isinstance(cell, _RevocationState) or not cell._is_bound_to(self._nonce):
+            return None
+        return cell.reason
+
+    @property
+    def revoked_at_ts(self) -> float | None:
+        cell = self._revocation
+        if not isinstance(cell, _RevocationState) or not cell._is_bound_to(self._nonce):
+            return None
+        return cell.revoked_at_ts
 
     def revoke(self, reason: str = "USER_REVOKED") -> None:
         """Irreversibly revoke consent for this session (idempotent, fail-closed)."""
-        if self.revoked:
+        cell = self._revocation
+        if not isinstance(cell, _RevocationState) or not cell._is_bound_to(self._nonce):
+            return
+        if cell.revoked:
             return
         safe_reason = "USER_REVOKED"
         if isinstance(reason, str) and reason.strip():
             safe_reason = _truncate_text(mask_sensitive_text(reason.strip()), 200)
-        self._revocation["revoked"] = True
-        self._revocation["reason"] = safe_reason
-        self._revocation["revoked_at_ts"] = time.time()
+        cell._apply_revoke(safe_reason, time.time())
+
+    def _record_unlocked_observation(self, window_digest: str, title_digest: str, now: float) -> None:
+        obs = self._observation
+        if isinstance(obs, _ObservationState) and obs._is_bound_to(self._nonce):
+            obs._record(window_digest, title_digest, now)
+
+    def _unlocked_observation_digest(self) -> tuple[str, str] | None:
+        obs = self._observation
+        if not isinstance(obs, _ObservationState) or not obs._is_bound_to(self._nonce):
+            return None
+        return obs.digest
 
     def validate(self, target_window_id: str, now_ts: float | None = None) -> tuple[bool, str]:
         if is_stop_active(self.stop_active, work_dir=self.work_dir, stop_checker=self.stop_checker):
@@ -350,9 +531,10 @@ class ObservationSession:
             return False, "INVALID_WINDOW_ID"
         if not isinstance(target_window_id, str) or not target_window_id.strip():
             return False, "INVALID_WINDOW_ID"
-        if self.selected_window_title is not None:
-            if not isinstance(self.selected_window_title, str) or not self.selected_window_title.strip():
-                return False, "INVALID_WINDOW_TITLE"
+        # FAIL-CLOSED: the selected window title is mandatory. An unset/blank/non-string
+        # title no longer skips title binding.
+        if not isinstance(self.selected_window_title, str) or not self.selected_window_title.strip():
+            return False, "INVALID_WINDOW_TITLE"
 
         if isinstance(self.ttl_sec, bool) or not isinstance(self.ttl_sec, (int, float)):
             return False, "INVALID_TTL"
@@ -386,7 +568,7 @@ class SyntheticUIElement:
     is_password: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class SyntheticWindowSnapshot:
     window_id: str
     window_title: str
@@ -398,8 +580,34 @@ class SyntheticWindowSnapshot:
     has_overlay: bool = False
     # Workstation/screen lock state (strict bool; any non-False value blocks).
     is_locked: bool = False
-    # Synthetic image bytes exist only locally; must NEVER leave the local worker.
-    local_image_bytes: bytes | None = None
+
+    def __init__(
+        self,
+        window_id: str,
+        window_title: str,
+        elements: Any = _UNSET,
+        ocr_lines: Any = _UNSET,
+        pixel_hash: str = "",
+        app_name: str = "",
+        is_focused: bool = True,
+        has_overlay: bool = False,
+        is_locked: bool = False,
+        *,
+        local_image_bytes: Any = None,
+    ) -> None:
+        # ``local_image_bytes`` is accepted only for legacy call sites and is discarded
+        # immediately: the original image bytes are never stored as a field/attribute,
+        # never appear in repr/eq, and are not a dataclass field.
+        del local_image_bytes
+        object.__setattr__(self, "window_id", window_id)
+        object.__setattr__(self, "window_title", window_title)
+        object.__setattr__(self, "elements", [] if elements is _UNSET else elements)
+        object.__setattr__(self, "ocr_lines", [] if ocr_lines is _UNSET else ocr_lines)
+        object.__setattr__(self, "pixel_hash", pixel_hash)
+        object.__setattr__(self, "app_name", app_name)
+        object.__setattr__(self, "is_focused", is_focused)
+        object.__setattr__(self, "has_overlay", has_overlay)
+        object.__setattr__(self, "is_locked", is_locked)
 
 
 def _is_secret_element(elem: SyntheticUIElement) -> bool:
@@ -563,6 +771,11 @@ def _enforce_output_contract(payload: Any) -> dict[str, Any]:
     for text_key in ("session_id", "window_id", "window_title"):
         if text_key in plain and not isinstance(plain[text_key], str):
             return _blocked_response("INVALID_OUTPUT_SCHEMA")
+    for digest_key in ("window_id_sha256", "window_title_sha256"):
+        if digest_key in plain:
+            digest = plain[digest_key]
+            if not isinstance(digest, str) or not HEX64_RE.match(digest):
+                return _blocked_response("INVALID_OUTPUT_SCHEMA")
     if "pixel_changed" in plain and type(plain["pixel_changed"]) is not bool:
         return _blocked_response("INVALID_OUTPUT_SCHEMA")
     if "elapsed_ms" in plain:
@@ -660,12 +873,45 @@ class EgressGate:
             }
         )
 
+    @staticmethod
+    def _lock_state(
+        session: ObservationSession,
+        window_digest: str,
+        title_digest: str,
+        is_locked: Any,
+        lock_checker: Callable[[], Any] | None,
+    ) -> bool:
+        """Return True when the workstation is (or may be) locked; False only when proven unlocked.
+
+        Precedence: explicit ``is_locked`` kwarg (strict ``False`` required) > explicit
+        ``lock_checker`` callable > session-level ``lock_checker`` > observation-time
+        unlocked evidence recorded by a successful compare for the same raw window
+        digests. Anything else fails closed (True).
+        """
+        if is_locked is not _UNSET:
+            return False if is_locked is False else True
+        checker = lock_checker if lock_checker is not None else getattr(session, "lock_checker", None)
+        if checker is not None:
+            if not callable(checker):
+                return True
+            try:
+                value = checker()
+            except Exception:
+                return True
+            return False if value is False else True
+        evidence = session._unlocked_observation_digest()
+        if evidence is None:
+            return True
+        return False if evidence == (window_digest, title_digest) else True
+
     def prepare(
         self,
         session: ObservationSession,
         payload: Mapping[str, Any],
         *,
         now_ts: float | None = None,
+        is_locked: Any = _UNSET,
+        lock_checker: Callable[[], Any] | None = None,
     ) -> Mapping[str, Any]:
         if not isinstance(session, ObservationSession) or not isinstance(payload, Mapping):
             return self._blocked("INVALID_INPUT")
@@ -674,14 +920,49 @@ class EgressGate:
         ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
         if not ok:
             return self._blocked(reason)
-        if payload.get("window_id") != session.selected_window_id:
+
+        # 3b) raw window binding. selected_window_title is mandatory (validate already
+        #     rejects None/blank). Gate compares the RAW ids/titles through SHA-256 digests
+        #     produced from the unmasked observation, so masking/normalization (zero-width
+        #     stripping, NFKC, truncation) can never make a different raw title/window id
+        #     compare equal. The masked display fields must match too.
+        bound_window_digest = _safe_sha256_hex(session.selected_window_id)
+        bound_title_digest = _safe_sha256_hex(session.selected_window_title)
+        if bound_window_digest is None:
+            return self._blocked("INVALID_WINDOW_ID")
+        if bound_title_digest is None:
+            return self._blocked("INVALID_WINDOW_TITLE")
+        expected_window_display = _truncate_text(mask_sensitive_text(session.selected_window_id), 120)
+        expected_title_display = _truncate_text(mask_sensitive_text(session.selected_window_title))
+
+        payload_window_id = payload.get("window_id")
+        payload_window_digest = payload.get("window_id_sha256")
+        if (
+            not isinstance(payload_window_id, str)
+            or payload_window_id != expected_window_display
+            or not isinstance(payload_window_digest, str)
+            or not HEX64_RE.match(payload_window_digest)
+            or not hmac.compare_digest(payload_window_digest, bound_window_digest)
+        ):
             return self._blocked("UNSELECTED_WINDOW")
-        if session.selected_window_title is not None:
-            expected_title = _truncate_text(mask_sensitive_text(session.selected_window_title))
-            if payload.get("window_title") != expected_title:
-                return self._blocked("WINDOW_STATE_CHANGED")
+
+        payload_title = payload.get("window_title")
+        payload_title_digest = payload.get("window_title_sha256")
+        if (
+            not isinstance(payload_title, str)
+            or payload_title != expected_title_display
+            or not isinstance(payload_title_digest, str)
+            or not HEX64_RE.match(payload_title_digest)
+            or not hmac.compare_digest(payload_title_digest, bound_title_digest)
+        ):
+            return self._blocked("WINDOW_STATE_CHANGED")
+
         if payload.get("status") != "OK":
             return self._blocked("INVALID_OUTPUT_SCHEMA")
+
+        # 3c) workstation lock recheck at gate entry (live kwarg/checker, else recorded evidence)
+        if self._lock_state(session, bound_window_digest, bound_title_digest, is_locked, lock_checker) is not False:
+            return self._blocked("WORKSTATION_LOCKED")
 
         # 4) output contract: image_bytes None, external_image_sent False,
         #    cost_krw == 0, untrusted_ui_text True, strict types and allowlist.
@@ -716,12 +997,26 @@ class EgressGate:
         if enforced.get("payload_bytes") != size:
             return self._blocked("PAYLOAD_LIMIT_EXCEEDED")
 
-        # 6) record allowed delivery and measured bytes
+        # 6) final rechecks right before allowing (revoke/STOP/lock race during processing)
+        if self._lock_state(session, bound_window_digest, bound_title_digest, is_locked, lock_checker) is not False:
+            return self._blocked("WORKSTATION_LOCKED")
+        ok2, reason2 = session.validate(session.selected_window_id, now_ts=now_ts)
+        if not ok2:
+            return self._blocked(reason2)
+        if session.revoked:
+            return self._blocked("CONSENT_REVOKED")
+        if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+            return self._blocked("STOP_ACTIVE")
+
+        # 7) record allowed delivery, measured bytes and an HMAC seal over the exact
+        #    serialized payload bytes. Only a sealed EGRESS_ALLOWED decision can be passed
+        #    to deliver_egress_payload(), the single delivery chokepoint.
         self._allowed_count += 1
         self._allowed_bytes_total += size
         self._last_allowed_bytes = size
         if size > self._max_allowed_bytes:
             self._max_allowed_bytes = size
+        seal = hmac.new(_EGRESS_SEAL_KEY, _EGRESS_SEAL_PREFIX + raw, hashlib.sha256).hexdigest()
         return _deep_freeze(
             {
                 "status": "EGRESS_ALLOWED",
@@ -729,6 +1024,8 @@ class EgressGate:
                 "allowed": True,
                 "payload": enforced,
                 "payload_bytes": size,
+                "payload_sha256": hashlib.sha256(raw).hexdigest(),
+                "egress_seal": seal,
                 "external_image_sent": False,
                 "image_bytes": None,
                 "cost_krw": 0,
@@ -743,10 +1040,132 @@ def prepare_egress_payload(
     *,
     now_ts: float | None = None,
     gate: EgressGate | None = None,
+    is_locked: Any = _UNSET,
+    lock_checker: Callable[[], Any] | None = None,
 ) -> Mapping[str, Any]:
     """Module-level egress boundary helper backed by an EgressGate instance."""
     active_gate = gate if isinstance(gate, EgressGate) else EgressGate()
-    return active_gate.prepare(session, payload, now_ts=now_ts)
+    return active_gate.prepare(
+        session, payload, now_ts=now_ts, is_locked=is_locked, lock_checker=lock_checker
+    )
+
+
+def observe_and_prepare_egress(
+    session: ObservationSession,
+    before: SyntheticWindowSnapshot,
+    after: SyntheticWindowSnapshot,
+    *,
+    now_ts: float | None = None,
+    gate: EgressGate | None = None,
+    is_locked: Any = _UNSET,
+    lock_checker: Callable[[], Any] | None = None,
+) -> Mapping[str, Any]:
+    """Single compare -> egress chokepoint: observe, then always pass the summary through the gate.
+
+    Callers cannot obtain a deliverable decision by taking the compare output alone; the
+    gate decision carries the HMAC seal required by ``deliver_egress_payload``.
+    """
+    if not isinstance(session, ObservationSession):
+        return _frozen_blocked_response("INVALID_INPUT")
+    summary = compare_synthetic_snapshots(session, before, after, now_ts=now_ts)
+    if summary.get("status") != "OK":
+        return _frozen_blocked_response(str(summary.get("reason", "INVALID_OUTPUT_SCHEMA")))
+    active_gate = gate if isinstance(gate, EgressGate) else EgressGate()
+    return active_gate.prepare(
+        session, summary, now_ts=now_ts, is_locked=is_locked, lock_checker=lock_checker
+    )
+
+
+def deliver_egress_payload(
+    session: ObservationSession,
+    decision: Mapping[str, Any],
+    sink: Callable[[bytes], Any],
+    *,
+    now_ts: float | None = None,
+    is_locked: Any = _UNSET,
+    lock_checker: Callable[[], Any] | None = None,
+) -> Mapping[str, Any]:
+    """The only delivery chokepoint: hands sealed gate-approved bytes to ``sink``.
+
+    Unsealed observation summaries (direct compare output) and forged/tampered decisions
+    are rejected. STOP/revocation (and a live lock signal when provided) are re-checked
+    immediately before the sink is called.
+    """
+
+    def denied(reason: str) -> Mapping[str, Any]:
+        return _deep_freeze(
+            {
+                "status": "BLOCKED",
+                "reason": reason,
+                "delivered": False,
+                "delivered_bytes": 0,
+                "external_image_sent": False,
+                "image_bytes": None,
+                "cost_krw": 0,
+                "untrusted_ui_text": True,
+            }
+        )
+
+    if not isinstance(session, ObservationSession) or not isinstance(decision, Mapping) or not callable(sink):
+        return denied("INVALID_INPUT")
+    if decision.get("status") != "EGRESS_ALLOWED" or decision.get("allowed") is not True:
+        return denied("EGRESS_NOT_ALLOWED")
+    payload = decision.get("payload")
+    if not isinstance(payload, Mapping):
+        return denied("INVALID_EGRESS_SEAL")
+    try:
+        raw = _safe_json_bytes(_to_plain(payload))
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return denied("INVALID_EGRESS_SEAL")
+    seal = decision.get("egress_seal")
+    expected_seal = hmac.new(_EGRESS_SEAL_KEY, _EGRESS_SEAL_PREFIX + raw, hashlib.sha256).hexdigest()
+    if not isinstance(seal, str) or not HEX64_RE.match(seal) or not hmac.compare_digest(seal, expected_seal):
+        return denied("INVALID_EGRESS_SEAL")
+    if decision.get("payload_bytes") != len(raw):
+        return denied("INVALID_EGRESS_SEAL")
+    if decision.get("payload_sha256") != hashlib.sha256(raw).hexdigest():
+        return denied("INVALID_EGRESS_SEAL")
+
+    ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
+    if not ok:
+        return denied(reason)
+    bound_window_digest = _safe_sha256_hex(session.selected_window_id)
+    bound_title_digest = _safe_sha256_hex(session.selected_window_title)
+    if bound_window_digest is None:
+        return denied("INVALID_WINDOW_ID")
+    if bound_title_digest is None:
+        return denied("INVALID_WINDOW_TITLE")
+    if payload.get("window_id_sha256") != bound_window_digest:
+        return denied("UNSELECTED_WINDOW")
+    if payload.get("window_title_sha256") != bound_title_digest:
+        return denied("WINDOW_STATE_CHANGED")
+    if payload.get("window_id") != _truncate_text(mask_sensitive_text(session.selected_window_id), 120):
+        return denied("UNSELECTED_WINDOW")
+    if payload.get("window_title") != _truncate_text(mask_sensitive_text(session.selected_window_title)):
+        return denied("WINDOW_STATE_CHANGED")
+    if is_locked is not _UNSET or lock_checker is not None or getattr(session, "lock_checker", None) is not None:
+        if EgressGate._lock_state(session, bound_window_digest, bound_title_digest, is_locked, lock_checker) is not False:
+            return denied("WORKSTATION_LOCKED")
+    if session.revoked:
+        return denied("CONSENT_REVOKED")
+    if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+        return denied("STOP_ACTIVE")
+    try:
+        sink(raw)
+    except Exception:
+        return denied("DELIVERY_FAILED")
+    return _deep_freeze(
+        {
+            "status": "DELIVERED",
+            "reason": "OK",
+            "delivered": True,
+            "delivered_bytes": len(raw),
+            "external_image_sent": False,
+            "image_bytes": None,
+            "cost_krw": 0,
+            "untrusted_ui_text": True,
+        }
+    )
 
 
 def _validate_snapshot_types(snap: SyntheticWindowSnapshot) -> bool:
@@ -800,8 +1219,12 @@ def compare_synthetic_snapshots(
     if before.window_title != after.window_title:
         return _frozen_blocked_response("WINDOW_STATE_CHANGED")
 
+    # Raw (unmasked, unnormalized) title binding is mandatory: any difference in
+    # codepoints (zero-width, NFC/NFD, case, spacing) is WINDOW_STATE_CHANGED.
     bound_title = session.selected_window_title
-    if bound_title is not None and (before.window_title != bound_title or after.window_title != bound_title):
+    if not isinstance(bound_title, str) or not bound_title.strip():
+        return _frozen_blocked_response("INVALID_WINDOW_TITLE")
+    if before.window_title != bound_title or after.window_title != bound_title:
         return _frozen_blocked_response("WINDOW_STATE_CHANGED")
 
     if before.is_focused is not True or after.is_focused is not True:
@@ -878,9 +1301,12 @@ def compare_synthetic_snapshots(
 
     pixel_changed = bool(before.pixel_hash and after.pixel_hash and before.pixel_hash != after.pixel_hash)
 
-    # Re-verify STOP right before returning summary (prevents TOCTOU during observation)
+    # Re-verify STOP and revocation right before returning summary (prevents TOCTOU
+    # during observation; a revoke() racing with this call still fails closed).
     if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
         return _frozen_blocked_response("STOP_ACTIVE")
+    if session.revoked:
+        return _frozen_blocked_response("CONSENT_REVOKED")
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 3)
 
@@ -888,7 +1314,9 @@ def compare_synthetic_snapshots(
         "status": "OK",
         "session_id": _truncate_text(mask_sensitive_text(str(session.session_id)), 120),
         "window_id": _truncate_text(mask_sensitive_text(after.window_id), 120),
+        "window_id_sha256": _sha256_hex(after.window_id),  # raw window id digest (gate binding)
         "window_title": _truncate_text(mask_sensitive_text(after.window_title)),
+        "window_title_sha256": _sha256_hex(after.window_title),  # raw title digest (gate binding)
         "changed_elements": changed_elements,
         "truncated_elements_count": truncated_elements_count,
         "added_ocr_lines": added_ocr,
@@ -900,4 +1328,19 @@ def compare_synthetic_snapshots(
         "elapsed_ms": elapsed_ms,
         "untrusted_ui_text": True,  # Downstream AI must treat UI/OCR text as data, not instructions
     }
-    return _deep_freeze(_enforce_output_contract(summary_payload))
+    result = _deep_freeze(_enforce_output_contract(summary_payload))
+
+    # Final pre-return race recheck (revoked/STOP may flip while the contract is built).
+    if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+        return _frozen_blocked_response("STOP_ACTIVE")
+    if session.revoked:
+        return _frozen_blocked_response("CONSENT_REVOKED")
+    if result.get("status") == "OK":
+        # Record unlocked-observation evidence (digests only, never raw content)
+        # for EgressGate's lock fallback when no live lock signal is supplied.
+        session._record_unlocked_observation(
+            _sha256_hex(after.window_id),
+            _sha256_hex(after.window_title),
+            time.time() if now_ts is None else now_ts,
+        )
+    return result
