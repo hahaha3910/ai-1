@@ -126,6 +126,21 @@ _PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _JSON_ESCAPE_RE = re.compile(r"\\(u[0-9A-Fa-f]{4}|[\\\"/bfnrt])")
 _JSON_SIMPLE_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 REDACTED = "[REDACTED]"
+# PKL2-RP-039 / PKL3-RP-045 follow-up (B9, AMN-22, AMN-02): repeated decoding
+# rounds and strict structural-identifier formats.
+_MAX_PERCENT_DECODE_ROUNDS = 4
+_MAX_ESCAPE_ROUNDS = 3
+_HEX_DIGITS = "0123456789abcdefABCDEF"
+_HEX_LETTERS = "abcdefABCDEF"
+_HEX_RUN_MIN = 16
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
+_DEDUPE_SUFFIX_RE = re.compile(r"^\d{8}T\d{2}$")
+# ASCII fast path for _normalize_alert_text (same rules as the per-char loop).
+_ASCII_WS_CODES = (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F)
+_ASCII_DROP_CODES = tuple(range(0x00, 0x09)) + tuple(range(0x0E, 0x1C)) + (0x7F,)
+_ASCII_TRANSLATE = {code: None for code in _ASCII_DROP_CODES}
+_ASCII_TRANSLATE.update({code: " " for code in _ASCII_WS_CODES})
+_ASCII_SPACE_RUN_RE = re.compile(r" {2,}")
 
 # Masking order matters: paths first so long path segments are not half-masked.
 _MASK_PATTERNS = (
@@ -169,16 +184,37 @@ _VALIDATE_PATTERNS = (
 
 def _is_variation_selector(ch: str) -> bool:
     code = ord(ch)
-    return any(start <= code <= end for start, end in _VARIATION_SELECTOR_RANGES)
+    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
 
 
-def _normalize_alert_text(value: Any) -> str:
-    """NFKC/NFC-normalise and drop control/invisible characters.
+def _decode_percent_rounds(text: str, *, max_rounds: int = _MAX_PERCENT_DECODE_ROUNDS) -> str:
+    """Repeat NFKC → percent decoding until it converges (AMN-22).
+
+    ``%252F`` (double) and ``%25252F`` (triple) lose one layer per round, and
+    NFKC inside the loop turns full-width ``％２Ｆ`` into ``%2F`` before the next
+    decode.  Stops as soon as nothing changes.
+    """
+    for _ in range(max(1, int(max_rounds))):
+        decoded = _percent_decode(text)
+        if decoded == text:
+            break
+        text = unicodedata.normalize("NFKC", decoded)
+    return text
+
+
+def _normalize_alert_text(value: Any, *, decode_percent: bool = False) -> str:
+    """NFKC → (percent decode) → NFC/control cleanup.
 
     * NFKC turns full-width digits/letters/punctuation into ASCII (AMN-06).
+    * With ``decode_percent=True`` percent escapes are decoded repeatedly
+      (:data:`_MAX_PERCENT_DECODE_ROUNDS`) before cleanup so ``%252F`` and
+      ``％２Ｆ`` reach the mask patterns as ``/`` (AMN-22).
     * NFC recomposes decomposed Hangul so NFD keywords match (AMN-08).
-    * Control characters (Cc — including newline/tab/CR) become a single space
-      and runs of whitespace collapse to one space (AMN-03).
+    * Whitespace control characters (Cc — newline/tab/CR/VT) become a single
+      space and runs of whitespace collapse to one space (AMN-03).
+    * Non-whitespace Cc (e.g. chr(7), chr(1)) are dropped instead of becoming a
+      space so a control char inside a digit group does not split it
+      (AMN-02 regression fix).
     * Format characters (Cf), zero-width extras, surrogates/private/unassigned
       and variation selectors are dropped so a secret cannot hide behind them.
     """
@@ -186,13 +222,23 @@ def _normalize_alert_text(value: Any) -> str:
     if not text:
         return ""
     text = unicodedata.normalize("NFKC", text)
+    if decode_percent:
+        text = _decode_percent_rounds(text)
     text = unicodedata.normalize("NFC", text)
+    if text.isascii():
+        cleaned = _ASCII_SPACE_RUN_RE.sub(" ", text.translate(_ASCII_TRANSLATE))
+        return cleaned[1:] if cleaned.startswith(" ") else cleaned
     out: list[str] = []
     for ch in text:
         if ch in _ZERO_WIDTH_EXTRA or _is_variation_selector(ch):
             continue
         category = unicodedata.category(ch)
-        if category == "Cc" or ch.isspace():
+        if category == "Cc":
+            if ch.isspace() and out and out[-1] != " ":
+                out.append(" ")
+            # non-whitespace Cc is removed without inserting a separator
+            continue
+        if ch.isspace():
             if out and out[-1] != " ":
                 out.append(" ")
             continue
@@ -236,23 +282,75 @@ def _json_unescape_text(text: str) -> str:
     return _JSON_ESCAPE_RE.sub(_replace, text)
 
 
+def _is_hex_guarded(pattern: "re.Pattern[str]") -> bool:
+    return pattern is _KR_PHONE_RE or pattern is _RRN_RE
+
+
+def _hex_digest_false_positive(text: str, match: "re.Match[str]") -> bool:
+    """True when a pure-digit phone/RRN hit is only a window inside a hex hash.
+
+    ``alr-<16 hex>`` event ids and 40/64-char SHAs are contiguous hex runs that
+    can contain a 10–13 digit window matching the phone/RRN patterns (about
+    0.5% of random ids → validator self-rejection → lost alert, B9).  A hit is
+    ignored only when it is pure digits inside a >=16 char hex run that has at
+    least one a-f letter.  Any phone/RRN with a separator, and any plain digit
+    run (a mobile/landline or RRN written without separators), is still caught.
+    """
+    matched = match.group(0)
+    if not matched or any(ch not in _HEX_DIGITS for ch in matched):
+        return False
+    start, end = match.span()
+    left = start
+    while left > 0 and text[left - 1] in _HEX_DIGITS:
+        left -= 1
+    right = end
+    while right < len(text) and text[right] in _HEX_DIGITS:
+        right += 1
+    run = text[left:right]
+    return len(run) >= _HEX_RUN_MIN and any(ch in _HEX_LETTERS for ch in run)
+
+
+def _pattern_hits(pattern: "re.Pattern[str]", text: str) -> bool:
+    """``pattern.search`` that ignores hex-digest false positives (B9)."""
+    if not _is_hex_guarded(pattern):
+        return pattern.search(text) is not None
+    for match in pattern.finditer(text):
+        if not _hex_digest_false_positive(text, match):
+            return True
+    return False
+
+
 def _mask_text(text: str) -> str:
     for pattern in _MASK_PATTERNS:
-        text = pattern.sub(REDACTED, text)
+        if _is_hex_guarded(pattern):
+            text = pattern.sub(
+                lambda match, source=text: (
+                    match.group(0) if _hex_digest_false_positive(source, match) else REDACTED
+                ),
+                text,
+            )
+        else:
+            text = pattern.sub(REDACTED, text)
     return text
 
 
 def _mask_percent_tokens(text: str) -> str:
-    """Decode percent-encoded tokens and re-mask them (AMN-22)."""
+    """Decode percent-encoded tokens (up to 4 rounds) and re-mask them (AMN-22)."""
     if "%" not in text:
         return text
     parts = re.split(r"(\s+)", text)
     out: list[str] = []
     for part in parts:
         if part and not part.isspace() and _PERCENT_ESCAPE_RE.search(part):
-            decoded = _normalize_alert_text(_percent_decode(part)).strip()
-            masked = _mask_text(decoded)
-            if masked != decoded:
+            decoded = part
+            for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
+                forwarded = unicodedata.normalize("NFKC", _percent_decode(decoded))
+                if forwarded == decoded:
+                    break
+                decoded = forwarded
+            normalized = _normalize_alert_text(decoded)
+            masked = _mask_text(normalized)
+            if masked != normalized:
                 out.append(masked)
                 continue
         out.append(part)
@@ -301,6 +399,16 @@ def iso_kst(epoch: float) -> str:
 def make_dedupe_key(code: str, epoch: float) -> str:
     """``alert:<CODE>:<YYYYMMDDTHH>`` — one KST hour bucket per code (PKL3-RP-008)."""
     return "alert:" + str(code).upper() + ":" + hour_bucket_kst(epoch)
+
+
+def _dedupe_key_valid(key: Any, code: Any) -> bool:
+    """Strict ``alert:<CODE>:<YYYYMMDDTHH>`` format (B9): no room for free text."""
+    if not isinstance(key, str) or not isinstance(code, str):
+        return False
+    prefix = "alert:" + code + ":"
+    if not key.startswith(prefix):
+        return False
+    return bool(_DEDUPE_SUFFIX_RE.match(key[len(prefix):]))
 
 
 # Code catalogue: severity, state code (MUSE1-RP-025 wording), label, default
@@ -531,8 +639,17 @@ def build_alert_event(
     if len(title) > TITLE_MAX_CHARS:
         title = title[: TITLE_MAX_CHARS - 1].rstrip() + "…"
 
-    key = sanitize_alert_text(dedupe_key, limit=80) if dedupe_key else make_dedupe_key(code_norm, occurred)
-    if not event_id:
+    if dedupe_key:
+        if not _dedupe_key_valid(dedupe_key, code_norm):
+            raise ValueError("dedupe_key must be alert:<CODE>:<YYYYMMDDTHH>")
+        key = dedupe_key
+    else:
+        key = make_dedupe_key(code_norm, occurred)
+    if event_id:
+        # structural id: strict format only (B9); no free text can hide here
+        if not isinstance(event_id, str) or not EVENT_ID_RE.match(event_id):
+            raise ValueError("event_id must match [A-Za-z0-9][A-Za-z0-9_-]{2,63}")
+    else:
         canonical = json.dumps(
             [key, code_norm, occurred, resolved_summary, resolved_scope], ensure_ascii=False, separators=(",", ":")
         )
@@ -616,22 +733,48 @@ def _iter_strings(value: Any):
             yield from _iter_strings(item)
 
 
+def _escape_variants(text: str, *, max_rounds: int = _MAX_ESCAPE_ROUNDS) -> list[str]:
+    """Variants after up to ``max_rounds`` of NFKC → percent decode → JSON unescape.
+
+    Covers ``%252F``/``%25252F`` layers, ``%5Cn`` (percent-encoded backslash-n),
+    full-width ``％２Ｆ`` and nested JSON escapes across rounds (AMN-22).
+    """
+    if "%" not in text and "\\" not in text:
+        return []
+    seen = {text}
+    out: list[str] = []
+    frontier = [text]
+    for _ in range(max(1, int(max_rounds))):
+        next_frontier: list[str] = []
+        for current in frontier:
+            base = unicodedata.normalize("NFKC", current)
+            decoded = _percent_decode(base)
+            unescaped = _json_unescape_text(base)
+            candidates = (
+                decoded,
+                unescaped,
+                _json_unescape_text(decoded),
+                _percent_decode(unescaped),
+            )
+            for candidate in candidates:
+                if candidate not in seen:
+                    seen.add(candidate)
+                    out.append(candidate)
+                    next_frontier.append(candidate)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return out
+
+
 def _validation_texts(event: Any) -> list[str]:
-    """Normalised scan variants: raw, JSON-unescaped and percent-decoded."""
+    """Normalised scan variants after repeated decode/unescape (AMN-22)."""
     raw_texts: list[str] = list(_iter_strings(event))
     raw_texts.append(json.dumps(event, ensure_ascii=False))
     normalized: list[str] = []
     for text in raw_texts:
-        variants = [text]
-        unescaped = _json_unescape_text(text)
-        if unescaped != text:
-            variants.append(unescaped)
-        for variant in list(variants):
-            decoded = _percent_decode(variant)
-            if decoded != variant:
-                variants.append(decoded)
-        for variant in variants:
-            normalized.append(_normalize_alert_text(variant))
+        for variant in [text, *_escape_variants(text)]:
+            normalized.append(_normalize_alert_text(variant, decode_percent=True))
     return normalized
 
 
@@ -642,6 +785,9 @@ def validate_alert_event(event: Any) -> list[str]:
         return ["event is not a JSON object"]
     if event.get("schema") != ALERT_SCHEMA:
         problems.append("schema must be " + ALERT_SCHEMA)
+    event_id = event.get("event_id")
+    if not isinstance(event_id, str) or not EVENT_ID_RE.match(event_id):
+        problems.append("event_id must match [A-Za-z0-9][A-Za-z0-9_-]{2,63}")
     code = event.get("code")
     if not isinstance(code, str) or not CODE_RE.match(code):
         problems.append("code must match [A-Z0-9_-]{2,40}")
@@ -651,7 +797,7 @@ def validate_alert_event(event: Any) -> list[str]:
     elif event.get("severity_level") != SEVERITY_LEVELS[severity]:
         problems.append("severity_level does not match severity")
     key = event.get("dedupe_key")
-    if not isinstance(key, str) or not key.startswith("alert:" + str(code) + ":"):
+    if not _dedupe_key_valid(key, code):
         problems.append("dedupe_key must be alert:<CODE>:<YYYYMMDDTHH>")
     title = event.get("title", "")
     if not isinstance(title, str) or not title.startswith("[" + str(severity) + "] ") or len(title) > TITLE_MAX_CHARS:
@@ -697,7 +843,7 @@ def validate_alert_event(event: Any) -> list[str]:
             problems.append("delivery.status must be NOT_SENT")
     normalized_scan = _validation_texts(event)
     for name, pattern in _VALIDATE_PATTERNS:
-        if any(pattern.search(text) for text in normalized_scan):
+        if any(_pattern_hits(pattern, text) for text in normalized_scan):
             problems.append("forbidden content in event: " + name)
     return problems
 
@@ -839,8 +985,12 @@ class AlertOutbox:
         record["ack"]["status"] = "UNACKED" if record["ack"]["required"] else "NOT_REQUIRED"
         self._records[record["event_id"]] = record
         self._order.append(record["event_id"])
-        if len(self._order) > self.max_records:
-            self._order.pop(0)
+        # bound BOTH the order list and the record table to max_records so
+        # _records cannot grow linearly forever (PKL3-RP-045 P3).
+        while len(self._order) > self.max_records:
+            oldest = self._order.pop(0)
+            if oldest not in self._order:
+                self._records.pop(oldest, None)
         self._emitted_today[day] = used + 1
         if not hourly_exempt:
             self._emitted_this_hour[hour] = used_hour + 1

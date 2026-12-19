@@ -95,6 +95,17 @@
 
 **연결**: `BudgetGuard`(손상·역행·쓰기 실패)와 `Orchestrator._stop_outcome`·회로 차단(circuit open)이 합성 이벤트를 만들어 `Orchestrator.alert_outbox`와 `state_dir/logs/orchestrator.jsonl`(`event="alert_event"`, `sent=false`)에 남긴다. `Orchestrator.alert_snapshot()`으로 조회.
 
+### 2.5 2차 보강 — B9 알림 유실 · AMN-22 다중 인코딩 · AMN-02 Cc 회귀 · outbox 메모리 상한 (피클 2 `PKL2-RP-039` / 피클 3 `PKL3-RP-045`)
+
+| 지적 (전) | 보강 (후) |
+| --- | --- |
+| **B9 (P2)** 16진 `event_id`(`alr-<16 hex>`)·`dedupe_key`의 숫자 창이 전화/RRN 정규식에 우연 매칭 → 합성 이벤트 약 0.5%(5,000건 중 25건 실측)가 `validate_alert_event`에서 자기 거부되고 `AlertOutbox.submit`이 `ValueError`로 유실. | `_hex_digest_false_positive()` 가드: 전화/RRN 히트가 **순수 숫자**이면서 a-f 글자를 포함한 **연속 16자 이상 16진 런**(해시) 안에 있을 때만 오탐으로 무시한다. 구분자가 있는 전화·구분자 없는 순수 숫자 전화/RRN은 그대로 검출한다. `event_id`는 `[A-Za-z0-9][A-Za-z0-9_-]{2,63}`, `dedupe_key`는 `alert:<CODE>:<YYYYMMDDTHH>`로 엄격 검증해 임의 자유 텍스트가 들어갈 수 없다. 무작위 `event_id` 5,000건 자기검증 실패 **0건**(같은 5,000건 중 34건이 원시 정규식에 히트 → 가드 경로가 실제로 실행됨). 40자 커밋 SHA의 13자리 숫자 오탐도 함께 해소한다(40자 이상 토큰 규칙은 유지). |
+| **AMN-22 (P2)** `%XX` 퍼센트 디코딩이 1회뿐이라 `%252F` 이중·`%25252F` 삼중·`％２Ｆ` 전각 퍼센트가 마스킹·검증을 우회. JSON 언이스케이프도 1회뿐이라 `%5Cn`·이중 백슬래시 이스케이프가 우회. | `_decode_percent_rounds()`/`_mask_percent_tokens()`가 **NFKC → 퍼센트 디코딩 → NFC/제어문자 정리** 순서로 수렴할 때까지 **최대 4회** 반복한다. `_escape_variants()`가 **최대 3회** 반복해 NFKC·퍼센트 디코딩·JSON 언이스케이프(단독·조합) 변형을 모두 검사한다. `%252F`·`%25252F`·`％２Ｆ`·`C%253A%255C…`·`%5Cn`·`%255Cn`·이중 백슬래시 모두 마스킹·차단되고, 정상 `100%25` 표기는 그대로 유지된다. |
+| **AMN-02 (P3 회귀)** 비공백 `Cc`(예 `chr(7)`)를 공백으로 치환해 `010-12<Cc>34-5678`이 `010-12 34-5678`로 풀리며 숫자 그룹 중간 삽입이 미마스킹. | 비공백 `Cc`는 삭제(구분자 미삽입)하고 공백류 `Cc`(탭·줄바꿈·CR·VT·US 등)만 구분자 공백으로 접는다. `010-12<Cc>34-5678`은 숫자 그룹이 이어진 정상 전화번호 모양이 되어 `[REDACTED]`로 마스킹되고, `AMN-03` 공백 우회 테스트도 유지된다. |
+| **P3** `AlertOutbox._records`가 `max_records` 상한 없이 선형 무한 증가(`_order`만 잘라냄). | `_order`에서 밀려난 `event_id`를 `_records`에서도 제거(중복 id가 남아 있으면 유지) → `len(_records) <= max_records` 보장. |
+
+- 새 테스트 7건(`AlertMaskingRound2Tests`): 무작위 `event_id` 1,000건 + 알려진 회귀 id 5건 자기검증 0실패(B9) · `event_id`/`dedupe_key` 엄격 형식 · 해시 오탐 억제와 실제 PII 검출 유지 · `%252F`/`%25252F`/`％２Ｆ` 마스킹 · validator 다중 인코딩·중첩 이스케이프 거부 · `chr(7)` AMN-02 · `_records` `max_records` 준수.
+
 ## 3. 변경 파일
 
 - 신규: `lab/stop_state.py`, `lab/alert_events.py`, `tests/test_ops_hardening_2106.py`, `docs/OPS_HARDENING_2106.md`
@@ -109,8 +120,8 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 PYTHONPATH=. python3 -m unittest tests.test_security -v
 ```
 
-- `pytest -q`: **584 passed, 6 subtests passed** (기존 527 + 46 + B·E 11).
-- `tests/test_ops_hardening_2106.py` 57건 (B·E 11건 추가: 마스킹 정규화 7 = Cc공백 우회·NFKC 전각·NFD 한글·RRN 구분자·퍼센트 디코딩·검증기 이스케이프 거부·정상 문자열 과마스킹 회귀, 정책 통일 4 = 시간당 상한+묶음 요약·P0 예외·시간 경계 리셋+dedup 3600s·일별 외곽 상한/명시 legacy). 기존 46건:
+- `pytest -q`: **591 passed, 6 subtests passed** (기존 527 + 46 + B·E 11 + 2차 보강 7).
+- `tests/test_ops_hardening_2106.py` **64건** (2차 보강 7건 추가: B9 무작위 `event_id` 자기검증 0실패·`event_id`/`dedupe_key` 엄격 형식·해시 오탐 억제/실제 PII 검출 유지·`%252F`/`%25252F`/`％２Ｆ` 마스킹·validator 다중 인코딩/중첩 이스케이프 거부·`chr(7)` AMN-02·`_records` `max_records` 준수). 그 전 57건 (B·E 11건 추가: 마스킹 정규화 7 = Cc공백 우회·NFKC 전각·NFD 한글·RRN 구분자·퍼센트 디코딩·검증기 이스케이프 거부·정상 문자열 과마스킹 회귀, 정책 통일 4 = 시간당 상한+묶음 요약·P0 예외·시간 경계 리셋+dedup 3600s·일별 외곽 상한/명시 legacy). 기존 46건:
   - STOP: 손상/디렉터리/dangling symlink STOP · stat 권한 오류 fail-closed(QueueStore/autostart/Supervisor) · 읽기전용 state_dir 대체 STOP **재시작 인지**·양쪽 마커 동시 해제 · 해제 실패 시 정지 유지 · stop_dir 기록 · **custom `stop_file`(`HALT`, 상대 하위경로, 절대경로) fail-closed·CLI `--stop/--resume`·`read_status`(4건)**
   - 원장: 같은 날 낮은 스냅샷 전체 복구 거부 · `BudgetGuard` 클램프 즉시 디스크 영속 + `LEDGER_REGRESSION` 알림 · 유효 카운터 역행 클램프·영속 · 확장 증인(blocked/paid/agent) 클램프 · 삭제 카운터 클램프·알림 1회 · 증인 쓰기 실패 fail-closed · 손상 알림 · 4스레드 동시 60회 유실 0 · schema1 하위 호환
   - 시트: read 429 Retry-After 재시도·소진·batch 429·AUTH 429 fail-closed · `coalesced_reads`/`429_retries`/`dedup_skipped_writes` 별칭

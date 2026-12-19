@@ -1277,5 +1277,155 @@ class AlertMaskingNormalizationTests(unittest.TestCase):
         self._assert_masked("연락 10-" + "1234-" + "5678", "1234-")
 
 
+class AlertMaskingRound2Tests(unittest.TestCase):
+    """PKL2-RP-039 / PKL3-RP-045 follow-up (2차 보강):
+
+    * B9 — random hex ``event_id`` self-rejection (~0.5% alert loss)
+    * AMN-22 — multi percent encoding (%252F/%25252F/％２Ｆ) and nested escapes
+    * AMN-02 — non-whitespace Cc inside a digit group is removed, not spaced
+    * AlertOutbox._records stays bounded by ``max_records``
+    """
+
+    def _assert_masked(self, text: str, secret: str) -> str:
+        masked = alert_events.sanitize_alert_text(text, limit=400)
+        self.assertNotIn(secret, masked)
+        self.assertIn("[REDACTED]", masked)
+        return masked
+
+    def test_random_event_ids_never_self_reject_b9(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        rng = random.Random(20261219)
+        ids = ["alr-" + "".join(rng.choice("0123456789abcdef") for _ in range(16)) for _ in range(1000)]
+        raw_hits = [
+            eid for eid in ids
+            if alert_events._KR_PHONE_RE.search(eid) or alert_events._RRN_RE.search(eid)
+        ]
+        # the corpus really hits the old ~0.5% failure mode on the raw regexes
+        self.assertGreater(len(raw_hits), 0)
+        # known ids that used to be self-rejected by validate_alert_event before the fix
+        ids.extend([
+            "alr-22f7444642937262", "alr-abca037034283e00", "alr-d8ca0822658261ce",
+            "alr-65a065885920de51", "alr-97f03677438968d9",
+        ])
+        for eid in ids:
+            event = alert_events.build_alert_event("TASK_ERROR", now=moment, event_id=eid)
+            self.assertEqual(alert_events.validate_alert_event(event), [], eid)
+        # default hash-derived event ids over many random timestamps too
+        for index in range(200):
+            event = alert_events.build_alert_event(
+                "TASK_ERROR", now=moment + index * 137.0, summary="합성 요약 " + str(index)
+            )
+            self.assertEqual(alert_events.validate_alert_event(event), [])
+        # an id that raw-hit the regex still goes through the outbox (no ValueError loss)
+        outbox = alert_events.AlertOutbox()
+        event = alert_events.build_alert_event("TASK_ERROR", now=moment, event_id=raw_hits[0])
+        self.assertEqual(outbox.submit(event, now=moment)["decision"], "EMIT")
+
+    def test_event_id_and_dedupe_key_strict_format_validation(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        for bad_id in ("bad id!", "a" * 65, "id/with/slash"):
+            with self.assertRaises(ValueError):
+                alert_events.build_alert_event("TASK_ERROR", now=moment, event_id=bad_id)
+        for bad_key in ("alert:TASK_ERROR:free text", "alert:TASK_ERROR:20261218T21x"):
+            with self.assertRaises(ValueError):
+                alert_events.build_alert_event("TASK_ERROR", now=moment, dedupe_key=bad_key)
+        bad = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad["event_id"] = "bad id!"
+        self.assertTrue(any("event_id" in p for p in alert_events.validate_alert_event(bad)))
+        bad_key_event = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad_key_event["dedupe_key"] = "alert:TASK_ERROR:free text"
+        self.assertTrue(any("dedupe_key" in p for p in alert_events.validate_alert_event(bad_key_event)))
+        # a phone-shaped event_id is still caught by the PII scan (no free-text hiding)
+        phone_id = alert_events.build_alert_event("TASK_ERROR", now=moment, event_id="010-" + "1234-" + "5678")
+        self.assertTrue(any("phone" in p for p in alert_events.validate_alert_event(phone_id)))
+
+    def test_hex_digest_phone_rrn_false_positive_is_suppressed_but_real_pii_kept(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        for text, label in (
+            ("010" + "1234" + "5678", "phone"),
+            ("900101" + "1234567", "resident_number"),
+        ):
+            bad = alert_events.build_alert_event("TASK_ERROR", now=moment)
+            bad["fields"]["impact_scope"] = text
+            self.assertTrue(any(label in p for p in alert_events.validate_alert_event(bad)), text)
+        # 40-char hex digest whose 13-digit window matches the RRN regex is not
+        # reported as phone/resident_number (the long-token rule still applies)
+        rng = random.Random(7)
+        digest = next(
+            candidate
+            for candidate in (
+                "".join(rng.choice("0123456789abcdef") for _ in range(40)) for _ in range(20000)
+            )
+            if alert_events._RRN_RE.search(candidate) or alert_events._KR_PHONE_RE.search(candidate)
+        )
+        event = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        event["evidence"] = {"commit": digest}
+        problems = alert_events.validate_alert_event(event)
+        self.assertFalse(any("phone" in p or "resident_number" in p for p in problems), problems)
+
+    def test_multi_percent_and_fullwidth_percent_encoding_are_masked(self):
+        cases = (
+            ("%252Fhome%252Falice%252Fid_rsa", "alice"),
+            ("%25252Fhome%25252Fbob%25252F.ssh%25252Fid_rsa", "bob"),
+            ("％２ＦUsers％２Ｆcarol％２Ｆ.ssh％２Ｆid_rsa", "carol"),
+            ("C%253A%255CUsers%255Calice%255Csecret.txt", "alice"),
+            ("%252Fvar%252Flog%252Fapp.log", "app.log"),
+            ("010%252D12%2534%252D5678", "5678"),
+        )
+        for text, secret in cases:
+            self._assert_masked(text, secret)
+
+    def test_validator_rejects_multi_percent_and_nested_escape_bypass(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        backslash_n = chr(92) + "n"
+        probes = [
+            "%252Fhome%252Falice%252Fid_rsa",
+            "%25252Fhome%25252Fbob%25252Fx",
+            "％２ＦUsers％２Ｆcarol％２Ｆ.ssh％２Ｆid_rsa",
+            "C%253A%255CUsers%255Calice%255Csecret.txt",
+            "%252Fvar%252Flog%252Fapp.log",
+            "010-%5Cn1234-" + "5678",
+            "010-%255Cn1234-" + "5678",
+            "010-" + backslash_n + "1234-" + "5678",
+            "010-" + chr(92) * 2 + "n1234-" + "5678",
+            "010-12" + chr(7) + "34-" + "5678",
+        ]
+        for probe in probes:
+            bad = alert_events.build_alert_event("TASK_ERROR", now=moment)
+            bad["fields"]["impact_scope"] = probe
+            self.assertTrue(alert_events.validate_alert_event(bad), repr(probe))
+
+    def test_control_char_inside_digit_group_is_removed_not_spaced_amn02(self):
+        moment = kst_epoch(2026, 12, 19, 12, 0)
+        for cc in (chr(7), chr(1), chr(0x1B)):
+            text = "연락 010-12" + cc + "34-" + "5678 끝"
+            self.assertEqual(alert_events.sanitize_alert_text(text, limit=100), "연락 [REDACTED] 끝")
+        rrn = "주민 900101" + chr(7) + "1234567"
+        self.assertEqual(alert_events.sanitize_alert_text(rrn, limit=100), "주민 [REDACTED]")
+        bad = alert_events.build_alert_event("TASK_ERROR", now=moment)
+        bad["fields"]["impact_scope"] = "연락 010-12" + chr(7) + "34-" + "5678"
+        self.assertTrue(any("phone" in p for p in alert_events.validate_alert_event(bad)))
+        # whitespace control characters still act as separators (AMN-03 kept)
+        self.assertEqual(alert_events.sanitize_alert_text("a    b\t\t\nc", limit=100), "a b c")
+
+    def test_outbox_records_respect_max_records_cap(self):
+        outbox = alert_events.AlertOutbox(max_records=5)
+        base = kst_epoch(2026, 12, 19, 8, 0)
+        ids = []
+        for hour in range(12):
+            moment = base + hour * 3600
+            decision = outbox.submit(alert_events.build_alert_event("RATE_LIMITED", now=moment), now=moment)
+            self.assertEqual(decision["decision"], "EMIT")
+            ids.append(decision["event_id"])
+        self.assertEqual(outbox.emitted, 12)
+        self.assertEqual(len(outbox._order), 5)
+        self.assertEqual(len(outbox._records), 5)
+        self.assertLessEqual(len(outbox._records), outbox.max_records)
+        for old in ids[:-5]:
+            self.assertIsNone(outbox.get(old))
+        self.assertIsNotNone(outbox.get(ids[-1]))
+        self.assertEqual(len(outbox.pending()), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.8
+- B·E 알림 마스킹·유실 **2차 보강**(`PKL2-RP-039`·`PKL3-RP-045` 잔여 P2 2건 + 핵심 P3 회귀) — 격리 브랜치 `feat/ops-hardening-2106`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건·`main` 미변경. 변경: `lab/alert_events.py`, `tests/test_ops_hardening_2106.py`, `docs/OPS_HARDENING_2106.md`.
+  - **B9 (P2) 무작위 `event_id` 자기 거부 0.5% 알림 유실 해소**: 16진 `event_id`(`alr-<16 hex>`)·`dedupe_key`의 숫자 창이 전화/RRN 정규식에 우연 매칭돼 정상 합성 이벤트가 `validate_alert_event`에서 자기 거부되고 `AlertOutbox.submit` `ValueError`로 유실되던 결함(실측 5,000건 중 25건). `_hex_digest_false_positive()` 가드로 전화/RRN 히트가 **순수 숫자**이면서 a-f 글자를 포함한 **연속 16자 이상 16진 런**(해시) 안에 있을 때만 오탐으로 무시한다(구분자 있는 전화·구분자 없는 순수 숫자 전화/RRN은 계속 검출). `event_id`는 `[A-Za-z0-9][A-Za-z0-9_-]{2,63}`, `dedupe_key`는 `alert:<CODE>:<YYYYMMDDTHH>`로 엄격 형식 검증을 추가해 구조 필드에 자유 텍스트가 들어갈 수 없다. 무작위 `event_id` **5,000건 자기검증 실패 0건**(같은 표본 중 34건이 원시 정규식에 히트해 가드 경로가 실제 실행됨). 40자 커밋 SHA의 13자리 숫자 오탐도 함께 줄었다(40자 이상 토큰 규칙은 유지).
+  - **AMN-22 (P2) 다중 퍼센트 인코딩·전각·중첩 이스케이프**: `_decode_percent_rounds()`/`_mask_percent_tokens()`가 **NFKC → 퍼센트 디코딩 → NFC/제어문자 정리** 순서로 수렴할 때까지 **최대 4회** 반복 디코딩하고, validator `_escape_variants()`도 NFKC·퍼센트 디코딩·JSON 언이스케이프를 단독·조합으로 **최대 3회** 반복해 모든 변형을 검사한다. `%252F`(이중)·`%25252F`(삼중)·`％２Ｆ`(전각)·`C%253A%255C…`·`%5Cn`/`%255Cn`·이중 백슬래시 모두 마스킹·차단, 정상 `100%25` 표기는 그대로 유지.
+  - **AMN-02 (P3 회귀) 해소**: 비공백 `Cc`(예 `chr(7)`)를 공백으로 치환하던 것을 **삭제**로 바꿨다(공백류 `Cc`만 구분자 공백). `010-12<Cc>34-5678`이 숫자 그룹이 이어진 정상 전화번호 모양이 되어 `[REDACTED]`로 마스킹되고 validator에서도 거부된다.
+  - **P3 `_records` 메모리 상한**: `AlertOutbox._records`도 `max_records`를 준수하도록 `_order`에서 밀려난 오래된 레코드를 함께 제거한다.
+  - Tests: **+7** (`tests/test_ops_hardening_2106.py` 57→64: `AlertMaskingRound2Tests` 7건) → 전체 **591 passed, 6 subtests passed**, `unittest discover` 591 OK, `tests.test_security` 2/2 OK. 원시 로그 `work/ai-1-ops2106-pytest.txt`, `work/ai-1-ops2106-unittest.txt`, `work/ai-1-ops2106-secret.txt`.
+  - 미검증/유지: 실발송·즉시 알림 수신 0(`live_verified=false`), 실제 Windows/시트 쿼터 미검증, `STOP=TRUE`·`main` 미변경 유지.
+
 ## 0.7.7
 - B·E 보강(원직님 승인 B/E — `PKL3-RP-044` P2 5건 + `VOOY1-MSG-GPT-LAB-21-04-SYN` 알림 정책 통일) — 격리 브랜치 `feat/ops-hardening-2106`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건·`main` 미변경.
   - **B. 알림 마스킹 정규화**(`lab/alert_events.py`): 마스킹 전 **NFKC→NFC** 정규화(전각 `０１０-…`→ASCII, NFD 분해 한글 `비밀번호` 재결합)와 제어문자 `Cc`(`\n`·`\t`·`\r` 포함) 단일 공백 접기·연속 공백 축약을 적용해 `010-\n1234-5678` 우회를 닫았다(`AMN-03/06/08`). 전화·주민번호 정규식이 공백 둘레 하이픈·점·슬래시·유니코드 대시·전각하이픈 구분자 열을 허용(`AMN-15`)하고, `%XX` 퍼센트 인코딩 토큰은 디코딩 후 재마스킹한다(`AMN-22`, 표준 라이브러리만·네트워크 import 0). 선두 `0` 없는 `1[016789]` 모바일은 구분자가 있을 때만 매칭해 `alr-1051442186…` 같은 16진 `event_id` 과마스킹을 막았다. `validate_alert_event`는 중첩 dict/list 포함 모든 문자열과 직렬화 JSON을 원문/JSON 언이스케이프(`\uXXXX`·`\n`·`\t`·`\\`)/퍼센트 디코딩 변형으로 검사한다.
