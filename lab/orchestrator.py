@@ -65,6 +65,8 @@ except ImportError:  # pragma: no cover - POSIX
 from worker import autostart as _autostart
 from worker import backup as _backup
 
+from . import alert_events as _alert_events
+from . import stop_state as _stop_state
 from .budget_state import (
     BUDGET_COUNTER_FIELDS,
     BUDGET_DATE_RE,
@@ -78,6 +80,7 @@ from .budget_state import (
     read_high_water as _read_high_water_payload,
     restore_candidate_reason,
     validate_budget_state,
+    witness_regressions as _witness_regressions,
 )
 from .queue_server import (
     ALLOWED_RESULT_STATUSES,
@@ -89,7 +92,7 @@ from .queue_server import (
     WORKER_ID_RE,
 )
 
-ORCHESTRATOR_VERSION = "0.7.5"
+ORCHESTRATOR_VERSION = "0.7.6"
 KST = timezone(timedelta(hours=9))
 DEFAULT_WORKER_ID = "pickle-1"
 DEFAULT_AGENT_ID = "pickle-1"
@@ -431,6 +434,7 @@ class BudgetGuard:
         max_cost_krw: float = 0.0,
         clock: Callable[[], float] | None = None,
         backup_dir: str | os.PathLike | None = None,
+        alert_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if isinstance(daily_call_limit, bool) or int(daily_call_limit) < 0:
             raise ValueError("daily_call_limit must be a non-negative integer")
@@ -442,6 +446,13 @@ class BudgetGuard:
         self.max_cost_krw = 0.0
         self.backup_dir = Path(backup_dir) if backup_dir is not None else None
         self.state_key = self.path.name
+        # PKL1-RP-OPS-001: alerts are built as synthetic events (not sent) and
+        # handed to an optional sink (the Orchestrator logs them into the outbox).
+        self.alert_sink = alert_sink
+        self.alerts: list[dict[str, Any]] = []
+        self._alert_seen: set[str] = set()
+        self._regression_seen: set[str] = set()
+        self._monotonic_pending = False
         # Monotonic witness (PKL1-RP-P0-02): written next to the counter so a stale
         # snapshot cannot roll today's call count backwards.
         self.high_water_path = self.path.with_name(_high_water_name(self.path))
@@ -462,6 +473,38 @@ class BudgetGuard:
 
     def _today(self, now: float) -> str:
         return datetime.fromtimestamp(float(now), timezone.utc).strftime("%Y-%m-%d")
+
+    def _emit_alert(self, code: str, summary: str, **kwargs: Any) -> None:
+        """Build one synthetic alert event (never sent) and hand it to the sink.
+
+        PKL1-RP-OPS-001: corruption / regression / unwritable witness detection
+        produces a standard ``lab.alert_events`` record.  Alerting must never
+        break the guard path itself, so any failure is only recorded.
+        """
+        try:
+            event = _alert_events.build_alert_event(
+                code,
+                now=self.clock(),
+                summary=summary,
+                source="lab.orchestrator.BudgetGuard",
+                **kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 - alerting must never break the guard
+            self.recovery["alert_error"] = type(exc).__name__ + ": " + str(exc)[:120]
+            return
+        if event["event_id"] in self._alert_seen:
+            return
+        self._alert_seen.add(event["event_id"])
+        if len(self.alerts) >= 50:
+            self.alerts = self.alerts[-49:]
+        self.alerts.append(event)
+        self.recovery["alert_events"] = [item["code"] for item in self.alerts[-5:]]
+        sink = self.alert_sink
+        if sink is not None:
+            try:
+                sink(event)
+            except Exception as exc:  # noqa: BLE001
+                self.recovery["alert_error"] = "sink: " + type(exc).__name__
 
     def _blank(self, date: str) -> dict[str, Any]:
         return {
@@ -523,28 +566,92 @@ class BudgetGuard:
         return _read_high_water_payload(self.high_water_path, today=self._today(self.clock()))
 
     def _advance_high_water(self) -> None:
-        """Record the highest ``total_calls`` seen for the current counter day."""
+        """Record the highest usage counters seen for the current counter day.
+
+        PKL1-RP-OPS-001: every counter is witnessed (total_calls, blocked_calls,
+        paid_api_blocked and the per-agent breakdown).  A witness write failure is
+        fail-closed: a counter that advanced while the witness lagged behind could
+        later be rolled back below the real usage.
+        """
+        if self._fail_closed:
+            return
         date = self._state.get("date")
-        total = int(self._state.get("total_calls") or 0)
-        status, hw, _why = self._read_high_water()
-        if status == "ok" and hw is not None and hw["date"] == date:
-            total = max(total, int(hw["total_calls"]))
-        payload = {
-            "schema": 1,
+        payload: dict[str, Any] = {
+            "schema": 2,
             "date": date,
-            "total_calls": total,
+            "total_calls": int(self._state.get("total_calls") or 0),
+            "blocked_calls": int(self._state.get("blocked_calls") or 0),
+            "paid_api_blocked": int(self._state.get("paid_api_blocked") or 0),
+            "calls_by_agent": {
+                str(k): int(v) for k, v in (self._state.get("calls_by_agent") or {}).items()
+            },
             "updated_at": _iso(self.clock()),
         }
+        status, hw, _why = self._read_high_water()
+        if status == "ok" and hw is not None and hw["date"] == date:
+            payload["total_calls"] = max(payload["total_calls"], int(hw["total_calls"]))
+            payload["blocked_calls"] = max(payload["blocked_calls"], int(hw.get("blocked_calls") or 0))
+            payload["paid_api_blocked"] = max(payload["paid_api_blocked"], int(hw.get("paid_api_blocked") or 0))
+            merged_agents = dict(hw.get("calls_by_agent") or {})
+            for agent, value in payload["calls_by_agent"].items():
+                merged_agents[agent] = max(int(value), int(merged_agents.get(agent) or 0))
+            payload["calls_by_agent"] = merged_agents
         try:
             _atomic_json(self.high_water_path, payload)
         except OSError as exc:
-            # Protect the live counter over the witness: never crash the guard here.
             self.recovery["high_water"] = "write_failed: " + type(exc).__name__
+            self.recovery.update(
+                {
+                    "status": "state_unwritable",
+                    "reason": "high-water witness write failed: " + str(exc)[:160],
+                    "fail_closed_at": _iso(self.clock()),
+                }
+            )
+            self._emit_alert(
+                "BUDGET_STATE_UNWRITABLE",
+                "high-water witness write failed: " + type(exc).__name__,
+                scope="usage ledger high-water witness",
+            )
+            raise BudgetError(
+                "BUDGET_STATE_UNWRITABLE",
+                "예산 고수위 증인을 저장하지 못했습니다 (사용량 감소 방지 불가, fail-closed): " + str(exc)[:160],
+            )
+        self.recovery["high_water"] = {
+            "date": date,
+            "total_calls": payload["total_calls"],
+            "blocked_calls": payload["blocked_calls"],
+            "paid_api_blocked": payload["paid_api_blocked"],
+            "calls_by_agent": dict(payload["calls_by_agent"]),
+            "path": str(self.high_water_path),
+        }
+
+    def _record_regression(
+        self, regressions: list[dict[str, Any]], changed_fields: dict[str, dict[str, int]]
+    ) -> None:
+        """Record a usage regression once and raise a synthetic alert event."""
+        signature = json.dumps(regressions, sort_keys=True, ensure_ascii=False) + "|" + self._today(self.clock())
+        if signature in self._regression_seen:
             return
-        self.recovery["high_water"] = {"date": date, "total_calls": total, "path": str(self.high_water_path)}
+        self._regression_seen.add(signature)
+        first = regressions[0] if regressions else {"field": "total_calls", "candidate": 0, "recorded": 0}
+        summary = "usage regression: %s %s < recorded %s" % (
+            first.get("field"), first.get("candidate"), first.get("recorded")
+        )
+        self._emit_alert(
+            "LEDGER_REGRESSION",
+            summary,
+            scope="usage ledger (high-water witness)",
+            auto_action_result="clamped to recorded value (monotonic non-decreasing)",
+        )
 
     def _apply_high_water(self, merged: dict[str, Any]) -> dict[str, Any]:
-        """Clamp a restored counter up to the witness so it cannot decrease."""
+        """Clamp a restored counter up to the witness so no usage can decrease.
+
+        PKL1-RP-OPS-001: clamps every witnessed counter (total_calls,
+        blocked_calls, paid_api_blocked, calls_by_agent), records the regression
+        in ``recovery['monotonic']``, raises a synthetic alert event, and marks
+        the clamp for persistence at the next locked write (``_roll``).
+        """
         status, hw, _why = self._read_high_water()
         if status != "ok" or hw is None:
             return merged
@@ -555,20 +662,54 @@ class BudgetGuard:
         }
         if merged.get("date") != hw["date"]:
             return merged
-        if int(merged.get("total_calls") or 0) >= int(hw["total_calls"]):
-            return merged
-        before = int(merged.get("total_calls") or 0)
-        merged["total_calls"] = int(hw["total_calls"])
-        self.recovery["high_water_clamped"] = {
-            "from": before,
-            "to": int(hw["total_calls"]),
-            "date": hw["date"],
-            "source": "high_water_witness",
-        }
+        regressions = _witness_regressions(merged, hw)
+        changed_fields: dict[str, dict[str, int]] = {}
+        if int(merged.get("total_calls") or 0) < int(hw["total_calls"]):
+            before = int(merged.get("total_calls") or 0)
+            merged["total_calls"] = int(hw["total_calls"])
+            self.recovery["high_water_clamped"] = {
+                "from": before,
+                "to": int(hw["total_calls"]),
+                "date": hw["date"],
+                "source": "high_water_witness",
+            }
+            changed_fields["total_calls"] = {"from": before, "to": int(hw["total_calls"])}
+            self._monotonic_pending = True
+        for field in ("blocked_calls", "paid_api_blocked"):
+            before = int(merged.get(field) or 0)
+            recorded = int(hw.get(field) or 0)
+            if before < recorded:
+                merged[field] = recorded
+                changed_fields[field] = {"from": before, "to": recorded}
+                self._monotonic_pending = True
+        agents = dict(merged.get("calls_by_agent") or {})
+        for agent, recorded in (hw.get("calls_by_agent") or {}).items():
+            before = int(agents.get(agent) or 0)
+            if before < int(recorded):
+                agents[agent] = int(recorded)
+                changed_fields["calls_by_agent[" + str(agent) + "]"] = {"from": before, "to": int(recorded)}
+                self._monotonic_pending = True
+        merged["calls_by_agent"] = agents
+        if changed_fields or regressions:
+            self.recovery["high_water_clamped_fields"] = changed_fields
+            self.recovery["monotonic"] = {
+                "status": "clamped" if changed_fields else "regression_detected",
+                "regressions": regressions,
+                "fields": changed_fields,
+                "source": "high_water_witness",
+            }
+            if regressions:
+                self._record_regression(regressions, changed_fields)
         return merged
 
     def _restore_candidate_reason(self, payload: Any) -> str | None:
-        """Reject a backup candidate that is invalid *or* would roll the counter back."""
+        """Reject a backup candidate that is invalid *or* would roll the counter back.
+
+        A same-day candidate below the witness is accepted here on purpose so the
+        guard can clamp it up and persist the clamped value (``_apply_high_water``
+        + ``_roll``); the whole-snapshot restore in ``worker/backup.py`` refuses
+        such a candidate outright (``require_no_decrease=True``).
+        """
         status, hw, why = self._read_high_water()
         return restore_candidate_reason(
             payload,
@@ -576,6 +717,7 @@ class BudgetGuard:
             witness_status=status,
             witness=hw,
             witness_reason=str(why or ""),
+            require_no_decrease=False,
         )
 
     def _recover_from_backup(self, reason: str) -> dict[str, Any] | None:
@@ -627,10 +769,28 @@ class BudgetGuard:
                 "fail_closed_at": _iso(self.clock()),
             }
         )
+        self._emit_alert("BUDGET_STATE_CORRUPT", reason or "budget state corrupt", scope="usage ledger (orchestrator_budget.json)")
         return self._blank(self._today(self.clock()))
 
     def _load(self) -> dict[str, Any]:
-        return self._reload()
+        # PKL1-RP-OPS-001: the load/repair path runs under the counter lock too,
+        # because a clamped counter is persisted immediately (never leave a lower
+        # usage count on disk, never clobber a concurrent increment).
+        with self.lock:
+            return self._reload()
+
+    def _finish_reload(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Persist a monotonic clamp immediately, under the counter lock."""
+        if self._monotonic_pending and not self._fail_closed:
+            self._state = state
+            self._monotonic_pending = False
+            try:
+                self._save()
+            except BudgetError as exc:
+                return self._fail_closed_state(
+                    "could not persist clamped usage counter (fail-closed): " + str(exc)[:160] + " (" + exc.code + ")"
+                )
+        return state
 
     def _reload(self) -> dict[str, Any]:
         """Read the counter from disk into a fresh in-memory state.
@@ -651,7 +811,7 @@ class BudgetGuard:
                 return self._fail_closed_state(
                     "high-water witness unreadable while the counter is missing: " + str(hw_reason or "")
                 )
-            return self._apply_high_water(base)
+            return self._finish_reload(self._apply_high_water(base))
         if status == "corrupt":
             restored = self._recover_from_backup(reason or "unreadable budget state")
             if restored is None:
@@ -675,11 +835,12 @@ class BudgetGuard:
             # N2 (PKL1-RP-P0-04): a previous day's counter is rolled over *and*
             # clamped to today's witness here, so the first read after a rollover
             # never reports a full daily cap while the witness records calls today.
-            # The write is deferred to ``_roll`` (construction stays read-only).
+            # The write is deferred to ``_roll`` (construction stays read-only for
+            # a plain rollover).
             rolled = self._rollover_state(today)
             self._rolled_over = True
             return rolled
-        return self._apply_high_water(merged)
+        return self._finish_reload(self._apply_high_water(merged))
 
     def _rollover_state(self, today: str) -> dict[str, Any]:
         """Blank counter for ``today``, clamped up to the same day's witness."""
@@ -711,6 +872,7 @@ class BudgetGuard:
                     "fail_closed_at": _iso(self.clock()),
                 }
             )
+            self._emit_alert("BUDGET_STATE_UNWRITABLE", "counter write failed: " + type(exc).__name__, scope="usage ledger (orchestrator_budget.json)")
             raise BudgetError(
                 "BUDGET_STATE_UNWRITABLE",
                 "예산 카운터를 저장하지 못했습니다 (상한 확인 불가, fail-closed): " + str(exc)[:160],
@@ -725,12 +887,13 @@ class BudgetGuard:
             # N2: the rollover keeps today's witness count instead of starting at 0.
             self._state = self._rollover_state(today)
             self._rolled_over = False
+            self._monotonic_pending = False
             self._save()
-        elif self._rolled_over:
-            # ``_reload`` rolled the in-memory counter to today; persist it (and the
-            # witness) now that a write is safe, instead of leaving a stale file
-            # behind that a lost witness could turn into a fresh cap.
+        elif self._rolled_over or self._monotonic_pending:
+            # ``_reload`` rolled/clamped the in-memory counter; persist it now that
+            # a write is safe (locked), instead of leaving a lower file on disk.
             self._rolled_over = False
+            self._monotonic_pending = False
             self._save()
 
     def check(self, *, cost_krw: Any = 0, agent_id: str = "", now: float | None = None) -> dict[str, Any]:
@@ -1886,6 +2049,22 @@ class Orchestrator:
         self.stop_dir = Path(stop_dir) if stop_dir is not None else None
 
         # Directly reused state modules
+        # PKL1-RP-OPS-001: standard alert events (synthetic, never sent) feed an
+        # in-memory outbox so dedup/ACK/retry/폭주 제한 can be verified offline.
+        self.log_path = self.state_dir / "logs" / "orchestrator.jsonl"
+        self.handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+        self.stats: dict[str, Any] = {
+            "ticks": 0,
+            "leased": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "circuit_open": 0,
+            "last_poll_at": None,
+            "last_outcome": None,
+        }
+        self._last_snapshot: dict[str, Any] | None = None
+        self.alerts: list[dict[str, Any]] = []
+        self.alert_outbox = _alert_events.AlertOutbox(clock=self.clock)
         self.store = self._make_store()
         self.interval = AdaptiveInterval(float(base_interval), max_seconds=float(max_interval))
         self.daily_call_limit = int(daily_call_limit)
@@ -1901,18 +2080,6 @@ class Orchestrator:
         )
         self.state_adapter = MiniAppStateAdapter(self.state_dir / MiniAppStateAdapter.FILE_NAME)
         self.scheduler = LightweightScheduler(clock=self.clock)
-        self.log_path = self.state_dir / "logs" / "orchestrator.jsonl"
-        self.handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-        self.stats: dict[str, Any] = {
-            "ticks": 0,
-            "leased": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "circuit_open": 0,
-            "last_poll_at": None,
-            "last_outcome": None,
-        }
-        self._last_snapshot: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
     def _make_store(self) -> QueueStore:
@@ -1931,7 +2098,47 @@ class Orchestrator:
             max_cost_krw=0.0,
             clock=self.clock,
             backup_dir=self.state_dir / BACKUP_DIR_NAME,
+            alert_sink=self._handle_alert,
         )
+
+    def _handle_alert(self, event: dict[str, Any]) -> None:
+        """Record a synthetic alert event via the outbox and the local JSONL log.
+
+        Nothing is sent: ``delivery.sent`` stays False.  The outbox applies
+        dedup / night / hourly-cap (overflow → ALERT_DIGEST) / daily-cap
+        suppression and keeps ACK/retry bookkeeping.
+        """
+        decision = self.alert_outbox.submit(event, now=self.clock())
+        if len(self.alerts) >= 100:
+            self.alerts = self.alerts[-99:]
+        self.alerts.append(event)
+        self._log(
+            "alert_event",
+            code=event.get("code"),
+            severity=event.get("severity"),
+            decision=decision.get("decision"),
+            dedupe_key=event.get("dedupe_key"),
+            user_action_required=event.get("user_action_required"),
+            sent=False,
+        )
+        if decision.get("decision") == "SUPPRESSED_HOURLY_CAP":
+            # P1 flood cap: the overflow is bundled into one hourly ALERT_DIGEST
+            # summary (synthetic, never sent); record it in the local log too.
+            self._log(
+                "alert_digest",
+                hour_bucket=decision.get("hour_bucket_kst"),
+                digest_event_id=decision.get("digest_event_id"),
+                digest_count=decision.get("digest_count"),
+                digest_created=decision.get("digest_created"),
+                sent=False,
+            )
+        return decision
+
+    def alert_snapshot(self) -> dict[str, Any]:
+        """Read-only summary of the synthetic alert outbox (sent is always 0)."""
+        snap = self.alert_outbox.snapshot()
+        snap["last_codes"] = [str(item.get("code")) for item in self.alerts[-5:]]
+        return snap
 
     # ------------------------------------------------------------------
     def is_stopped(self) -> bool:
@@ -1941,10 +2148,10 @@ class Orchestrator:
             # itself or every next tick would try again.
             return True
         if self.store.stop_requested():
+            # PKL1-RP-OPS-001: covers <state_dir>/STOP, its temp-dir fallback and
+            # stat/permission errors (fail-closed); survives a restart.
             return True
-        if _autostart.stop_present(self.state_dir):
-            return True
-        if self.stop_dir is not None and _autostart.stop_present(self.stop_dir):
+        if self.stop_dir is not None and _stop_state.stop_present(self.stop_dir, fallback_key=self.state_dir):
             return True
         return False
 
@@ -2207,13 +2414,31 @@ class Orchestrator:
 
     def _stop_outcome(self, action: str, code: str, reason: str, **extra: Any) -> dict[str, Any]:
         """Write ``STOP`` (with a temp-dir fallback) and report a fail-closed halt."""
-        stops = _backup.write_stop_files(self.state_dir, reason)
+        stops = _backup.write_stop_files(self.state_dir, reason, worker_dir=self.stop_dir)
         self.stats["last_outcome"] = action
         self.stats["stop_requested"] = True
         self.stats["stop_reason"] = reason[:200]
         self.stats["stop_files"] = list(stops)
         fallback = [path for path in stops if Path(path).name.startswith(_backup.STOP_FALLBACK_PREFIX)]
         self._log(action, code=code, stop_files=len(stops), stop_fallback=bool(fallback))
+        # PKL1-RP-OPS-001: a halt is also a standard alert event (synthetic, not sent).
+        alert_code = {
+            "STATE_UNWRITABLE": "STATE_UNWRITABLE",
+            "BUDGET_STATE_CORRUPT": "BUDGET_STATE_CORRUPT",
+            "BUDGET_STATE_UNWRITABLE": "BUDGET_STATE_UNWRITABLE",
+            "BUDGET_STATE_LOCKED": "BUDGET_STATE_LOCKED",
+        }.get(str(code), "CIRCUIT_OPEN" if action == "circuit_open" else "STOP_ACTIVE")
+        try:
+            event = _alert_events.build_alert_event(
+                alert_code,
+                now=self.clock(),
+                summary=reason,
+                scope="orchestrator state_dir",
+                source="lab.orchestrator.Orchestrator",
+            )
+            self._handle_alert(event)
+        except Exception as exc:  # noqa: BLE001 - alerting must never break the STOP path
+            self.stats["alert_error"] = type(exc).__name__ + ": " + str(exc)[:120]
         outcome = {
             "ok": False,
             "action": action,
@@ -2500,6 +2725,18 @@ class Orchestrator:
             self.stats["circuit_open"] = int(self.stats["circuit_open"]) + 1
             self.store.set_stop(True, "orchestrator circuit open: repeated task failures")
             self._log("circuit_open", failures_in_window=len(history), circuit_limit=self.circuit_max_restarts)
+            # PKL1-RP-OPS-001: opening the circuit is a STOP event -> alert record.
+            try:
+                event = _alert_events.build_alert_event(
+                    "CIRCUIT_OPEN",
+                    now=now,
+                    summary=f"repeated task failures: {len(history)} in window",
+                    scope="orchestrator task loop",
+                    source="lab.orchestrator.Orchestrator",
+                )
+                self._handle_alert(event)
+            except Exception as exc:  # noqa: BLE001 - alerting must never break the STOP path
+                self.stats["alert_error"] = type(exc).__name__ + ": " + str(exc)[:120]
             return {
                 "ok": False,
                 "action": "circuit_open",

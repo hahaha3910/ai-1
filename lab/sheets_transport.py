@@ -282,14 +282,17 @@ class QuotaResilienceMetrics:
             "batch_calls": 0,
             "single_range_calls": 0,
             "singleflight_merged": 0,
+            "coalesced_reads": 0,
             "auth_live_reads": 0,
             "claim_live_reads": 0,
             "cache_bypassed_reads": 0,
             "retry_events": 0,
             "rate_limit_429": 0,
+            "rate_limit_429_retries": 0,
             "retry_wait_seconds": 0.0,
             "writes_enqueued": 0,
             "writes_deduplicated": 0,
+            "dedup_skipped_writes": 0,
             "writes_rejected": 0,
             "writes_flushed": 0,
             "writes_failed": 0,
@@ -330,7 +333,11 @@ class QuotaResilienceMetrics:
         self._add("single_range_calls", count)
 
     def record_singleflight_merge(self, count: int = 1) -> None:
-        self._add("singleflight_merged", count)
+        # PKL1-RP-OPS-001: coalesced_reads is the explicit monitoring alias
+        # (same event as singleflight_merged).
+        with self._lock:
+            self.counters["singleflight_merged"] += int(count)
+            self.counters["coalesced_reads"] += int(count)
 
     def record_bypass(self, purpose: ReadPurpose, ranges: int) -> None:
         self._add("cache_bypassed_reads")
@@ -348,12 +355,16 @@ class QuotaResilienceMetrics:
             self.counters["retry_wait_seconds"] += float(delay)
             if rate_limited:
                 self.counters["rate_limit_429"] += 1
+                self.counters["rate_limit_429_retries"] += 1
 
     def record_write_enqueued(self) -> None:
         self._add("writes_enqueued")
 
     def record_write_duplicate(self) -> None:
-        self._add("writes_deduplicated")
+        # PKL1-RP-OPS-001: dedup_skipped_writes = writes skipped by a seen dedup_key.
+        with self._lock:
+            self.counters["writes_deduplicated"] += 1
+            self.counters["dedup_skipped_writes"] += 1
 
     def record_write_rejected(self) -> None:
         self._add("writes_rejected")
@@ -402,6 +413,10 @@ class QuotaResilienceMetrics:
         hit_rate = self.cache_hit_rate()
         return {
             "schema": self.SCHEMA,
+            # PKL1-RP-OPS-001: flat monitoring aliases requested by the ops brief.
+            "coalesced_reads": int(counters["coalesced_reads"]),
+            "429_retries": int(counters["rate_limit_429_retries"]),
+            "dedup_skipped_writes": int(counters["dedup_skipped_writes"]),
             "observed_at_unix": round(self.clock(), 3),
             "uptime_seconds": round(self.clock() - self.started_at, 3),
             "reads": {
@@ -414,6 +429,7 @@ class QuotaResilienceMetrics:
                 "batch_calls": int(counters["batch_calls"]),
                 "single_range_calls": int(counters["single_range_calls"]),
                 "singleflight_merged": int(counters["singleflight_merged"]),
+                "coalesced_reads": int(counters["coalesced_reads"]),
                 "degraded_events": int(counters["degraded_events"]),
             },
             "authority": {
@@ -426,11 +442,14 @@ class QuotaResilienceMetrics:
             "retry": {
                 "events": int(counters["retry_events"]),
                 "rate_limit_429": int(counters["rate_limit_429"]),
+                "rate_limit_429_retries": int(counters["rate_limit_429_retries"]),
+                "retries_429": int(counters["rate_limit_429_retries"]),
                 "wait_seconds": round(counters["retry_wait_seconds"], 3),
             },
             "writes": {
                 "enqueued": int(counters["writes_enqueued"]),
                 "deduplicated": int(counters["writes_deduplicated"]),
+                "dedup_skipped": int(counters["dedup_skipped_writes"]),
                 "rejected": int(counters["writes_rejected"]),
                 "flushed": int(flushed),
                 "failed": int(counters["writes_failed"]),
@@ -538,6 +557,7 @@ class BatchReader:
         max_size: int = 512,
         max_ranges_per_batch: int = 10,
         single_flight_timeout: float = 30.0,
+        retry_policy: RetryPolicy | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if backend is None:
@@ -548,6 +568,10 @@ class BatchReader:
         self.metrics = metrics or QuotaResilienceMetrics(clock=self.clock)
         self.cache = cache or TTLCache(ttl_seconds=ttl_seconds, max_size=max_size, clock=self.clock)
         self.singleflight = singleflight or SingleFlight(clock=self.clock)
+        # PKL1-RP-OPS-001: read calls are retried on 429 by the same RetryPolicy
+        # the write queue uses (Retry-After first, exponential backoff otherwise).
+        # Left as None for direct BatchReader callers that do not opt in.
+        self.retry_policy = retry_policy
         self.max_ranges_per_batch = max(1, int(max_ranges_per_batch))
         self.single_flight_timeout = float(single_flight_timeout)
         batch_get = getattr(backend, "batch_get_values", None)
@@ -680,6 +704,12 @@ class BatchReader:
         self.metrics.record_degraded(f"{purpose.value}_bypass")
         return self._fetch_group(ranges, result)
 
+    def _invoke_read(self, call: Callable[[], Any], *, operation: str) -> Any:
+        """Run one backend read attempt through the retry policy when configured."""
+        if self.retry_policy is None:
+            return call()
+        return self.retry_policy.run(call, operation=operation)
+
     def _fetch_group(
         self, ranges: list[str], result: BatchReadResult
     ) -> dict[str, list[list[str]]]:
@@ -688,15 +718,24 @@ class BatchReader:
             result.degraded_reasons.append("backend_without_batch_get")
         for chunk in _chunks(ranges, self.max_ranges_per_batch):
             if self._batch_get is not None:
-                raw = self._batch_get(chunk)
-                result.batch_calls += 1
-                self.metrics.record_batch_call()
+                def batch_call(chunk: list[str] = chunk) -> Any:
+                    # Each attempt is counted honestly (a 429 retry is another call).
+                    result.batch_calls += 1
+                    self.metrics.record_batch_call()
+                    return self._batch_get(chunk)
+
+                raw = self._invoke_read(batch_call, operation="batch_get")
                 fetched.update(self._coerce_batch(chunk, raw))
             else:
                 for range_ in chunk:
-                    fetched[range_] = self._coerce_rows(self.backend.get_values(range_), range_)
-                    result.single_calls += 1
-                    self.metrics.record_single_range_call()
+                    def single_call(range_: str = range_) -> Any:
+                        result.single_calls += 1
+                        self.metrics.record_single_range_call()
+                        return self.backend.get_values(range_)
+
+                    fetched[range_] = self._coerce_rows(
+                        self._invoke_read(single_call, operation="get_values"), range_
+                    )
         result.live_ranges += len(fetched)
         self.metrics.record_live_ranges(len(fetched))
         return fetched
@@ -1455,6 +1494,7 @@ class SheetsTransport:
             policy=self.policy,
             max_ranges_per_batch=max_ranges_per_batch,
             single_flight_timeout=single_flight_timeout,
+            retry_policy=self.retry,
             clock=self.clock,
         )
         self.delta = DeltaSyncTracker()

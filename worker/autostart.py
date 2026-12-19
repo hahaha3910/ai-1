@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from lab import stop_state as _stop_state
+
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 DEFAULT_TASK_NAME = "AiLabWorker"
 DEFAULT_INTERVAL_MINUTES = 5
@@ -214,7 +216,13 @@ def _pid_alive(pid: int) -> bool:
 
 
 def stop_present(work_dir: str | os.PathLike) -> bool:
-    return (Path(work_dir) / STOP_FILENAME).exists()
+    """Fail-closed STOP check: ``<work_dir>/STOP`` or its temp-dir fallback.
+
+    PKL1-RP-OPS-001: the fallback marker written when the state dir was
+    read-only is honoured after a restart, a damaged/odd STOP entry still
+    counts, and a stat error other than “not found” is treated as STOP.
+    """
+    return _stop_state.stop_present(work_dir)
 
 
 def acquire_lock(
@@ -587,20 +595,29 @@ def status_report(
             lock["alive"] = bool(pid) and pid_alive(pid)
             lock["age_seconds"] = round(epoch - started, 1) if started else None
     stop = stop_present(folder)
+    stop_detail = _stop_state.stop_status(folder)
     stop_reason = ""
     if stop:
-        try:
-            raw = json.loads((folder / STOP_FILENAME).read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                stop_reason = str(raw.get("reason") or "")
-        except (OSError, json.JSONDecodeError):
-            stop_reason = ""
+        stop_reason = str(stop_detail.get("detail") or "")
+        if not stop_reason:
+            try:
+                raw = json.loads((folder / STOP_FILENAME).read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    stop_reason = str(raw.get("reason") or "")
+            except (OSError, json.JSONDecodeError):
+                stop_reason = ""
     recent = recent_restarts(folder, now=epoch, window_seconds=window_seconds)
     return {
         "ok": True,
         "work_dir": str(folder),
         "stop_present": stop,
         "stop_reason": mask_text(stop_reason),
+        "stop_detail": {
+            "present": bool(stop_detail.get("present")),
+            "fallback_present": bool(stop_detail.get("fallback_present")),
+            "unreadable": bool(stop_detail.get("unreadable")),
+            "reason": str(stop_detail.get("reason") or ""),
+        },
         "lock": lock,
         "restarts_in_window": len(recent),
         "restart_limit": int(max_restarts),
