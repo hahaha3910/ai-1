@@ -49,7 +49,7 @@ def run(out_dir: Path) -> dict[str, Any]:
     try:
         from playwright.sync_api import sync_playwright
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "blocked": f"playwright import 실패: {exc}"}
+        return {"schema": "studio-mvp-01-e2e/1", "syntheticOnly": True, "ok": False, "blocked": f"playwright import 실패: {exc}"}
 
     checks: list[dict[str, Any]] = []
     requests_seen: list[str] = []
@@ -63,13 +63,13 @@ def run(out_dir: Path) -> dict[str, Any]:
 
     httpd, port = start_server(PROJECT_ROOT)
     base = f"http://127.0.0.1:{port}"
-    result: dict[str, Any] = {"base_url": base}
+    result: dict[str, Any] = {"schema": "studio-mvp-01-e2e/1", "syntheticOnly": True, "base_url": base}
     try:
         with sync_playwright() as p:
             try:
                 browser = p.chromium.launch(headless=True)
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "blocked": f"chromium launch 실패: {str(exc)[:300]}"}
+                return {"schema": "studio-mvp-01-e2e/1", "syntheticOnly": True, "ok": False, "blocked": f"chromium launch 실패: {str(exc)[:300]}"}
             try:
                 ctx = browser.new_context(viewport={"width": 1280, "height": 900}, accept_downloads=True)
                 page = ctx.new_page()
@@ -83,6 +83,8 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("load_stepper_9", page.locator("#stepper button").count() == 9,
                       f"count={page.locator('#stepper button').count()}")
                 check("load_title", "STUDIO-MVP-01" in page.title(), page.title())
+                file_input_label = page.get_attribute("#file-import", "aria-label")
+                check("a11y_file_input_aria_label", bool(file_input_label) and "JSON" in file_input_label, str(file_input_label))
                 check("empty_state_evidence", page.locator("#s1-evidence-empty").is_visible())
                 # 다음 버튼 → 오류 표시 (빈 상태 오류 처리)
                 page.click("#panel-step1 [data-next]")
@@ -238,7 +240,12 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("export_json_record", record.get("status") == "APPROVED" and record.get("approved") is True
                       and record.get("costKrw") == 0 and record.get("loop", {}).get("roundsRun") == 3,
                       f"status={record.get('status')} approved={record.get('approved')} cost={record.get('costKrw')}")
+                src_md_text = record.get("sourceMd")
+                check("export_json_record_source_md", isinstance(src_md_text, str) and len(src_md_text) > 100
+                      and "# " in src_md_text and record.get("sourceMdRef", {}).get("chars") == len(src_md_text),
+                      f"sourceMdChars={len(src_md_text or '')}")
                 # 요약/원본 내보내기
+                source_md_path = None
                 for btn, fname in (("#s9-download-summary-md", "summary-md"), ("#s9-download-summary-html", "summary-html"),
                                    ("#s9-download-source-md", "source-md")):
                     with page.expect_download(timeout=10000) as d3:
@@ -246,7 +253,13 @@ def run(out_dir: Path) -> dict[str, Any]:
                     d3v = d3.value
                     p3 = out_dir / (fname + "-" + d3v.suggested_filename)
                     d3v.save_as(str(p3))
+                    if fname == "source-md":
+                        source_md_path = p3
                     check("export_" + fname, p3.exists() and p3.stat().st_size > 200, d3v.suggested_filename)
+                check("export_json_record_source_md_matches_file",
+                      source_md_path is not None and isinstance(src_md_text, str)
+                      and src_md_text == source_md_path.read_text(encoding="utf-8"),
+                      f"sourceMdChars={len(src_md_text or '')}")
 
                 # ---------- J. JSON 불러오기: 새 프로젝트에서 복구 + 잘못된 JSON 거부 ----------
                 page.click("#btn-new")

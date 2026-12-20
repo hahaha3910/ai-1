@@ -1,10 +1,12 @@
 {
+  "schema": "studio-mvp-01-static-checks/1",
+  "syntheticOnly": true,
   "ok": true,
   "findings": [],
   "file_bytes": {
-    "index.html": 20224,
+    "index.html": 20269,
     "assets/styles.css": 8873,
-    "assets/studio_core.js": 62171,
+    "assets/studio_core.js": 62541,
     "assets/studio_app.js": 77598,
     "assets/synthetic_scenarios.js": 15676,
     "assets/studio_data.js": 1738635

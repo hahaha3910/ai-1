@@ -1,6 +1,7 @@
-E2E PASS — 92 passed / 0 failed / requests=12
+E2E PASS — 95 passed / 0 failed / requests=12
 PASS load_stepper_9
 PASS load_title
+PASS a11y_file_input_aria_label
 PASS empty_state_evidence
 PASS empty_step_error
 PASS empty_step_stays
@@ -43,9 +44,11 @@ PASS reload_restores_topic
 PASS reload_restores_approved_badge
 PASS reload_restores_history
 PASS export_json_record
+PASS export_json_record_source_md
 PASS export_summary-md
 PASS export_summary-html
 PASS export_source-md
+PASS export_json_record_source_md_matches_file
 PASS new_project_cleared
 PASS import_restores_project
 PASS import_restores_status

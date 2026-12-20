@@ -27,15 +27,51 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
 REPO_ROOT = PROJECT_ROOT.parents[2] if len(PROJECT_ROOT.parents) > 2 else PROJECT_ROOT
-QUALITY_DIR = PROJECT_ROOT.parent / "quality-loop-poc"
 DEFAULT_OUT = PROJECT_ROOT / "assets" / "studio_data.js"
 
 
+def _quality_dir_candidates() -> list[Path]:
+    """quality-loop-poc 위치 후보(저장소 형제 · 번들 형제 · 상위 디렉터리 탐색)."""
+    cands: list[Path] = [
+        PROJECT_ROOT.parent / "quality-loop-poc",
+        PROJECT_ROOT / "quality-loop-poc",
+        PROJECT_ROOT.parent / "projects" / "ai-rd-lab" / "quality-loop-poc",
+    ]
+    for anc in (PROJECT_ROOT, *PROJECT_ROOT.parents):
+        cands.append(anc / "quality-loop-poc")
+        cands.append(anc / "projects" / "ai-rd-lab" / "quality-loop-poc")
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for c in cands:
+        try:
+            r = c.resolve()
+        except OSError:
+            r = c
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def find_quality_dir() -> Path | None:
+    for cand in _quality_dir_candidates():
+        if (cand / "quality_loop.py").is_file() and (cand / "sample_problems.py").is_file():
+            return cand
+    return None
+
+
+QUALITY_DIR = find_quality_dir() or (PROJECT_ROOT.parent / "quality-loop-poc")
+
+
 def _load_quality_modules():
-    if not (QUALITY_DIR / "sample_problems.py").exists():
-        raise SystemExit(f"QUALITY-02 모듈을 찾을 수 없습니다: {QUALITY_DIR}")
-    if str(QUALITY_DIR) not in sys.path:
-        sys.path.insert(0, str(QUALITY_DIR))
+    qdir = find_quality_dir()
+    if qdir is None:
+        raise SystemExit(
+            "QUALITY-02 모듈을 찾을 수 없습니다. 저장소에서는 projects/ai-rd-lab/quality-loop-poc, "
+            f"번들 단독 해제 환경에서는 project/와 같은 위치의 quality-loop-poc/ 가 필요합니다. 탐색 기준: {PROJECT_ROOT}"
+        )
+    if str(qdir) not in sys.path:
+        sys.path.insert(0, str(qdir))
     import quality_loop  # type: ignore
     import sample_problems  # type: ignore
     return quality_loop, sample_problems

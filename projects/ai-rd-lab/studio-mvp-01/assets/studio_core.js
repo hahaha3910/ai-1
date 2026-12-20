@@ -1238,6 +1238,7 @@
   }
 
   // JSON 기록 — 승인 전에는 approved=false/status 그대로 남아 fail-closed를 드러낸다.
+  // 편집 가능한 원본 Markdown(buildSourceMd)은 sourceMd(원문)와 sourceMdRef(참조 요약)로 함께 기록한다.
   function buildRecord(project) {
     var loop = project.step8.loop;
     var finalArtifact = null;
@@ -1245,6 +1246,7 @@
       var va = project.step8.versionArtifacts || {};
       finalArtifact = va[String(loop.finalVersion)] || null;
     }
+    var sourceMd = buildSourceMd(project);
     return {
       schema: 'studio-mvp-01-record/1',
       exportedAt: nowIso(),
@@ -1270,6 +1272,13 @@
       loop: loop,
       finalVersion: loop ? loop.finalVersion : null,
       finalArtifactRef: finalArtifact ? { key: finalArtifact.key || '', htmlChars: (finalArtifact.html || '').length, mdChars: (finalArtifact.md || '').length } : null,
+      sourceMdRef: {
+        generator: 'buildSourceMd',
+        format: 'text/markdown',
+        chars: sourceMd.length,
+        lines: sourceMd.split('\n').length
+      },
+      sourceMd: sourceMd,
       project: project
     };
   }

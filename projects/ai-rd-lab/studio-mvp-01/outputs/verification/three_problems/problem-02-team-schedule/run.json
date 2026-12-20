@@ -1,4 +1,6 @@
 {
+  "schema": "studio-mvp-01-three-problem-run/1",
+  "syntheticOnly": true,
   "problem": "problem-02-team-schedule",
   "role": "회귀 테스트 1",
   "checks": {
@@ -47,6 +49,7 @@
     "record_status": "APPROVED",
     "record_approved": true,
     "record_cost": 0,
+    "record_source_md_ok": true,
     "record_ok": true,
     "problem_ok": true
   }

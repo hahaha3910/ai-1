@@ -1,4 +1,6 @@
 {
+  "schema": "studio-mvp-01-three-problem-run/1",
+  "syntheticOnly": true,
   "problem": "problem-01-campus-facility-report",
   "role": "최초 완주 예제",
   "checks": {
@@ -47,6 +49,7 @@
     "record_status": "APPROVED",
     "record_approved": true,
     "record_cost": 0,
+    "record_source_md_ok": true,
     "record_ok": true,
     "problem_ok": true
   }

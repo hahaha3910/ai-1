@@ -70,10 +70,12 @@ projects/ai-rd-lab/studio-mvp-01/
 └── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
 ```
 
+> `tools/*.py`는 QUALITY-02 모듈(`quality_loop.py`, `sample_problems.py`)을 직접 import합니다. 이 저장소에서는 형제 디렉터리 `../quality-loop-poc/`(고정 기준 `feat/quality-02-1220@239fd90`), 번들 zip 단독 해제 환경에서는 `project/`와 같은 위치의 `quality-loop-poc/`를 자동으로 찾습니다(`find_quality_dir()` — 저장소 형제·번들 형제·상위 디렉터리 순 탐색). `build_data.py`로 `studio_data.js`를 다시 만들거나 `parity.py`로 픽스처를 갱신할 때도 같은 탐색을 사용합니다.
+
 ## 4. 데이터 백업·복구
 
 - **자동 저장**: 모든 단계 입력·평가·시제품·반복 기록·승인 상태가 브라우저 `localStorage` 키 `studio-mvp-01:v1`에 자동 저장됩니다(외부 전송 없음).
-- **백업**: 상단 **JSON 내보내기**(또는 9단계 버튼) → `studio-mvp-01-record-YYYYMMDD-HHmm.json` 파일로 저장. 기록에는 `status`, `approved`, `loop`(버전별 기록·승인), `project`(전체 입력)가 들어 있습니다.
+- **백업**: 상단 **JSON 내보내기**(또는 9단계 버튼) → `studio-mvp-01-record-YYYYMMDD-HHmm.json` 파일로 저장. 기록에는 `status`, `approved`, `loop`(버전별 기록·승인), `project`(전체 입력)가 들어 있으며, 편집 가능한 원본 Markdown을 그대로 담은 `sourceMd`와 그 참조 요약 `sourceMdRef`(`generator`, `format`, `chars`, `lines`)도 함께 들어 있습니다.
 - **복구**: 상단 **JSON 불러오기**로 내보낸 JSON을 선택 → 그 시점 상태로 복원됩니다. 내보내기 기록(record) JSON과 프로젝트 JSON 모두 인식합니다.
 - **오류 시 동작(fail-closed)**: 깨진 JSON·다른 스키마 JSON·민감값이 든 JSON은 거부되고 **기존 내용이 유지**됩니다. 빈 상태에서는 안내 문구가 표시됩니다.
 - **주의**: 브라우저 방문 기록/사이트 데이터를 지우면 `localStorage` 초안이 사라집니다. 연수 중에는 단계가 바뀔 때마다 또는 하루 마무리 시 JSON으로 백업하세요.
@@ -136,6 +138,17 @@ LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e
 python3 -m unittest tests.test_security -v
 python3 -m unittest discover -s tests
 ```
+
+### 번들 zip 단독 해제 환경에서 바로 실행 (P2-1)
+
+```bash
+unzip studio_mvp_01_bundle.zip -d /tmp/studio-bundle
+cd /tmp/studio-bundle/studio-mvp-01-bundle    # project/ 와 quality-loop-poc/ 가 형제로 있음
+python3 project/tools/studio_check.py --out /tmp/studio-check-out
+python3 -m unittest discover -s project/tests -p "test_*.py" -v
+```
+
+번들에는 고정 기준 `feat/quality-02-1220@239fd90`의 `quality-loop-poc/` 사본이 `project/`와 형제로 동봉되어 있어 `PYTHONPATH` 설정 없이 위 명령이 바로 동작합니다. (저장소 레이아웃에서도 `studio_check.py`가 `../quality-loop-poc`와 상위 디렉터리를 자동 탐색합니다.)
 
 ## 9. 미검증 · 한계 (정직성 표기)
 

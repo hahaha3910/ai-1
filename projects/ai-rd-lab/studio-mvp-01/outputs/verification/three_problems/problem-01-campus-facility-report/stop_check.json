@@ -1,4 +1,6 @@
 {
+  "schema": "studio-mvp-01-stop-check/1",
+  "syntheticOnly": true,
   "stop_ok": true,
   "stopRes": {
     "status": "HALTED_STOP",

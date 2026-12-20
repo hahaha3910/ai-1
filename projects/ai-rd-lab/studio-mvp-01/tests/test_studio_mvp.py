@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -37,6 +38,18 @@ class StaticOfflineBoundaryTests(unittest.TestCase):
             res["script_refs"],
             ["assets/studio_core.js", "assets/studio_data.js", "assets/synthetic_scenarios.js", "assets/studio_app.js"],
         )
+
+    def test_hidden_file_input_has_aria_label(self):
+        html = (PROJECT_ROOT / "index.html").read_text(encoding="utf-8")
+        tag = re.search(r'<input[^>]*id="file-import"[^>]*>', html)
+        self.assertIsNotNone(tag)
+        self.assertIn('aria-label="JSON 백업 파일 불러오기"', tag.group(0))
+
+    def test_quality_dir_is_discoverable(self):
+        qdir = studio_check.find_quality_dir()
+        self.assertIsNotNone(qdir)
+        self.assertTrue((qdir / "quality_loop.py").is_file())
+        self.assertTrue((qdir / "sample_problems.py").is_file())
 
 
 class SyntheticDataIntegrityTests(unittest.TestCase):
@@ -100,6 +113,31 @@ class JsEngineParityTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_record_source_md_and_log_schema_fields(self):
+        tmp = Path(tempfile.mkdtemp(prefix="studio-mvp-test-"))
+        try:
+            js_run = studio_check.synthetic_js_run(tmp)
+            self.assertTrue(js_run.get("ok"), js_run.get("error"))
+            summary = json.loads((tmp / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary.get("schema"))
+            self.assertIs(summary.get("syntheticOnly"), True)
+            for pid in ("problem-01-campus-facility-report", "problem-02-team-schedule", "problem-03-small-business-promo"):
+                d = tmp / pid
+                record = json.loads((d / "record.json").read_text(encoding="utf-8"))
+                source_md = (d / "source.md").read_text(encoding="utf-8")
+                self.assertTrue(record.get("schema"))
+                self.assertIs(record.get("syntheticOnly"), True)
+                self.assertEqual(record.get("sourceMd"), source_md)
+                self.assertEqual(record.get("sourceMdRef", {}).get("generator"), "buildSourceMd")
+                self.assertEqual(record.get("sourceMdRef", {}).get("format"), "text/markdown")
+                self.assertEqual(record.get("sourceMdRef", {}).get("chars"), len(source_md))
+                for fname in ("run.json", "stop_check.json"):
+                    doc = json.loads((d / fname).read_text(encoding="utf-8"))
+                    self.assertTrue(doc.get("schema"), fname)
+                    self.assertIs(doc.get("syntheticOnly"), True, fname)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class HandoffAndDocsTests(unittest.TestCase):
     def test_handoff_template_has_required_sections(self):
@@ -111,6 +149,15 @@ class HandoffAndDocsTests(unittest.TestCase):
         text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         for needle in ("index.html", "localStorage", "JSON", "백업", "복구", "STOP", "BLOCKED"):
             self.assertIn(needle, text)
+
+    def test_committed_verification_json_logs_have_schema_and_synthetic_only(self):
+        vdir = PROJECT_ROOT / "outputs" / "verification"
+        json_files = sorted(p for p in vdir.rglob("*.json"))
+        self.assertTrue(json_files)
+        for p in json_files:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            self.assertTrue(isinstance(doc.get("schema"), str) and doc.get("schema"), str(p))
+            self.assertIs(doc.get("syntheticOnly"), True, str(p))
 
 
 if __name__ == "__main__":

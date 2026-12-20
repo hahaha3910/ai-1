@@ -1,5 +1,6 @@
 {
  "schema": "studio-mvp-01-parity/1",
+ "syntheticOnly": true,
  "scenarios": [
   {
    "name": "early_pass_round1",
@@ -666,7 +667,7 @@
     "approved": true,
     "approver": "사용자(가상)",
     "note": "승인",
-    "decided_at": "2026-12-20T08:34:39.218584+00:00"
+    "decided_at": "2026-12-20T11:34:00.215757+00:00"
    }
   },
   "max_rounds_exhausted": {
@@ -1036,7 +1037,7 @@
     "approved": false,
     "approver": "사용자(가상)",
     "note": "거절",
-    "decided_at": "2026-12-20T08:34:39.220194+00:00"
+    "decided_at": "2026-12-20T11:34:00.222759+00:00"
    }
   }
  }

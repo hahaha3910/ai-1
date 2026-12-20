@@ -23,14 +23,52 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
-QUALITY_DIR = PROJECT_ROOT.parent / "quality-loop-poc"
 ASSETS = PROJECT_ROOT / "assets"
 DEFAULT_OUT = PROJECT_ROOT / "outputs" / "verification"
+
+
+def _quality_dir_candidates() -> list[Path]:
+    """quality-loop-poc 위치 후보.
+
+    저장소 레이아웃(projects/ai-rd-lab/quality-loop-poc)과 번들 단독 해제 레이아웃
+    (project/와 같은 위치의 quality-loop-poc/)을 모두 찾고, 상위 디렉터리도 차례로 살핀다.
+    """
+    cands: list[Path] = [
+        PROJECT_ROOT.parent / "quality-loop-poc",
+        PROJECT_ROOT / "quality-loop-poc",
+        PROJECT_ROOT.parent / "projects" / "ai-rd-lab" / "quality-loop-poc",
+    ]
+    for anc in (PROJECT_ROOT, *PROJECT_ROOT.parents):
+        cands.append(anc / "quality-loop-poc")
+        cands.append(anc / "projects" / "ai-rd-lab" / "quality-loop-poc")
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for c in cands:
+        try:
+            r = c.resolve()
+        except OSError:
+            r = c
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def find_quality_dir() -> Path | None:
+    """QUALITY-02 모듈(quality_loop.py·sample_problems.py)이 있는 디렉터리를 찾는다."""
+    for cand in _quality_dir_candidates():
+        if (cand / "quality_loop.py").is_file() and (cand / "sample_problems.py").is_file():
+            return cand
+    return None
+
+
+QUALITY_DIR = find_quality_dir() or (PROJECT_ROOT.parent / "quality-loop-poc")
 
 FORBIDDEN_NETWORK = [
     ("http_url", re.compile(r"https?://", re.I)),
@@ -56,8 +94,15 @@ SENSITIVE_OUTPUT_PATTERNS = [
 
 
 def _load_quality():
-    if str(QUALITY_DIR) not in sys.path:
-        sys.path.insert(0, str(QUALITY_DIR))
+    qdir = find_quality_dir()
+    if qdir is None:
+        raise SystemExit(
+            "quality-loop-poc를 찾을 수 없습니다. 저장소에서는 projects/ai-rd-lab/quality-loop-poc, "
+            "번들 단독 해제 환경에서는 project/와 같은 위치의 quality-loop-poc/ 가 필요합니다. "
+            f"탐색 기준: {PROJECT_ROOT}"
+        )
+    if str(qdir) not in sys.path:
+        sys.path.insert(0, str(qdir))
     import quality_loop  # type: ignore
     import sample_problems  # type: ignore
     return quality_loop, sample_problems
@@ -107,6 +152,8 @@ def static_checks() -> dict[str, Any]:
     if inline_handler:
         findings.append(f"inline event handler attributes in index.html: {len(inline_handler)}")
     return {
+        "schema": "studio-mvp-01-static-checks/1",
+        "syntheticOnly": True,
         "ok": not findings and csp_ok and local_refs_ok and sandbox_ok,
         "findings": findings,
         "file_bytes": sizes,
@@ -285,12 +332,30 @@ def verify_outputs(out_dir: Path) -> dict[str, Any]:
         if record.get("status") != "APPROVED" or record.get("approved") is not True or record.get("costKrw") != 0:
             errors.append(f"{pid}: record approval/cost mismatch")
             ok = False
+        # P3-2: record JSON의 편집 원본 Markdown 참조 키(sourceMd)가 source.md와 일치하는지 확인
+        source_md_text = (d / "source.md").read_text(encoding="utf-8")
+        src_ref = record.get("sourceMdRef") or {}
+        if record.get("sourceMd") != source_md_text:
+            errors.append(f"{pid}: record.sourceMd != source.md")
+            ok = False
+        if src_ref.get("generator") != "buildSourceMd" or src_ref.get("format") != "text/markdown" or src_ref.get("chars") != len(source_md_text):
+            errors.append(f"{pid}: record.sourceMdRef mismatch {src_ref!r}")
+            ok = False
+        # P3-3: 검증 로그 JSON은 schema와 syntheticOnly:true를 명시해야 한다
+        for fname in ("record.json", "run.json", "stop_check.json"):
+            doc = json.loads((d / fname).read_text(encoding="utf-8"))
+            if not isinstance(doc.get("schema"), str) or not doc.get("schema") or doc.get("syntheticOnly") is not True:
+                errors.append(f"{pid}/{fname}: missing schema/syntheticOnly")
+                ok = False
         per_problem.append({
             "id": pid, "ok": ok and run.get("checks", {}).get("problem_ok") is True,
             "rubric_scores_v1_v2_v3": rubric_scores,
             "rubric_defect_counts": [len(x) for x in rubric_defects],
             "record_status": record.get("status"), "record_approved": record.get("approved"),
         })
+    summary_doc = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    if not isinstance(summary_doc.get("schema"), str) or not summary_doc.get("schema") or summary_doc.get("syntheticOnly") is not True:
+        errors.append("summary.json: missing schema/syntheticOnly")
     return {"ok": not errors and all(p["ok"] for p in per_problem), "errors": errors[:30], "problems": per_problem}
 
 
@@ -329,7 +394,11 @@ def compare_python_js(py_rows: list[dict[str, Any]], js_summary: dict[str, Any])
 
 def run_all(out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    result: dict[str, Any] = {"schema": "studio-mvp-01-verification/1"}
+    result: dict[str, Any] = {
+        "schema": "studio-mvp-01-verification/1",
+        "syntheticOnly": True,
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+    }
 
     static = static_checks()
     result["static_offline"] = static
@@ -349,6 +418,9 @@ def run_all(out_dir: Path) -> dict[str, Any]:
     result["synthetic_js_run"] = {"ok": js_run.get("ok"), "blocked": js_run.get("blocked"), "error": js_run.get("error")}
     if js_run.get("ok"):
         summary = js_run["summary"]
+        # P3-3: JS 요약 로그에도 schema와 syntheticOnly:true가 있는지 확인한다.
+        summary_schema_ok = isinstance(summary.get("schema"), str) and bool(summary.get("schema")) and summary.get("syntheticOnly") is True
+        result["synthetic_js_run"]["schema_ok"] = summary_schema_ok
         summary["_out_dir"] = str(three_dir)
         result["outputs_verification"] = verify_outputs(three_dir)
         py_rows = python_three_problem_run()

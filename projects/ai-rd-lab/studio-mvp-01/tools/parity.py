@@ -24,13 +24,51 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
-QUALITY_DIR = PROJECT_ROOT.parent / "quality-loop-poc"
 DEFAULT_FIXTURES = PROJECT_ROOT / "js_tests" / "parity_fixtures.json"
 
 
+def _quality_dir_candidates() -> list[Path]:
+    """quality-loop-poc 위치 후보(저장소 형제 · 번들 형제 · 상위 디렉터리 탐색)."""
+    cands: list[Path] = [
+        PROJECT_ROOT.parent / "quality-loop-poc",
+        PROJECT_ROOT / "quality-loop-poc",
+        PROJECT_ROOT.parent / "projects" / "ai-rd-lab" / "quality-loop-poc",
+    ]
+    for anc in (PROJECT_ROOT, *PROJECT_ROOT.parents):
+        cands.append(anc / "quality-loop-poc")
+        cands.append(anc / "projects" / "ai-rd-lab" / "quality-loop-poc")
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for c in cands:
+        try:
+            r = c.resolve()
+        except OSError:
+            r = c
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def find_quality_dir() -> Path | None:
+    for cand in _quality_dir_candidates():
+        if (cand / "quality_loop.py").is_file() and (cand / "sample_problems.py").is_file():
+            return cand
+    return None
+
+
+QUALITY_DIR = find_quality_dir() or (PROJECT_ROOT.parent / "quality-loop-poc")
+
+
 def _load_quality():
-    if str(QUALITY_DIR) not in sys.path:
-        sys.path.insert(0, str(QUALITY_DIR))
+    qdir = find_quality_dir()
+    if qdir is None:
+        raise SystemExit(
+            "quality-loop-poc를 찾을 수 없습니다. 저장소에서는 projects/ai-rd-lab/quality-loop-poc, "
+            "번들 단독 해제 환경에서는 project/와 같은 위치의 quality-loop-poc/ 가 필요합니다."
+        )
+    if str(qdir) not in sys.path:
+        sys.path.insert(0, str(qdir))
     import quality_loop  # type: ignore
     return quality_loop
 
@@ -325,7 +363,7 @@ def run_python_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
 def build_fixture() -> dict[str, Any]:
     scenarios = build_scenarios()
     expected = {s["name"]: run_python_scenario(s) for s in scenarios}
-    return {"schema": "studio-mvp-01-parity/1", "scenarios": scenarios, "expected": expected}
+    return {"schema": "studio-mvp-01-parity/1", "syntheticOnly": True, "scenarios": scenarios, "expected": expected}
 
 
 def run_js_parity(fixtures_path: Path) -> dict[str, Any]:

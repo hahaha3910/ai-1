@@ -141,6 +141,7 @@ for (const problem of DATA.problems) {
   checks.final_version_after_approval = finalVersionAfter;
 
   p.step9.lastExportAt = new Date().toISOString();
+  const sourceMd = C.buildSourceMd(p);
   const record = C.buildRecord(p);
 
   const dir = outDir + '/' + problem.folder;
@@ -159,12 +160,15 @@ for (const problem of DATA.problems) {
   checks.record_status = record.status;
   checks.record_approved = record.approved;
   checks.record_cost = record.costKrw;
+  checks.record_source_md_ok = typeof record.sourceMd === 'string' && record.sourceMd === sourceMd && record.sourceMd.length > 0 &&
+    !!record.sourceMdRef && record.sourceMdRef.generator === 'buildSourceMd' &&
+    record.sourceMdRef.format === 'text/markdown' && record.sourceMdRef.chars === sourceMd.length;
   checks.record_ok = record.status === 'APPROVED' && record.approved === true && record.costKrw === 0;
 
   const problemOk = Object.values(checks).every((v) => v !== false);
   checks.problem_ok = problemOk;
   if (!problemOk) { allOk = false; }
-  writeText(dir + '/run.json', JSON.stringify({ problem: problem.id, role: scenario.roleLabel, checks }, null, 2) + '\n');
+  writeText(dir + '/run.json', JSON.stringify({ schema: 'studio-mvp-01-three-problem-run/1', syntheticOnly: true, problem: problem.id, role: scenario.roleLabel, checks }, null, 2) + '\n');
   summaryAll.push({ id: problem.id, folder: problem.folder, role: scenario.roleLabel, ok: problemOk, checks });
 
   // --- 회귀 시나리오: 같은 문제에 STOP을 주입하면 fail-closed이어야 한다 ---
@@ -185,7 +189,7 @@ for (const problem of DATA.problems) {
     loopStop.haltReason === 'stop_before_round_2' && loopStop.roundsRun === 1 && loopStop.totalCostKrw === 0 &&
     approveWhileStopped === 'InvalidTransitionError';
   if (!stopOk) { allOk = false; }
-  writeText(dir + '/stop_check.json', JSON.stringify({ stop_ok: stopOk, stopRes, status: loopStop.status, outcome: loopStop.outcome, haltReason: loopStop.haltReason, roundsRun: loopStop.roundsRun, approveWhileStopped }, null, 2) + '\n');
+  writeText(dir + '/stop_check.json', JSON.stringify({ schema: 'studio-mvp-01-stop-check/1', syntheticOnly: true, stop_ok: stopOk, stopRes, status: loopStop.status, outcome: loopStop.outcome, haltReason: loopStop.haltReason, roundsRun: loopStop.roundsRun, approveWhileStopped }, null, 2) + '\n');
   summaryAll[summaryAll.length - 1].stop_ok = stopOk;
 }
 
@@ -242,7 +246,7 @@ function buildHandoffForTest(p, problem) {
   ].join('\n');
 }
 
-const result = { ok: allOk, problems: summaryAll.map((x) => ({ id: x.id, folder: x.folder, role: x.role, ok: x.ok, stop_ok: x.stop_ok })), engine, generatedAt: new Date().toISOString() };
+const result = { schema: 'studio-mvp-01-synthetic-js-summary/1', syntheticOnly: true, ok: allOk, problems: summaryAll.map((x) => ({ id: x.id, folder: x.folder, role: x.role, ok: x.ok, stop_ok: x.stop_ok })), engine, generatedAt: new Date().toISOString() };
 writeText(outDir + '/summary.json', JSON.stringify(result, null, 2) + '\n');
 console.log(JSON.stringify(result));
 if (!allOk) { Deno.exit(1); }
