@@ -50,7 +50,7 @@ from typing import Any, Callable
 ALERT_SCHEMA = "lab-alert-event/1"
 OUTBOX_SCHEMA = "lab-alert-outbox/1"
 KST = timezone(timedelta(hours=9))
-CODE_RE = re.compile(r"^[A-Z0-9_-]{2,40}$")
+CODE_RE = re.compile(r"[A-Z0-9_-]{2,40}\Z")
 SEVERITY_LEVELS = {"P0": "critical", "P1": "warn", "P2": "info"}
 CONSENT_STATUSES = ("not_applicable", "not_required", "required", "granted", "revoked", "expired")
 BODY_LABELS = (
@@ -126,15 +126,68 @@ _PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _JSON_ESCAPE_RE = re.compile(r"\\(u[0-9A-Fa-f]{4}|[\\\"/bfnrt])")
 _JSON_SIMPLE_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 REDACTED = "[REDACTED]"
-# PKL2-RP-039 / PKL3-RP-045 follow-up (B9, AMN-22, AMN-02): repeated decoding
-# rounds and strict structural-identifier formats.
-_MAX_PERCENT_DECODE_ROUNDS = 4
-_MAX_ESCAPE_ROUNDS = 3
+# PKL2-RP-039 / PKL3-RP-045 follow-up (B9, AMN-22, AMN-02) and HARDEN-01:
+# repeated decoding rounds, strict structural-identifier anchors and bounded
+# fail-closed scanning.
+_MAX_PERCENT_DECODE_ROUNDS = 8
+_MAX_ESCAPE_ROUNDS = 8
+_MAX_ESCAPE_VARIANTS = 64
+_MAX_SCAN_DEPTH = 4
+_MAX_SCAN_NODES = 5000
+_MAX_SCAN_CHARS = 100000
+_MAX_SANITIZE_INPUT_CHARS = 100000
 _HEX_DIGITS = "0123456789abcdefABCDEF"
 _HEX_LETTERS = "abcdefABCDEF"
 _HEX_RUN_MIN = 16
-EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
-_DEDUPE_SUFFIX_RE = re.compile(r"^\d{8}T\d{2}$")
+EVENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}\Z")
+_DEDUPE_SUFFIX_RE = re.compile(r"\d{8}T\d{2}\Z")
+# HARDEN-01: the hex-digest exception applies ONLY to verified hash-only fields.
+# A field name must be on this allowlist AND the whole value must be a strict
+# hex hash of the matching length; anything else (free text, generic ids,
+# non-hex values) is scanned with no hex exception at all.
+_EVENT_ID_HASH_RE = re.compile(r"alr-[0-9a-f]{16}\Z")
+_HASH_HEX_PATTERNS = {
+    "sha256": re.compile(r"[0-9a-fA-F]{64}\Z"),
+    "sha1": re.compile(r"[0-9a-fA-F]{40}\Z"),
+    "sha512": re.compile(r"[0-9a-fA-F]{128}\Z"),
+    "md5": re.compile(r"[0-9a-fA-F]{32}\Z"),
+    "digest": re.compile(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})\Z"),
+    "etag": re.compile(r"(?:W/)?\"?(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\"?\Z"),
+    "commit": re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z"),
+}
+_HASH_LABEL_CONTEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<label>sha256sum|sha512|sha256|sha1|md5|digest|etag|git_commit|commit_sha|commit_id|commit)(?![A-Za-z0-9_])[\"']?\s*[:=]\s*(?P<value>\S+)",
+    re.IGNORECASE,
+)
+_HASH_SHAPED_TOKEN_RE = re.compile(
+    r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})\Z"
+)
+_HASH_FIELD_EXACT = {
+    "sha256": "sha256",
+    "sha256sum": "sha256",
+    "sha1": "sha1",
+    "sha512": "sha512",
+    "md5": "md5",
+    "digest": "digest",
+    "etag": "etag",
+    "commit": "commit",
+    "commit_sha": "commit",
+    "commit_id": "commit",
+    "git_commit": "commit",
+    "head_commit": "commit",
+    "base_commit": "commit",
+    "blob_sha": "commit",
+    "tree_sha": "commit",
+}
+_HASH_FIELD_SUFFIXES = (
+    ("_sha256", "sha256"),
+    ("_sha1", "sha1"),
+    ("_sha512", "sha512"),
+    ("_md5", "md5"),
+    ("_digest", "digest"),
+    ("_etag", "etag"),
+)
+_DIGIT_GAP_RE = re.compile(r"(?<=\d) (?=\d)")
 # ASCII fast path for _normalize_alert_text (same rules as the per-char loop).
 _ASCII_WS_CODES = (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F)
 _ASCII_DROP_CODES = tuple(range(0x00, 0x09)) + tuple(range(0x0E, 0x1C)) + (0x7F,)
@@ -286,6 +339,87 @@ def _is_hex_guarded(pattern: "re.Pattern[str]") -> bool:
     return pattern is _KR_PHONE_RE or pattern is _RRN_RE
 
 
+def _verified_hash_kind(field_name: Any) -> str | None:
+    """Return the hash kind for a verified hash-only field name (HARDEN-01)."""
+    if not isinstance(field_name, str):
+        return None
+    name = field_name.strip().lower()
+    kind = _HASH_FIELD_EXACT.get(name)
+    if kind is not None:
+        return kind
+    for suffix, kind in _HASH_FIELD_SUFFIXES:
+        if name.endswith(suffix) and len(name) > len(suffix):
+            return kind
+    return None
+
+
+def _is_verified_hash_value(field_name: Any, value: Any) -> bool:
+    """True only for a hash-only field name with a strict hex hash value."""
+    if not isinstance(value, str):
+        return False
+    kind = _verified_hash_kind(field_name)
+    if kind is None:
+        return False
+    pattern = _HASH_HEX_PATTERNS.get(kind)
+    return bool(pattern is not None and pattern.match(value))
+
+
+def _is_verified_hash_entry(path: tuple[Any, ...], value: Any) -> bool:
+    """Verified hash-only entry: generated hash event id or hash-named field."""
+    if not isinstance(value, str):
+        return False
+    if path == ("event_id",):
+        return bool(_EVENT_ID_HASH_RE.match(value))
+    if path and isinstance(path[-1], str):
+        return _is_verified_hash_value(path[-1], value)
+    return False
+
+
+def _is_hash_shaped_token(token: str) -> bool:
+    return bool(_HASH_SHAPED_TOKEN_RE.match(token))
+
+
+def _verified_hash_spans(text: str) -> list[tuple[int, int]]:
+    """Labeled hash value spans in free text (``sha256:<hex>``, ``commit=<sha>``).
+
+    Only a known hash label followed by a strict full-length hex hash is
+    protected; anything else stays under the strict no-hex-exception scan.
+    """
+    spans: list[tuple[int, int]] = []
+    if not text:
+        return spans
+    for match in _HASH_LABEL_CONTEXT_RE.finditer(text):
+        label = match.group("label")
+        value = match.group("value")
+        core = value
+        if len(core) >= 2 and core[0] == core[-1] and core[0] in "\"'":
+            core = core[1:-1]
+        elif core.startswith('W/"') and core.endswith('"') and len(core) >= 6:
+            core = core[3:-1]
+        if _is_verified_hash_value(label, core) or _is_verified_hash_value(label, value):
+            start = match.start("value")
+            spans.append((start, start + len(value)))
+    return spans
+
+
+def _span_in_spans(span: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
+    start, end = span
+    return any(p_start <= start and end <= p_end for p_start, p_end in spans)
+
+
+def _compact_digit_gaps(text: str) -> str:
+    """Remove whitespace sitting between two digits (control-char/space bypass)."""
+    if not text:
+        return text
+    current = text
+    for _ in range(8):
+        compacted = _DIGIT_GAP_RE.sub("", current)
+        if compacted == current:
+            break
+        current = compacted
+    return current
+
+
 def _hex_digest_false_positive(text: str, match: "re.Match[str]") -> bool:
     """True when a pure-digit phone/RRN hit is only a window inside a hex hash.
 
@@ -311,31 +445,80 @@ def _hex_digest_false_positive(text: str, match: "re.Match[str]") -> bool:
 
 
 def _pattern_hits(pattern: "re.Pattern[str]", text: str) -> bool:
-    """``pattern.search`` that ignores hex-digest false positives (B9)."""
-    if not _is_hex_guarded(pattern):
-        return pattern.search(text) is not None
-    for match in pattern.finditer(text):
-        if not _hex_digest_false_positive(text, match):
-            return True
-    return False
+    """``pattern.search`` with HARDEN-01 strictness (no free-text hex pass).
+
+    * phone/RRN also scan the digit-gap-compacted text so whitespace control
+      characters or spaces inserted inside a digit group cannot hide a number;
+    * ``_LONG_TOKEN_RE`` does not flag hash-shaped hex tokens (git commit SHA,
+      sha256/md5/sha512) so normal hashes are not over-blocked;
+    * the hex-digest false-positive exception is no longer applied here.  Only
+      verified hash-only fields (handled by the caller) skip the PII scan.
+    """
+    if pattern is _LONG_TOKEN_RE:
+        for match in pattern.finditer(text):
+            if not _is_hash_shaped_token(match.group(0)):
+                return True
+        return False
+    if _is_hex_guarded(pattern):
+        for candidate in (text, _compact_digit_gaps(text)):
+            spans = _verified_hash_spans(candidate)
+            for match in pattern.finditer(candidate):
+                if spans and _span_in_spans(match.span(), spans):
+                    continue
+                return True
+        return False
+    return pattern.search(text) is not None
+
+
+def _mask_pii_pattern(text: str, pattern: "re.Pattern[str]") -> str:
+    """Mask phone/RRN matches, also on the digit-gap-compacted variant."""
+    def _sub_with_spans(source: str) -> str:
+        spans = _verified_hash_spans(source)
+
+        def _replace(match: "re.Match[str]") -> str:
+            if spans and _span_in_spans(match.span(), spans):
+                return match.group(0)
+            return REDACTED
+
+        return pattern.sub(_replace, source)
+
+    masked = _sub_with_spans(text)
+    if masked != text:
+        return masked
+    compacted = _compact_digit_gaps(text)
+    if compacted != text:
+        masked_compacted = _sub_with_spans(compacted)
+        if masked_compacted != compacted:
+            return masked_compacted
+    return text
+
+
+def _mask_long_tokens(text: str) -> str:
+    def _replace(match: "re.Match[str]") -> str:
+        token = match.group(0)
+        return token if _is_hash_shaped_token(token) else REDACTED
+
+    return _LONG_TOKEN_RE.sub(_replace, text)
 
 
 def _mask_text(text: str) -> str:
     for pattern in _MASK_PATTERNS:
-        if _is_hex_guarded(pattern):
-            text = pattern.sub(
-                lambda match, source=text: (
-                    match.group(0) if _hex_digest_false_positive(source, match) else REDACTED
-                ),
-                text,
-            )
+        if pattern is _LONG_TOKEN_RE:
+            text = _mask_long_tokens(text)
+        elif _is_hex_guarded(pattern):
+            text = _mask_pii_pattern(text, pattern)
         else:
             text = pattern.sub(REDACTED, text)
     return text
 
 
 def _mask_percent_tokens(text: str) -> str:
-    """Decode percent-encoded tokens (up to 4 rounds) and re-mask them (AMN-22)."""
+    """Decode percent-encoded tokens and re-mask them (AMN-22, HARDEN-01).
+
+    Up to ``_MAX_PERCENT_DECODE_ROUNDS`` (8) layers are decoded.  If encoding
+    still remains after the round limit (deep nested encoding), the token is
+    replaced with ``[REDACTED]`` (fail-closed) instead of being passed through.
+    """
     if "%" not in text:
         return text
     parts = re.split(r"(\s+)", text)
@@ -348,6 +531,9 @@ def _mask_percent_tokens(text: str) -> str:
                 if forwarded == decoded:
                     break
                 decoded = forwarded
+            if _PERCENT_ESCAPE_RE.search(decoded):
+                out.append(REDACTED)
+                continue
             normalized = _normalize_alert_text(decoded)
             masked = _mask_text(normalized)
             if masked != normalized:
@@ -357,7 +543,7 @@ def _mask_percent_tokens(text: str) -> str:
     return "".join(out)
 
 
-def sanitize_alert_text(value: Any, *, limit: int = 200) -> str:
+def sanitize_alert_text(value: Any, *, limit: int = 200, field: str | None = None) -> str:
     """Mask secret-shaped text, collapse newlines, and truncate to ``limit``.
 
     Alerts carry one-line summaries and counts only.  Anything that looks like
@@ -365,12 +551,23 @@ def sanitize_alert_text(value: Any, *, limit: int = 200) -> str:
     number, local file path, bearer/API token (AWS/Slack/Google/JWT), or
     ``key=value`` / Korean ``비밀번호=`` secret is replaced before the text
     reaches the event.
+
+    ``field`` names the originating field.  Only verified hash-only fields
+    (``sha256``/``commit``/``digest``/``etag`` ... with a strict hex value)
+    are returned unmasked; every other field, including free text and generic
+    ids, is scanned with no hex exception (HARDEN-01).  Inputs above
+    ``_MAX_SANITIZE_INPUT_CHARS`` are redacted fail-closed.
     """
-    text = _normalize_alert_text(value).strip()
+    raw = "" if value is None else str(value)
+    max_len = max(1, int(limit))
+    if len(raw) > _MAX_SANITIZE_INPUT_CHARS:
+        return REDACTED
+    if field is not None and _is_verified_hash_value(field, raw.strip()):
+        return unicodedata.normalize("NFKC", raw).strip()
+    text = _normalize_alert_text(raw).strip()
     text = _mask_text(text)
     text = _mask_percent_tokens(text)
     text = re.sub(r"\s{2,}", " ", text)
-    max_len = max(1, int(limit))
     if len(text) > max_len:
         text = text[: max(0, max_len - 1)].rstrip() + "…"
     return text
@@ -705,7 +902,10 @@ def build_alert_event(
     }
     if evidence:
         event["evidence"] = {
-            sanitize_alert_text(k, limit=40): (v if isinstance(v, (int, float, bool)) or v is None else sanitize_alert_text(v, limit=80))
+            sanitize_alert_text(k, limit=40): (
+                v if isinstance(v, (int, float, bool)) or v is None
+                else sanitize_alert_text(v, limit=80, field=k if isinstance(k, str) else None)
+            )
             for k, v in evidence.items()
         }
     return event
@@ -719,28 +919,67 @@ def serialize_alert_event(event: dict[str, Any], *, indent: int | None = None) -
     return json.dumps(event, ensure_ascii=False, sort_keys=True, indent=indent)
 
 
-def _iter_strings(value: Any):
-    """Yield every string (keys and values) inside a JSON-like structure."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(key, str):
-                yield key
-            yield from _iter_strings(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _iter_strings(item)
+class _ScanLimitExceeded(Exception):
+    """Raised when an event structure exceeds the bounded fail-closed limits."""
 
 
-def _escape_variants(text: str, *, max_rounds: int = _MAX_ESCAPE_ROUNDS) -> list[str]:
+def _iter_path_strings(
+    value: Any,
+    *,
+    max_depth: int = _MAX_SCAN_DEPTH,
+    max_nodes: int = _MAX_SCAN_NODES,
+    max_chars: int = _MAX_SCAN_CHARS,
+):
+    """Iterative walk of a JSON-like structure yielding ``(path, string)``.
+
+    Bounded by node count, total character count and container nesting depth so a
+    hostile/oversized structure is rejected fail-closed instead of recursing
+    without limit or being partially scanned.  Keys are yielded with a
+    ``"<key>"`` path sentinel so they can never be mistaken for a verified
+    hash-only value field.
+    """
+    nodes = 0
+    chars = 0
+    stack: list[tuple[Any, tuple[Any, ...], int]] = [(value, (), 1)]
+    while stack:
+        current, path, depth = stack.pop()
+        nodes += 1
+        if nodes > max_nodes:
+            raise _ScanLimitExceeded("event exceeds node limit")
+        if isinstance(current, str):
+            chars += len(current)
+            if chars > max_chars:
+                raise _ScanLimitExceeded("event exceeds size limit")
+            yield path, current
+        elif isinstance(current, dict):
+            if depth > max_depth:
+                raise _ScanLimitExceeded("event nesting depth exceeds limit")
+            for key, item in current.items():
+                if isinstance(key, str):
+                    chars += len(key)
+                    if chars > max_chars:
+                        raise _ScanLimitExceeded("event exceeds size limit")
+                    yield path + ("<key>",), key
+                stack.append((item, path + (key,), depth + 1))
+        elif isinstance(current, (list, tuple)):
+            if depth > max_depth:
+                raise _ScanLimitExceeded("event nesting depth exceeds limit")
+            for index, item in enumerate(current):
+                stack.append((item, path + (index,), depth + 1))
+
+
+def _escape_variants(
+    text: str, *, max_rounds: int = _MAX_ESCAPE_ROUNDS
+) -> tuple[list[str], bool]:
     """Variants after up to ``max_rounds`` of NFKC → percent decode → JSON unescape.
 
     Covers ``%252F``/``%25252F`` layers, ``%5Cn`` (percent-encoded backslash-n),
     full-width ``％２Ｆ`` and nested JSON escapes across rounds (AMN-22).
+    Returns ``(variants, unresolved)``; ``unresolved`` is True when decoding is
+    still possible after the round/variant limits were reached (fail-closed).
     """
     if "%" not in text and "\\" not in text:
-        return []
+        return [], False
     seen = {text}
     out: list[str] = []
     frontier = [text]
@@ -758,24 +997,48 @@ def _escape_variants(text: str, *, max_rounds: int = _MAX_ESCAPE_ROUNDS) -> list
             )
             for candidate in candidates:
                 if candidate not in seen:
+                    if len(seen) >= _MAX_ESCAPE_VARIANTS:
+                        return out, True
                     seen.add(candidate)
                     out.append(candidate)
                     next_frontier.append(candidate)
         frontier = next_frontier
         if not frontier:
-            break
-    return out
+            return out, False
+    unresolved = any(
+        _PERCENT_ESCAPE_RE.search(variant) is not None or _JSON_ESCAPE_RE.search(variant) is not None
+        for variant in frontier
+    )
+    return out, unresolved
 
 
-def _validation_texts(event: Any) -> list[str]:
-    """Normalised scan variants after repeated decode/unescape (AMN-22)."""
-    raw_texts: list[str] = list(_iter_strings(event))
-    raw_texts.append(json.dumps(event, ensure_ascii=False))
+def _validation_texts(event: Any) -> tuple[list[str], list[str]]:
+    """Normalised scan variants + structural/fail-closed problems (HARDEN-01).
+
+    Verified hash-only entries (generated ``alr-<16 hex>`` event ids and
+    hash-named evidence fields with strict hex values) are the only strings
+    exempt from scanning.  Every other string — free text, generic ids, keys —
+    is scanned after repeated decode/unescape with NO hex exception.
+    """
     normalized: list[str] = []
-    for text in raw_texts:
-        for variant in [text, *_escape_variants(text)]:
+    structure_problems: list[str] = []
+    unresolved_encoding = False
+    try:
+        entries = list(_iter_path_strings(event))
+    except _ScanLimitExceeded as exc:
+        structure_problems.append(str(exc))
+        entries = []
+    for path, text in entries:
+        if _is_verified_hash_entry(path, text):
+            continue
+        variants, unresolved = _escape_variants(text)
+        if unresolved:
+            unresolved_encoding = True
+        for variant in [text, *variants]:
             normalized.append(_normalize_alert_text(variant, decode_percent=True))
-    return normalized
+    if unresolved_encoding:
+        structure_problems.append("forbidden content in event: unresolved_encoding")
+    return normalized, structure_problems
 
 
 def validate_alert_event(event: Any) -> list[str]:
@@ -841,7 +1104,8 @@ def validate_alert_event(event: Any) -> list[str]:
             problems.append("delivery must stay sent=false, live_verified=false (실발송 금지)")
         if delivery.get("status") != "NOT_SENT":
             problems.append("delivery.status must be NOT_SENT")
-    normalized_scan = _validation_texts(event)
+    normalized_scan, structure_problems = _validation_texts(event)
+    problems.extend(structure_problems)
     for name, pattern in _VALIDATE_PATTERNS:
         if any(_pattern_hits(pattern, text) for text in normalized_scan):
             problems.append("forbidden content in event: " + name)
@@ -887,6 +1151,11 @@ class AlertOutbox:
         retry_backoff_seconds: tuple[float, ...] = (60.0, 300.0, 900.0),
         clock: Callable[[], float] | None = None,
         max_records: int = 500,
+        max_dedupe_keys: int = 2048,
+        max_code_entries: int = 512,
+        max_day_buckets: int = 8,
+        max_hour_buckets: int = 48,
+        state_ttl_seconds: float | None = None,
     ) -> None:
         if int(max_per_day) < 1:
             raise ValueError("max_per_day must be >= 1")
@@ -903,13 +1172,34 @@ class AlertOutbox:
         self.retry_backoff_seconds = tuple(float(v) for v in retry_backoff_seconds) or (60.0,)
         self.clock = clock or time.time
         self.max_records = max(1, int(max_records))
+        # HARDEN-01 long-run bounds: every bookkeeping table is capped and/or
+        # TTL-pruned so a fake-clock soak cannot grow memory linearly.
+        self.max_dedupe_keys = max(1, int(max_dedupe_keys))
+        self.max_code_entries = max(1, int(max_code_entries))
+        self.max_day_buckets = max(1, int(max_day_buckets))
+        self.max_hour_buckets = max(1, int(max_hour_buckets))
+        if state_ttl_seconds is None:
+            self.state_ttl_seconds = max(7200.0, self.same_code_window_seconds * 2.0)
+        else:
+            self.state_ttl_seconds = max(
+                max(3600.0, self.same_code_window_seconds), float(state_ttl_seconds)
+            )
+        self._dedupe_key_ttl_seconds = max(3600.0, self.same_code_window_seconds)
         self._records: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
         self._emitted_today: dict[str, int] = {}
         self._emitted_this_hour: dict[str, int] = {}
         self._last_emit_by_code: dict[str, float] = {}
-        self._emitted_keys: set[str] = set()
+        # dedupe_key -> expiry epoch (TTL bounded; membership still `key in ...`)
+        self._emitted_keys: dict[str, float] = {}
         self._digests: dict[str, dict[str, Any]] = {}
+        self.pruned = {
+            "dedupe_keys": 0,
+            "code_timers": 0,
+            "day_buckets": 0,
+            "hour_buckets": 0,
+            "digests": 0,
+        }
         self.emitted = 0
         self.acked = 0
         self.retries_scheduled = 0
@@ -921,7 +1211,64 @@ class AlertOutbox:
             "hourly_cap": 0,
             "daily_cap": 0,
             "p0_reserved": 0,
+            "state_cap": 0,
         }
+
+    def _prune_state(self, epoch: float, day: str) -> None:
+        """TTL/cap cleanup for bookkeeping tables (HARDEN-01).
+
+        Keeps dedup semantics intact: entries are only dropped once they can no
+        longer suppress anything (past the rolling window / day / hour TTL).
+        If a hard cap is still exceeded by active entries, new emissions are
+        suppressed fail-closed (``SUPPRESSED_STATE_CAP``) rather than forgetting
+        an active dedup entry.
+        """
+        if self._emitted_keys:
+            for key in [k for k, expires in self._emitted_keys.items() if not (expires > epoch)]:
+                del self._emitted_keys[key]
+                self.pruned["dedupe_keys"] += 1
+        if self._last_emit_by_code:
+            window = self.same_code_window_seconds
+            for code in [c for c, ts in self._last_emit_by_code.items() if epoch - ts >= window]:
+                del self._last_emit_by_code[code]
+                self.pruned["code_timers"] += 1
+        if self._emitted_today:
+            cutoff_day = day_kst(epoch - 2 * 86400.0)
+            for old_day in [d for d in self._emitted_today if d < cutoff_day and d != day]:
+                del self._emitted_today[old_day]
+                self.pruned["day_buckets"] += 1
+            if len(self._emitted_today) > self.max_day_buckets:
+                overflow = len(self._emitted_today) - self.max_day_buckets
+                for old_day in sorted(self._emitted_today):
+                    if overflow <= 0:
+                        break
+                    if old_day == day:
+                        continue
+                    del self._emitted_today[old_day]
+                    self.pruned["day_buckets"] += 1
+                    overflow -= 1
+        if self._emitted_this_hour:
+            cutoff_hour = hour_bucket_kst(epoch - max(48.0 * 3600.0, self.state_ttl_seconds))
+            for old_hour in [h for h in self._emitted_this_hour if h < cutoff_hour]:
+                del self._emitted_this_hour[old_hour]
+                self.pruned["hour_buckets"] += 1
+            if len(self._emitted_this_hour) > self.max_hour_buckets:
+                overflow = len(self._emitted_this_hour) - self.max_hour_buckets
+                for old_hour in sorted(self._emitted_this_hour):
+                    if overflow <= 0:
+                        break
+                    del self._emitted_this_hour[old_hour]
+                    self.pruned["hour_buckets"] += 1
+                    overflow -= 1
+        if self._digests:
+            cutoff_hour = hour_bucket_kst(epoch - max(48.0 * 3600.0, self.state_ttl_seconds))
+            for old_hour in [h for h in self._digests if h < cutoff_hour]:
+                del self._digests[old_hour]
+                self.pruned["digests"] += 1
+            while len(self._digests) > self.max_hour_buckets:
+                oldest = next(iter(self._digests))
+                del self._digests[oldest]
+                self.pruned["digests"] += 1
 
     def is_night(self, epoch: float) -> bool:
         hour = _kst(epoch).hour
@@ -935,9 +1282,11 @@ class AlertOutbox:
             raise ValueError("invalid alert event: " + "; ".join(problems))
         epoch = float(now if now is not None else self.clock())
         day = day_kst(epoch)
+        hour = hour_bucket_kst(epoch)
         code = event["code"]
         severity = event["severity"]
         key = event["dedupe_key"]
+        self._prune_state(epoch, day)
 
         last = self._last_emit_by_code.get(code)
         if key in self._emitted_keys or (last is not None and epoch - last < self.same_code_window_seconds):
@@ -949,11 +1298,6 @@ class AlertOutbox:
             self.suppressed["night"] += 1
             return {"decision": "HELD_NIGHT", "reason": "night_is_p0_only", "dedupe_key": key}
 
-        hour = hour_bucket_kst(epoch)
-        if hour not in self._emitted_this_hour and len(self._emitted_this_hour) >= 48:
-            # hour buckets only need the recent past; drop the oldest keys
-            for stale in list(self._emitted_this_hour)[: len(self._emitted_this_hour) - 47]:
-                del self._emitted_this_hour[stale]
         hourly_exempt = severity in self.hourly_exempt_severities
         used_hour = int(self._emitted_this_hour.get(hour, 0))
         if not hourly_exempt and used_hour >= self.max_per_hour:
@@ -980,6 +1324,14 @@ class AlertOutbox:
         if severity != "P0" and used >= self.max_per_day - self.p0_reserve:
             self.suppressed["p0_reserved"] += 1
             return {"decision": "SUPPRESSED_P0_RESERVED", "reason": "last_slot_reserved_for_p0", "emitted_today": used}
+        # Hard capacity fail-closed: never evict an ACTIVE dedup entry or timer
+        # (that would allow a duplicate bypass); suppress the new emission instead.
+        if key not in self._emitted_keys and len(self._emitted_keys) >= self.max_dedupe_keys:
+            self.suppressed["state_cap"] += 1
+            return {"decision": "SUPPRESSED_STATE_CAP", "reason": "dedupe_key_capacity_reached", "dedupe_key": key}
+        if code not in self._last_emit_by_code and len(self._last_emit_by_code) >= self.max_code_entries:
+            self.suppressed["state_cap"] += 1
+            return {"decision": "SUPPRESSED_STATE_CAP", "reason": "code_timer_capacity_reached", "dedupe_key": key}
 
         record = copy.deepcopy(event)
         record["ack"]["status"] = "UNACKED" if record["ack"]["required"] else "NOT_REQUIRED"
@@ -994,8 +1346,14 @@ class AlertOutbox:
         self._emitted_today[day] = used + 1
         if not hourly_exempt:
             self._emitted_this_hour[hour] = used_hour + 1
+            while len(self._emitted_this_hour) > self.max_hour_buckets:
+                oldest = next(iter(self._emitted_this_hour))
+                if oldest == hour:
+                    break
+                del self._emitted_this_hour[oldest]
+                self.pruned["hour_buckets"] += 1
         self._last_emit_by_code[code] = epoch
-        self._emitted_keys.add(key)
+        self._emitted_keys[key] = epoch + self._dedupe_key_ttl_seconds
         self.emitted += 1
         return {
             "decision": "EMIT",
@@ -1032,6 +1390,12 @@ class AlertOutbox:
                 oldest = next(iter(self._digests))
                 if oldest != hour:
                     del self._digests[oldest]
+            while len(self._digests) > self.max_hour_buckets:
+                oldest = next(iter(self._digests))
+                if oldest == hour:
+                    break
+                del self._digests[oldest]
+                self.pruned["digests"] += 1
         else:
             created = False
         codes: dict[str, int] = digest["codes"]
@@ -1153,6 +1517,24 @@ class AlertOutbox:
             },
             "emitted_this_hour": dict(self._emitted_this_hour),
             "digests_emitted": self.digests_emitted,
+            "state_sizes": {
+                "records": len(self._records),
+                "order": len(self._order),
+                "emitted_keys": len(self._emitted_keys),
+                "emitted_today": len(self._emitted_today),
+                "emitted_this_hour": len(self._emitted_this_hour),
+                "last_emit_by_code": len(self._last_emit_by_code),
+                "digests": len(self._digests),
+            },
+            "state_caps": {
+                "max_records": self.max_records,
+                "max_dedupe_keys": self.max_dedupe_keys,
+                "max_code_entries": self.max_code_entries,
+                "max_day_buckets": self.max_day_buckets,
+                "max_hour_buckets": self.max_hour_buckets,
+                "state_ttl_seconds": self.state_ttl_seconds,
+            },
+            "pruned": dict(self.pruned),
             "hourly_digests": [
                 {
                     "hour_bucket": item["hour_bucket"],

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 from types import MappingProxyType
 from typing import Any, Callable
@@ -31,7 +32,7 @@ MAX_CHANGED_ELEMENTS = 30
 MAX_ADDED_OCR_LINES = 40
 MAX_TEXT_FIELD_CHARS = 300
 MAX_PAYLOAD_BYTES = 32768
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _EGRESS_SEAL_KEY = secrets.token_bytes(32)
 _EGRESS_SEAL_PREFIX = b"PC_ASSIST_EGRESS_V1\x00"
 _UNSET = object()
@@ -436,14 +437,19 @@ class _EgressState:
     session nonce. Attributes cannot be reassigned/deleted; the consumed set is
     replaced (never mutated in place) through ``_try_consume`` so the state cannot be
     cleared from outside and a seal can be delivered at most once.
+
+    HARDEN-01: every check-and-update is performed under a per-ledger
+    ``threading.Lock`` so concurrent callers (threads/trace hooks) cannot obtain
+    duplicate sequence numbers or double-consume the same seal.
     """
 
-    __slots__ = ("_issued_seq", "_consumed", "_nonce")
+    __slots__ = ("_issued_seq", "_consumed", "_nonce", "_lock")
 
     def __init__(self, nonce: str = "") -> None:
         object.__setattr__(self, "_issued_seq", 0)
         object.__setattr__(self, "_consumed", frozenset())
         object.__setattr__(self, "_nonce", nonce)
+        object.__setattr__(self, "_lock", threading.Lock())
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("egress state is read-only")
@@ -454,34 +460,59 @@ class _EgressState:
     def _is_bound_to(self, nonce: str) -> bool:
         return isinstance(nonce, str) and bool(nonce) and self._nonce == nonce
 
-    def _issue_seq(self) -> int | None:
-        current = self._issued_seq
-        if type(current) is not int or current < 0:
+    def _get_lock(self) -> Any:
+        lock = self._lock
+        if not isinstance(lock, _EGRESS_LOCK_TYPE):
             return None
-        new_seq = current + 1
-        object.__setattr__(self, "_issued_seq", new_seq)
-        return new_seq
+        return lock
+
+    def _issue_seq(self) -> int | None:
+        lock = self._get_lock()
+        if lock is None:
+            return None
+        with lock:
+            current = self._issued_seq
+            if type(current) is not int or current < 0:
+                return None
+            new_seq = current + 1
+            object.__setattr__(self, "_issued_seq", new_seq)
+            return new_seq
 
     def _try_consume(self, seal: str) -> bool:
-        consumed = self._consumed
-        if not isinstance(consumed, frozenset):
-            return False
         if not isinstance(seal, str) or not seal:
             return False
-        if seal in consumed:
+        lock = self._get_lock()
+        if lock is None:
             return False
-        object.__setattr__(self, "_consumed", consumed | {seal})
-        return True
+        with lock:
+            consumed = self._consumed
+            if not isinstance(consumed, frozenset):
+                return False
+            if seal in consumed:
+                return False
+            object.__setattr__(self, "_consumed", consumed | {seal})
+            return True
 
     @property
     def issued_count(self) -> int:
-        seq = self._issued_seq
-        return seq if type(seq) is int and seq >= 0 else 0
+        lock = self._get_lock()
+        if lock is None:
+            return 0
+        with lock:
+            seq = self._issued_seq
+            return seq if type(seq) is int and seq >= 0 else 0
 
     @property
     def consumed_count(self) -> int:
-        consumed = self._consumed
-        return len(consumed) if isinstance(consumed, frozenset) else 0
+        lock = self._get_lock()
+        if lock is None:
+            return 0
+        with lock:
+            consumed = self._consumed
+            return len(consumed) if isinstance(consumed, frozenset) else 0
+
+
+_EGRESS_LOCK_TYPE = type(threading.Lock())
 
 
 class _ObservationState:
@@ -959,6 +990,7 @@ class EgressGate:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._allowed_count = 0
         self._blocked_count = 0
         self._allowed_bytes_total = 0
@@ -972,33 +1004,52 @@ class EgressGate:
 
     @property
     def allowed_count(self) -> int:
-        return self._allowed_count
+        with self._lock:
+            return self._allowed_count
 
     @property
     def blocked_count(self) -> int:
-        return self._blocked_count
+        with self._lock:
+            return self._blocked_count
+
+    def _record_measured(self, size: int) -> None:
+        with self._lock:
+            self._measured_count += 1
+            self._last_attempt_bytes = size
+            if size > self._max_attempt_bytes:
+                self._max_attempt_bytes = size
+
+    def _record_allowed(self, size: int) -> None:
+        with self._lock:
+            self._allowed_count += 1
+            self._allowed_bytes_total += size
+            self._last_allowed_bytes = size
+            if size > self._max_allowed_bytes:
+                self._max_allowed_bytes = size
 
     def stats(self) -> Mapping[str, Any]:
-        return _deep_freeze(
-            {
-                "allowed_count": self._allowed_count,
-                "blocked_count": self._blocked_count,
-                "attempts": self._allowed_count + self._blocked_count,
-                "allowed_bytes_total": self._allowed_bytes_total,
-                "last_allowed_bytes": self._last_allowed_bytes,
-                "max_allowed_bytes": self._max_allowed_bytes,
-                "measured_count": self._measured_count,
-                "last_attempt_bytes": self._last_attempt_bytes,
-                "max_attempt_bytes": self._max_attempt_bytes,
-                "block_reasons": dict(sorted(self._block_reasons.items())),
-                "last_block_reason": self._last_block_reason,
-            }
-        )
+        with self._lock:
+            return _deep_freeze(
+                {
+                    "allowed_count": self._allowed_count,
+                    "blocked_count": self._blocked_count,
+                    "attempts": self._allowed_count + self._blocked_count,
+                    "allowed_bytes_total": self._allowed_bytes_total,
+                    "last_allowed_bytes": self._last_allowed_bytes,
+                    "max_allowed_bytes": self._max_allowed_bytes,
+                    "measured_count": self._measured_count,
+                    "last_attempt_bytes": self._last_attempt_bytes,
+                    "max_attempt_bytes": self._max_attempt_bytes,
+                    "block_reasons": dict(sorted(self._block_reasons.items())),
+                    "last_block_reason": self._last_block_reason,
+                }
+            )
 
     def _blocked(self, reason: str) -> Mapping[str, Any]:
-        self._blocked_count += 1
-        self._block_reasons[reason] = self._block_reasons.get(reason, 0) + 1
-        self._last_block_reason = reason
+        with self._lock:
+            self._blocked_count += 1
+            self._block_reasons[reason] = self._block_reasons.get(reason, 0) + 1
+            self._last_block_reason = reason
         return _deep_freeze(
             {
                 "status": "BLOCKED",
@@ -1141,10 +1192,7 @@ class EgressGate:
                 except (TypeError, ValueError, UnicodeEncodeError):
                     oversize = 0
                 if oversize:
-                    self._measured_count += 1
-                    self._last_attempt_bytes = oversize
-                    if oversize > self._max_attempt_bytes:
-                        self._max_attempt_bytes = oversize
+                    self._record_measured(oversize)
             return self._blocked(reason)
 
         # 5) actual serialized UTF-8 byte length with ensure_ascii=False <= 32,768
@@ -1153,10 +1201,7 @@ class EgressGate:
         except (TypeError, ValueError, UnicodeEncodeError):
             return self._blocked("INVALID_OUTPUT_SCHEMA")
         size = len(raw)
-        self._measured_count += 1
-        self._last_attempt_bytes = size
-        if size > self._max_attempt_bytes:
-            self._max_attempt_bytes = size
+        self._record_measured(size)
         if size > MAX_PAYLOAD_BYTES:
             return self._blocked("PAYLOAD_LIMIT_EXCEEDED")
         if enforced.get("payload_bytes") != size:
@@ -1185,11 +1230,7 @@ class EgressGate:
             seal = _compute_egress_seal(session, seq, raw)
         except (TypeError, ValueError, UnicodeEncodeError, AttributeError):
             return self._blocked("INVALID_EGRESS_SEAL")
-        self._allowed_count += 1
-        self._allowed_bytes_total += size
-        self._last_allowed_bytes = size
-        if size > self._max_allowed_bytes:
-            self._max_allowed_bytes = size
+        self._record_allowed(size)
         return _deep_freeze(
             {
                 "status": "EGRESS_ALLOWED",
