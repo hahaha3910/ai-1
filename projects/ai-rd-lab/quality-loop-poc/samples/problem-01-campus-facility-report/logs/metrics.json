@@ -1,0 +1,173 @@
+{
+  "status": "AWAITING_APPROVAL",
+  "outcome": "PASS",
+  "rounds_run": 3,
+  "versions": 3,
+  "revision_count": 2,
+  "defects_fixed_total": 6,
+  "rollback_count": 0,
+  "regression_count": 0,
+  "best_version": 3,
+  "final_version": 3,
+  "halt_reason": null,
+  "approved": false,
+  "publishable": false,
+  "total_cost_krw": 0.0,
+  "currency": "KRW",
+  "total_duration_sec": 0.000637,
+  "condition": "B_iterative",
+  "description": "반복 개선 워크플로(v1→v2→v3): 명세→초안→독립 평가→결함별 수정→회귀 확인→승인 대기",
+  "script_elapsed_ms": 0.659,
+  "versions_files": [
+    "B/v1.md",
+    "B/v2.md",
+    "B/v3.md",
+    "B/v1.html",
+    "B/v2.html",
+    "B/v3.html"
+  ],
+  "final_files": [
+    "B/final.md",
+    "B/final.html"
+  ],
+  "per_version": [
+    {
+      "version": 1,
+      "round_no": 1,
+      "produced_by": "draft",
+      "requested_defect_ids": [],
+      "claimed_fixed_ids": [],
+      "fix_changes": [],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 6.9e-05,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "scope_goal",
+          "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "안내 섹션 추가"
+        },
+        {
+          "criterion_id": "intake_fields",
+          "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+          "severity": "critical",
+          "hint": "입력 항목 표와 폼 추가"
+        },
+        {
+          "criterion_id": "privacy_anonymous",
+          "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+          "severity": "critical",
+          "hint": "개인정보 안내 추가"
+        },
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 57,
+      "html_chars": 2243
+    },
+    {
+      "version": 2,
+      "round_no": 2,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "claimed_fixed_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "fix_changes": [
+        "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+        "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+        "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000186,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 936,
+      "html_chars": 4853
+    },
+    {
+      "version": 3,
+      "round_no": 3,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "fix_changes": [
+        "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+        "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+        "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": true,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000149,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "defects": [],
+      "artifact_chars": 1699,
+      "html_chars": 8614
+    }
+  ],
+  "note": "gate_score_internal은 워크플로 자체 게이트용이며 A/B 비교 점수가 아닙니다."
+}
