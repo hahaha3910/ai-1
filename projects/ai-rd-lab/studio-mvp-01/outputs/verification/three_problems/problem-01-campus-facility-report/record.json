@@ -1,0 +1,1207 @@
+{
+  "schema": "studio-mvp-01-record/1",
+  "exportedAt": "2026-12-20T08:42:33.624Z",
+  "projectSchema": "studio-mvp-01/1",
+  "status": "APPROVED",
+  "approved": true,
+  "costKrw": 0,
+  "currency": "KRW",
+  "stop": false,
+  "syntheticOnly": true,
+  "externalRequests": 0,
+  "summary": {
+    "title": "캠퍼스 시설 불편 신고 (가상 완주 예제)",
+    "hmw": "How might we — 야간에 강의실 시설 고장을 겪은 재학생이 건물·층·호실·시설 유형·긴급도를 한 화면에서 익명으로도 접수하고, 접수 즉시 담당 부서와 처리 기한을 안내받을 수 있는 신고 양식을 만들면 어떻게 될까?",
+    "chosenIdeaId": "i1",
+    "ideaResult": {
+      "winnerTitle": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+      "winnerPercent": 92,
+      "ranking": [
+        {
+          "index": 0,
+          "title": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+          "percent": 92,
+          "rank": 1
+        },
+        {
+          "index": 1,
+          "title": "단체 채팅방 신고 봇",
+          "percent": 70,
+          "rank": 2
+        },
+        {
+          "index": 2,
+          "title": "복도 게시판 QR 접수",
+          "percent": 70,
+          "rank": 3
+        }
+      ]
+    },
+    "requirementCount": 4
+  },
+  "loop": {
+    "policy": {
+      "maxRounds": 3,
+      "maxFixesPerRound": 3,
+      "budgetLimitKrw": 0,
+      "roundCostKrw": 0,
+      "rollbackTolerance": 0,
+      "passEarlyExit": true,
+      "currency": "KRW"
+    },
+    "status": "APPROVED",
+    "outcome": "PASS",
+    "rounds": [
+      {
+        "version": 1,
+        "roundNo": 1,
+        "producedBy": "draft",
+        "requestedDefectIds": [],
+        "claimedFixedIds": [],
+        "changes": [],
+        "evaluation": {
+          "score": 0,
+          "passed": false,
+          "defects": [
+            {
+              "criterionId": "scope_goal",
+              "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+              "severity": "critical",
+              "hint": "안내 섹션 추가"
+            },
+            {
+              "criterionId": "intake_fields",
+              "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+              "severity": "critical",
+              "hint": "입력 항목 표와 폼 추가"
+            },
+            {
+              "criterionId": "privacy_anonymous",
+              "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+              "severity": "critical",
+              "hint": "개인정보 안내 추가"
+            },
+            {
+              "criterionId": "process_sla",
+              "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+              "severity": "major",
+              "hint": "절차와 SLA 추가"
+            },
+            {
+              "criterionId": "validation_feedback",
+              "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+              "severity": "major",
+              "hint": "검증 스크립트와 상태 영역 추가"
+            },
+            {
+              "criterionId": "accessibility_mobile",
+              "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+              "severity": "major",
+              "hint": "접근성/반응형 보강"
+            }
+          ],
+          "notes": ""
+        },
+        "regressions": [],
+        "degraded": false,
+        "rolledBack": false,
+        "effectivePassed": false,
+        "costKrw": 0,
+        "artifactKey": ""
+      },
+      {
+        "version": 2,
+        "roundNo": 2,
+        "producedBy": "fix",
+        "requestedDefectIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ],
+        "claimedFixedIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ],
+        "changes": [
+          "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+          "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+          "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+        ],
+        "evaluation": {
+          "score": 50,
+          "passed": false,
+          "defects": [
+            {
+              "criterionId": "process_sla",
+              "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+              "severity": "major",
+              "hint": "절차와 SLA 추가"
+            },
+            {
+              "criterionId": "validation_feedback",
+              "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+              "severity": "major",
+              "hint": "검증 스크립트와 상태 영역 추가"
+            },
+            {
+              "criterionId": "accessibility_mobile",
+              "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+              "severity": "major",
+              "hint": "접근성/반응형 보강"
+            }
+          ],
+          "notes": ""
+        },
+        "regressions": [],
+        "degraded": false,
+        "rolledBack": false,
+        "effectivePassed": false,
+        "costKrw": 0,
+        "artifactKey": "scope_goal|intake_fields|privacy_anonymous"
+      },
+      {
+        "version": 3,
+        "roundNo": 3,
+        "producedBy": "fix",
+        "requestedDefectIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "claimedFixedIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "changes": [
+          "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+          "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+          "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+        ],
+        "evaluation": {
+          "score": 100,
+          "passed": true,
+          "defects": [],
+          "notes": ""
+        },
+        "regressions": [],
+        "degraded": false,
+        "rolledBack": false,
+        "effectivePassed": true,
+        "costKrw": 0,
+        "artifactKey": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile"
+      }
+    ],
+    "roundsRun": 3,
+    "revisionCount": 2,
+    "defectsFixedTotal": 6,
+    "rollbackCount": 0,
+    "regressionCount": 0,
+    "bestVersion": 3,
+    "finalVersion": 3,
+    "approval": {
+      "approved": true,
+      "approver": "연수 담당 교사(가상 예제)",
+      "note": "완주 예제 승인",
+      "decidedAt": "2026-12-20T00:00:00.000Z"
+    },
+    "haltReason": null,
+    "totalCostKrw": 0,
+    "pendingDefectIds": [],
+    "fixedEver": [
+      "scope_goal",
+      "intake_fields",
+      "privacy_anonymous",
+      "process_sla",
+      "validation_feedback",
+      "accessibility_mobile"
+    ],
+    "baselineDefectIds": [],
+    "log": [
+      {
+        "seq": 1,
+        "ts": "2026-12-20T08:42:33.620Z",
+        "stage": "round_start",
+        "round": 1,
+        "costChargedKrw": 0,
+        "totalCostKrw": 0
+      },
+      {
+        "seq": 2,
+        "ts": "2026-12-20T08:42:33.620Z",
+        "stage": "evaluate_done",
+        "round": 1,
+        "score": 0,
+        "evaluatorPassed": false,
+        "effectivePassed": false,
+        "defectIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous",
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "regressions": []
+      },
+      {
+        "seq": 3,
+        "ts": "2026-12-20T08:42:33.620Z",
+        "stage": "new_best",
+        "round": 1,
+        "score": 0
+      },
+      {
+        "seq": 4,
+        "ts": "2026-12-20T08:42:33.620Z",
+        "stage": "next_fix_targets",
+        "round": 1,
+        "targetDefectIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ]
+      },
+      {
+        "seq": 5,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "round_start",
+        "round": 2,
+        "costChargedKrw": 0,
+        "totalCostKrw": 0
+      },
+      {
+        "seq": 6,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "fix_done",
+        "round": 2,
+        "targetDefectIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ],
+        "claimedFixedIds": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ],
+        "changes": [
+          "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+          "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+          "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+        ]
+      },
+      {
+        "seq": 7,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "evaluate_done",
+        "round": 2,
+        "score": 50,
+        "evaluatorPassed": false,
+        "effectivePassed": false,
+        "defectIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "regressions": []
+      },
+      {
+        "seq": 8,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "defects_resolved_confirmed",
+        "round": 2,
+        "resolved": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous"
+        ]
+      },
+      {
+        "seq": 9,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "new_best",
+        "round": 2,
+        "score": 50
+      },
+      {
+        "seq": 10,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "next_fix_targets",
+        "round": 2,
+        "targetDefectIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ]
+      },
+      {
+        "seq": 11,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "round_start",
+        "round": 3,
+        "costChargedKrw": 0,
+        "totalCostKrw": 0
+      },
+      {
+        "seq": 12,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "fix_done",
+        "round": 3,
+        "targetDefectIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "claimedFixedIds": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "changes": [
+          "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+          "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+          "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+        ]
+      },
+      {
+        "seq": 13,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "evaluate_done",
+        "round": 3,
+        "score": 100,
+        "evaluatorPassed": true,
+        "effectivePassed": true,
+        "defectIds": [],
+        "regressions": []
+      },
+      {
+        "seq": 14,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "defects_resolved_confirmed",
+        "round": 3,
+        "resolved": [
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ]
+      },
+      {
+        "seq": 15,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "early_exit_pass",
+        "round": 3,
+        "remainingRounds": 0
+      },
+      {
+        "seq": 16,
+        "ts": "2026-12-20T08:42:33.622Z",
+        "stage": "approval_gate",
+        "status": "AWAITING_APPROVAL",
+        "outcome": "PASS",
+        "finalVersion": 3,
+        "autoApprove": false
+      },
+      {
+        "seq": 17,
+        "ts": "2026-12-20T08:42:33.624Z",
+        "stage": "approval_decision",
+        "status": "APPROVED",
+        "approved": true,
+        "approver": "연수 담당 교사(가상 예제)"
+      }
+    ]
+  },
+  "finalVersion": 3,
+  "finalArtifactRef": {
+    "key": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile",
+    "htmlChars": 8614,
+    "mdChars": 1699
+  },
+  "project": {
+    "schema": "studio-mvp-01/1",
+    "createdAt": "2026-12-20T08:42:33.615Z",
+    "updatedAt": "2026-12-20T08:42:33.616Z",
+    "meta": {
+      "title": "캠퍼스 시설 불편 신고 (가상 완주 예제)",
+      "author": "연수 예제(가상)",
+      "syntheticOnly": true
+    },
+    "stop": false,
+    "step1": {
+      "topic": "캠퍼스 시설 불편 신고 접수 창구 정리",
+      "targetUser": "한빛대학교(가상) 재학생·교직원",
+      "observation": "연수 시연용 가상 시나리오: 야간에 강의실 조명이 꺼진 것을 본 학생이 어느 창구로 알려야 할지 몰라 학과 사무실·시설 게시판·단체 채팅방을 전전한다고 가정한다. 어디에·무엇을·얼마나 급한지 한 번에 전달할 양식과 처리 기한 안내가 없어 접수가 늦어진다는 관찰이다.",
+      "evidence": [
+        "가상 관찰 1: 고장 위치를 말로 설명하기 어려워 사진과 함께 건물·층·호실을 적고 싶어 한다(연수용 예시).",
+        "가상 관찰 2: 익명을 원하는 학생이 있어 이름·연락처를 필수로 받으면 신고를 포기한다(연수용 예시).",
+        "가상 관찰 3: 긴급도에 따라 처리 기한이 다르다는 안내가 없어 처리 여부를 알 수 없다(연수용 예시)."
+      ]
+    },
+    "step2": {
+      "who": "야간에 강의실 시설 고장을 겪은 재학생",
+      "need": "건물·층·호실·시설 유형·긴급도를 한 화면에서 익명으로도 접수하고",
+      "insight": "접수 즉시 담당 부서와 처리 기한을 안내받을 수 있는 신고 양식을 만든다",
+      "statement": "How might we — 야간에 강의실 시설 고장을 겪은 재학생이 건물·층·호실·시설 유형·긴급도를 한 화면에서 익명으로도 접수하고, 접수 즉시 담당 부서와 처리 기한을 안내받을 수 있는 신고 양식을 만들면 어떻게 될까?"
+    },
+    "step3": {
+      "criteria": [
+        {
+          "id": "c1",
+          "name": "문제 적합성",
+          "weight": 3
+        },
+        {
+          "id": "c2",
+          "name": "실현 가능성",
+          "weight": 3
+        },
+        {
+          "id": "c3",
+          "name": "차별성",
+          "weight": 2
+        },
+        {
+          "id": "c4",
+          "name": "비용 효율",
+          "weight": 2
+        }
+      ],
+      "ideas": [
+        {
+          "id": "i1",
+          "title": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+          "desc": "로컬 HTML 폼으로 위치·시설 유형·긴급도·상세 설명을 받고, 익명 선택 시 연락처를 받지 않으며 긴급도별 처리 기한을 안내한다.",
+          "scores": {
+            "c1": 5,
+            "c2": 5,
+            "c3": 4,
+            "c4": 4
+          }
+        },
+        {
+          "id": "i2",
+          "title": "단체 채팅방 신고 봇",
+          "desc": "채팅방에 명령어를 입력하면 접수하는 봇. 봇 계정과 서버 운영이 필요하다.",
+          "scores": {
+            "c1": 4,
+            "c2": 3,
+            "c3": 4,
+            "c4": 3
+          }
+        },
+        {
+          "id": "i3",
+          "title": "복도 게시판 QR 접수",
+          "desc": "게시판에 붙은 QR로 간단한 설문을 받는 방식. 위치 설명과 처리 상태 안내가 약하다.",
+          "scores": {
+            "c1": 3,
+            "c2": 4,
+            "c3": 2,
+            "c4": 5
+          }
+        }
+      ],
+      "chosenIdeaId": "i1",
+      "result": {
+        "ok": true,
+        "totalWeight": 10,
+        "maxScore": 50,
+        "formula": "가중 점수 = Σ(가중치 × 점수) ÷ (Σ가중치 × 5) × 100",
+        "rows": [
+          {
+            "index": 0,
+            "title": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+            "rawScore": 46,
+            "maxScore": 50,
+            "percent": 92,
+            "breakdown": [
+              {
+                "criterionId": "c1",
+                "name": "문제 적합성",
+                "weight": 3,
+                "score": 5,
+                "contrib": 15
+              },
+              {
+                "criterionId": "c2",
+                "name": "실현 가능성",
+                "weight": 3,
+                "score": 5,
+                "contrib": 15
+              },
+              {
+                "criterionId": "c3",
+                "name": "차별성",
+                "weight": 2,
+                "score": 4,
+                "contrib": 8
+              },
+              {
+                "criterionId": "c4",
+                "name": "비용 효율",
+                "weight": 2,
+                "score": 4,
+                "contrib": 8
+              }
+            ],
+            "rank": 1
+          },
+          {
+            "index": 1,
+            "title": "단체 채팅방 신고 봇",
+            "rawScore": 35,
+            "maxScore": 50,
+            "percent": 70,
+            "breakdown": [
+              {
+                "criterionId": "c1",
+                "name": "문제 적합성",
+                "weight": 3,
+                "score": 4,
+                "contrib": 12
+              },
+              {
+                "criterionId": "c2",
+                "name": "실현 가능성",
+                "weight": 3,
+                "score": 3,
+                "contrib": 9
+              },
+              {
+                "criterionId": "c3",
+                "name": "차별성",
+                "weight": 2,
+                "score": 4,
+                "contrib": 8
+              },
+              {
+                "criterionId": "c4",
+                "name": "비용 효율",
+                "weight": 2,
+                "score": 3,
+                "contrib": 6
+              }
+            ],
+            "rank": 2
+          },
+          {
+            "index": 2,
+            "title": "복도 게시판 QR 접수",
+            "rawScore": 35,
+            "maxScore": 50,
+            "percent": 70,
+            "breakdown": [
+              {
+                "criterionId": "c1",
+                "name": "문제 적합성",
+                "weight": 3,
+                "score": 3,
+                "contrib": 9
+              },
+              {
+                "criterionId": "c2",
+                "name": "실현 가능성",
+                "weight": 3,
+                "score": 4,
+                "contrib": 12
+              },
+              {
+                "criterionId": "c3",
+                "name": "차별성",
+                "weight": 2,
+                "score": 2,
+                "contrib": 4
+              },
+              {
+                "criterionId": "c4",
+                "name": "비용 효율",
+                "weight": 2,
+                "score": 5,
+                "contrib": 10
+              }
+            ],
+            "rank": 3
+          }
+        ],
+        "ranking": [
+          {
+            "index": 0,
+            "title": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+            "percent": 92,
+            "rank": 1
+          },
+          {
+            "index": 1,
+            "title": "단체 채팅방 신고 봇",
+            "percent": 70,
+            "rank": 2
+          },
+          {
+            "index": 2,
+            "title": "복도 게시판 QR 접수",
+            "percent": 70,
+            "rank": 3
+          }
+        ],
+        "winnerIndex": 0,
+        "winnerTitle": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+        "winnerPercent": 92,
+        "tie": false
+      }
+    },
+    "step4": {
+      "similar": [
+        {
+          "name": "학과 사무실 유선 연락(가상 사례)",
+          "what": "전화로 고장을 알리고 메모로 전달",
+          "difference": "근무 시간에만 받고 위치·사진 기록이 남지 않으며 처리 기한 안내가 없다."
+        },
+        {
+          "name": "일반 민원 접수 앱(가상 사례)",
+          "what": "지자체·기관 민원 접수와 진행 조회",
+          "difference": "로그인·실명 인증과 개인정보 수집이 기본이라 익명 신고가 어렵고 교내 시설 유형과 맞지 않는다."
+        }
+      ],
+      "objections": [
+        {
+          "objection": "사진에 얼굴·학번이 찍히면 개인정보가 새어 나가지 않을까?",
+          "response": "사진은 선택 항목으로 두고 \"개인정보가 보이면 가린 뒤 올려 주세요\" 안내를 넣는다. 익명 신고 시 연락처 입력을 비활성화한다."
+        },
+        {
+          "objection": "실제 학교 시스템과 연결되지 않으면 의미가 없는 것 아닐까?",
+          "response": "연수 시연용 시제품이며 실제 접수 연동은 하지 않는다. 대신 접수번호와 처리 단계·기한 안내로 흐름을 검증한다."
+        }
+      ]
+    },
+    "step5": {
+      "requirements": [
+        {
+          "text": "위치(건물·층·호실), 시설 유형, 긴급도, 상세 설명을 입력할 수 있다.",
+          "acceptance": "필수 항목 6개(건물·층·호실·시설 유형·긴급도·상세 설명)를 비우고 제출하면 오류 안내와 함께 첫 오류 항목으로 포커스가 이동한다."
+        },
+        {
+          "text": "익명 신고를 선택할 수 있다.",
+          "acceptance": "익명을 체크하면 연락처 입력이 비활성화되고 이름·연락처를 받지 않는다는 안내가 보인다."
+        },
+        {
+          "text": "긴급도별 처리 절차와 기한을 안내한다.",
+          "acceptance": "긴급 24시간·보통 3영업일·낮음 7영업일 안내와 접수→배정→처리→완료 4단계가 화면에 보인다."
+        },
+        {
+          "text": "접근성과 모바일 사용성을 지킨다.",
+          "acceptance": "모든 입력에 label이 연결되고 640px 이하에서 1열로 접히며 키보드만으로 제출할 수 있다."
+        }
+      ]
+    },
+    "step6": {
+      "problemId": "problem-01-campus-facility-report",
+      "features": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous",
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "artifactKey": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile",
+      "custom": {
+        "title": "",
+        "intro": "",
+        "submitLabel": "제출",
+        "successMessage": "접수되었습니다. (로컬 시제품)",
+        "fields": []
+      },
+      "artifact": {
+        "key": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile",
+        "html": "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>캠퍼스 시설 불편 신고 (가상 시제품)</title>\n<style>\n\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: system-ui, -apple-system, \"Apple SD Gothic Neo\", \"Malgun Gothic\", sans-serif; color: #1f2933; background: #f5f7fa; line-height: 1.6; }\nmain { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }\n.hero, header:not(.hero) { max-width: 760px; margin: 0 auto; padding: 20px 16px 0; }\n.card { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 24px; margin-bottom: 20px; }\nh1 { font-size: 1.5rem; margin: 0 0 8px; }\nh2 { font-size: 1.2rem; margin: 0 0 12px; }\n.lead { color: #334e68; }\n.muted, .hint { color: #52606d; font-size: 0.9rem; }\n.field { margin-bottom: 16px; }\n.label { font-weight: 600; margin: 0 0 6px; }\ninput[type=\"text\"], input[type=\"tel\"], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; background: #fff; }\n.options { display: flex; flex-wrap: wrap; gap: 8px; }\n.opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid #bcccdc; border-radius: 8px; }\n.check { display: flex; align-items: center; gap: 8px; }\n.actions { margin-top: 20px; }\nbutton { background: #1f6feb; color: #ffffff; border: 0; border-radius: 8px; padding: 12px 20px; font: inherit; font-weight: 600; cursor: pointer; }\nbutton:disabled { background: #8da2b5; cursor: not-allowed; }\n.status { margin-top: 12px; min-height: 1.5em; font-weight: 600; color: #1a4d2e; }\n.status.error { color: #8a1c1c; }\nol.steps li { margin-bottom: 6px; }\ntable { border-collapse: collapse; width: 100%; }\nth, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }\n\n.skip { position: absolute; left: -9999px; top: 0; background: #1f6feb; color: #fff; padding: 8px 12px; }\n.skip:focus { left: 8px; z-index: 10; }\n:focus-visible { outline: 3px solid #0b3d91; outline-offset: 2px; }\ninput:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 3px solid #0b3d91; outline-offset: 2px; }\n@media (max-width: 640px) {\n  main { padding: 12px 10px 32px; }\n  .card { padding: 16px; }\n  button, .opt { min-height: 44px; }\n  .options { flex-direction: column; align-items: stretch; }\n}\n\n.invalid { border-color: #b42318 !important; }\n\n</style>\n</head>\n<body>\n<a class=\"skip\" href=\"#report-form\">본문 바로가기</a>\n<header class=\"hero\" id=\"guide\">\n  <h1>캠퍼스 시설 불편 신고</h1>\n  <p class=\"lead\">한빛대학교(가상) 재학생·교직원이 교내 시설 불편을 접수하면 담당 부서가 처리 상태를 안내합니다.</p>\n  <p class=\"muted\">신고 범위: 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·강의실 비품</p>\n</header>\n<main id=\"main\">\n\n    <section class=\"card\" id=\"report\">\n      <h2>불편 시설 신고서</h2>\n      <p class=\"muted\">* 표시는 필수 입력 항목입니다.</p>\n      <form id=\"report-form\" novalidate>\n      <div class=\"field\">\n        <label for=\"building\">건물 *</label>\n        <input id=\"building\" name=\"building\" type=\"text\" placeholder=\"예: 한빛관\" autocomplete=\"off\" required>\n      </div>\n      <div class=\"field\">\n        <label for=\"floor\">층 *</label>\n        <input id=\"floor\" name=\"floor\" type=\"text\" inputmode=\"numeric\" placeholder=\"예: 3\" required>\n      </div>\n      <div class=\"field\">\n        <label for=\"room\">호실·구역 *</label>\n        <input id=\"room\" name=\"room\" type=\"text\" placeholder=\"예: 302호 앞 복도\" required aria-describedby=\"room-hint\">\n        <p class=\"hint\" id=\"room-hint\">호실을 모르면 가까운 출입구나 층 안내판 기준으로 적어 주세요.</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"category\">시설 유형 *</label>\n        <select id=\"category\" name=\"category\" required>\n          <option value=\"\">선택해 주세요</option>\n          <option value=\"lighting\">조명</option>\n          <option value=\"hvac\">냉난방</option>\n          <option value=\"water\">수도·배수</option>\n          <option value=\"wifi\">무선 인터넷</option>\n          <option value=\"door\">출입문·잠금장치</option>\n          <option value=\"elevator\">엘리베이터</option>\n          <option value=\"other\">기타</option>\n        </select>\n      </div>\n      <fieldset class=\"field\">\n        <legend>긴급도 *</legend>\n        <div class=\"options\" role=\"radiogroup\" aria-label=\"긴급도\">\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"urgent\" required> 긴급</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"normal\" required> 보통</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"low\" required> 낮음</label>\n        </div>\n      </fieldset>\n      <div class=\"field\">\n        <label for=\"detail\">상세 설명 *</label>\n        <textarea id=\"detail\" name=\"detail\" rows=\"4\" placeholder=\"언제부터 어떤 불편이 있었는지 적어 주세요.\" required aria-describedby=\"detail-hint\"></textarea>\n        <p class=\"hint\" id=\"detail-hint\">최소 10자 이상 적어 주세요.</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"photo\">사진 첨부 (선택)</label>\n        <input id=\"photo\" name=\"photo\" type=\"file\" accept=\"image/*\" aria-describedby=\"photo-hint\">\n        <p class=\"hint\" id=\"photo-hint\">얼굴·학번 등 개인정보가 보이면 가린 뒤 올려 주세요. (최대 1장, 가상 시제품)</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"contact\">연락처 (선택)</label>\n        <input id=\"contact\" name=\"contact\" type=\"tel\" inputmode=\"tel\" placeholder=\"처리 결과를 받을 연락처(선택)\" autocomplete=\"off\" aria-describedby=\"contact-hint\">\n        <p class=\"hint\" id=\"contact-hint\">익명으로 신고하면 연락처를 받지 않습니다.</p>\n      </div>\n      <div class=\"field check\">\n        <input id=\"anonymous\" name=\"anonymous\" type=\"checkbox\" value=\"yes\">\n        <label for=\"anonymous\">익명으로 신고하기 (이름·연락처를 수집하지 않습니다)</label>\n      </div>\n        <div class=\"actions\">\n          <button id=\"submit-btn\" type=\"submit\">신고 접수</button>\n        </div>\n        <div id=\"form-status\" class=\"status\" role=\"status\" aria-live=\"polite\"></div>\n      </form>\n    </section>\n<section class=\"card\" id=\"process\">\n  <h2>접수·처리 절차와 처리 기한</h2>\n  <ol class=\"steps\">\n    <li><strong>접수</strong>: 신고서 제출 시 접수번호 발급</li>\n    <li><strong>담당 부서 배정</strong>: 시설 유형에 따라 시설관리팀 또는 정보전산팀 배정</li>\n    <li><strong>처리</strong>: 현장 확인 후 조치 및 상태 갱신</li>\n    <li><strong>완료 알림</strong>: 완료 시 결과 안내</li>\n  </ol>\n  <table>\n    <caption>긴급도별 처리 기한(가상 시제품 기준)</caption>\n    <thead><tr><th scope=\"col\">긴급도</th><th scope=\"col\">처리 기한</th></tr></thead>\n    <tbody>\n      <tr><td>긴급</td><td>접수 후 24시간 이내</td></tr>\n      <tr><td>보통</td><td>3영업일 이내</td></tr>\n      <tr><td>낮음</td><td>7영업일 이내</td></tr>\n    </tbody>\n  </table>\n</section>\n<section class=\"card\" id=\"privacy\">\n  <h2>익명 신고와 개인정보 보호</h2>\n  <ul>\n    <li>익명 신고를 선택하면 이름·연락처를 수집하지 않습니다.</li>\n    <li>연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용합니다.</li>\n    <li>수집한 개인정보는 처리 담당 부서 외 제3자에게 제공하지 않습니다.</li>\n    <li>처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기합니다(가상 시제품 기준).</li>\n    <li>사진에 얼굴·학번 등 개인정보가 보이면 가려서 올려 주세요.</li>\n  </ul>\n</section>\n</main>\n<script>\n\n(function () {\n  var form = document.getElementById('report-form');\n  var statusEl = document.getElementById('form-status');\n  var btn = document.getElementById('submit-btn');\n  var submitting = false;\n  var requiredIds = ['building', 'floor', 'room', 'category', 'detail'];\n\n  function setStatus(message, isError) {\n    statusEl.textContent = message;\n    statusEl.classList.toggle('error', !!isError);\n  }\n\n  form.addEventListener('submit', function (ev) {\n    ev.preventDefault();\n    if (submitting) { return; }\n    var firstInvalid = null;\n    requiredIds.forEach(function (id) {\n      var el = document.getElementById(id);\n      var empty = !el || !el.value || !el.value.trim();\n      if (el) { el.classList.toggle('invalid', empty); }\n      if (empty && !firstInvalid) { firstInvalid = el; }\n    });\n    var urgency = form.querySelector('input[name=\"urgency\"]:checked');\n    if (!urgency) {\n      if (!firstInvalid) { firstInvalid = form.querySelector('input[name=\"urgency\"]'); }\n      setStatus('오류: 긴급도를 선택해 주세요.', true);\n    }\n    if (firstInvalid) {\n      setStatus(statusEl.textContent || '오류: 필수 항목을 모두 입력해 주세요.', true);\n      if (firstInvalid.focus) { firstInvalid.focus(); }\n      return;\n    }\n    submitting = true;\n    btn.disabled = true;\n    btn.textContent = '제출 중…';\n    setStatus('제출 중입니다…', false);\n    window.setTimeout(function () {\n      submitting = false;\n      btn.disabled = false;\n      btn.textContent = '신고 접수';\n      setStatus('접수되었습니다. 가상 접수번호 HB-0000 (오프라인 시제품이라 실제 전송은 없습니다).', false);\n    }, 300);\n  });\n\n  document.getElementById('anonymous').addEventListener('change', function (ev) {\n    var contact = document.getElementById('contact');\n    if (ev.target.checked) {\n      contact.value = '';\n      contact.disabled = true;\n    } else {\n      contact.disabled = false;\n    }\n  });\n})();\n\n</script>\n</body>\n</html>\n",
+        "md": "# 캠퍼스 시설 불편 신고\n\n> 가상 시제품 안내: 이 문서와 HTML은 한빛대학교(가상)의 시설 신고 흐름을 설명하는 예시이며 실제 학교 시스템과 연결되지 않습니다.\n\n## 1. 목적과 대상\n- **목적**: 캠퍼스 시설 불편을 빠르게 접수하고 담당 부서가 처리 상태를 알 수 있도록 한다.\n- **대상**: 한빛대학교 재학생·교직원\n- **신고 범위**: 교내 건물의 조명, 냉난방, 수도·배수, 무선 인터넷, 출입문·잠금장치, 엘리베이터, 강의실·화장실 비품\n- **운영 원칙**: 접수 즉시 담당 부서를 지정하고, 처리 단계를 신고자에게 안내한다.\n\n## 2. 입력 항목\n| 항목 | 필수 | 설명 |\n|---|---|---|\n| 위치(건물) | 필수 | 예: 한빛관 |\n| 위치(층) | 필수 | 예: 3 |\n| 위치(호실·구역) | 필수 | 예: 302호 앞 복도 |\n| 시설 유형 | 필수 | 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·기타 |\n| 긴급도 | 필수 | 긴급·보통·낮음 |\n| 상세 설명 | 필수 | 10자 이상, 언제부터 어떤 불편이 있었는지 |\n| 사진 첨부 | 선택 | 1장, 개인정보가 보이면 가림 |\n| 연락처 | 선택 | 처리 결과 알림용, 익명 신고 시 수집하지 않음 |\n| 익명 신고 | 선택 | 체크 시 이름·연락처 미수집 |\n\n## 3. 접수·처리 절차와 처리 기한\n1. **접수**: 신고서 제출 시 접수번호를 발급한다.\n2. **담당 부서 배정**: 시설 유형에 따라 시설관리팀 또는 정보전산팀에 배정한다.\n3. **처리**: 담당자가 현장 확인 후 조치하고 처리 상태를 갱신한다.\n4. **완료 알림**: 완료 시 접수 화면과 연락처(입력한 경우)로 결과를 안내한다.\n\n| 긴급도 | 처리 기한(가상 시제품 기준) |\n|---|---|\n| 긴급 | 접수 후 24시간 이내 |\n| 보통 | 3영업일 이내 |\n| 낮음 | 7영업일 이내 |\n\n처리 상태는 `접수 → 배정 → 처리 중 → 완료` 4단계로 표시한다.\n\n## 4. 익명 신고와 개인정보 보호\n- **익명 신고**: '익명으로 신고하기'를 선택하면 이름·연락처를 수집하지 않는다.\n- **최소 수집**: 연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용한다.\n- **제3자 제공 없음**: 수집한 정보는 시설 처리 담당 부서 외에 제공하지 않는다.\n- **보관·파기**: 처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기한다(가상 시제품 기준).\n- **사진 주의**: 얼굴·학번 등 개인정보가 보이는 사진은 가려서 첨부하도록 안내한다.\n\n## 5. 입력 검증과 제출 안내\n- 필수 항목(건물·층·호실·시설 유형·긴급도·상세 설명)이 비어 있으면 첫 오류 항목으로 포커스를 이동하고 오류 메시지를 표시한다.\n- 제출 중에는 버튼을 비활성화해 **중복 제출 방지**를 보장한다.\n- 성공 시 가상 접수번호(HB-0000)와 다음 안내를 표시하고, 실패·검증 오류 시 `role=\"status\"` 영역에 오류를 알린다.\n\n## 6. 접근성과 모바일 사용성\n- 모든 입력에 `<label for>`를 연결하고, 힌트는 `aria-describedby`로 연결한다.\n- 건너뛰기 링크, `:focus-visible` 포커스 표시, 충분한 색 대비(4.5:1 이상)를 적용한다.\n- 640px 이하 화면에서 1열로 접히고 버튼·선택지는 최소 44px 높이를 유지한다.\n- 키보드만으로 모든 항목을 입력·제출할 수 있다.\n"
+      }
+    },
+    "step7": {
+      "reviews": [
+        {
+          "reviewer": "가상 검토자 (QUALITY-02 루브릭)",
+          "score": 0,
+          "passed": false,
+          "defects": [
+            {
+              "criterionId": "scope_goal",
+              "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+              "severity": "critical",
+              "hint": "안내 섹션 추가"
+            },
+            {
+              "criterionId": "intake_fields",
+              "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+              "severity": "critical",
+              "hint": "입력 항목 표와 폼 추가"
+            },
+            {
+              "criterionId": "privacy_anonymous",
+              "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+              "severity": "critical",
+              "hint": "개인정보 안내 추가"
+            },
+            {
+              "criterionId": "process_sla",
+              "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+              "severity": "major",
+              "hint": "절차와 SLA 추가"
+            },
+            {
+              "criterionId": "validation_feedback",
+              "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+              "severity": "major",
+              "hint": "검증 스크립트와 상태 영역 추가"
+            },
+            {
+              "criterionId": "accessibility_mobile",
+              "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+              "severity": "major",
+              "hint": "접근성/반응형 보강"
+            }
+          ],
+          "note": "v1",
+          "ts": "2026-12-20T08:42:33.620Z",
+          "version": 1
+        },
+        {
+          "reviewer": "가상 검토자 (QUALITY-02 루브릭)",
+          "score": 50,
+          "passed": false,
+          "defects": [
+            {
+              "criterionId": "process_sla",
+              "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+              "severity": "major",
+              "hint": "절차와 SLA 추가"
+            },
+            {
+              "criterionId": "validation_feedback",
+              "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+              "severity": "major",
+              "hint": "검증 스크립트와 상태 영역 추가"
+            },
+            {
+              "criterionId": "accessibility_mobile",
+              "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+              "severity": "major",
+              "hint": "접근성/반응형 보강"
+            }
+          ],
+          "note": "v2",
+          "ts": "2026-12-20T08:42:33.622Z",
+          "version": 2
+        },
+        {
+          "reviewer": "가상 검토자 (QUALITY-02 루브릭)",
+          "score": 100,
+          "passed": true,
+          "defects": [],
+          "note": "v3",
+          "ts": "2026-12-20T08:42:33.622Z",
+          "version": 3
+        }
+      ]
+    },
+    "step8": {
+      "loop": {
+        "policy": {
+          "maxRounds": 3,
+          "maxFixesPerRound": 3,
+          "budgetLimitKrw": 0,
+          "roundCostKrw": 0,
+          "rollbackTolerance": 0,
+          "passEarlyExit": true,
+          "currency": "KRW"
+        },
+        "status": "APPROVED",
+        "outcome": "PASS",
+        "rounds": [
+          {
+            "version": 1,
+            "roundNo": 1,
+            "producedBy": "draft",
+            "requestedDefectIds": [],
+            "claimedFixedIds": [],
+            "changes": [],
+            "evaluation": {
+              "score": 0,
+              "passed": false,
+              "defects": [
+                {
+                  "criterionId": "scope_goal",
+                  "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+                  "severity": "critical",
+                  "hint": "안내 섹션 추가"
+                },
+                {
+                  "criterionId": "intake_fields",
+                  "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+                  "severity": "critical",
+                  "hint": "입력 항목 표와 폼 추가"
+                },
+                {
+                  "criterionId": "privacy_anonymous",
+                  "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+                  "severity": "critical",
+                  "hint": "개인정보 안내 추가"
+                },
+                {
+                  "criterionId": "process_sla",
+                  "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+                  "severity": "major",
+                  "hint": "절차와 SLA 추가"
+                },
+                {
+                  "criterionId": "validation_feedback",
+                  "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+                  "severity": "major",
+                  "hint": "검증 스크립트와 상태 영역 추가"
+                },
+                {
+                  "criterionId": "accessibility_mobile",
+                  "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+                  "severity": "major",
+                  "hint": "접근성/반응형 보강"
+                }
+              ],
+              "notes": ""
+            },
+            "regressions": [],
+            "degraded": false,
+            "rolledBack": false,
+            "effectivePassed": false,
+            "costKrw": 0,
+            "artifactKey": ""
+          },
+          {
+            "version": 2,
+            "roundNo": 2,
+            "producedBy": "fix",
+            "requestedDefectIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ],
+            "claimedFixedIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ],
+            "changes": [
+              "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+              "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+              "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+            ],
+            "evaluation": {
+              "score": 50,
+              "passed": false,
+              "defects": [
+                {
+                  "criterionId": "process_sla",
+                  "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+                  "severity": "major",
+                  "hint": "절차와 SLA 추가"
+                },
+                {
+                  "criterionId": "validation_feedback",
+                  "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+                  "severity": "major",
+                  "hint": "검증 스크립트와 상태 영역 추가"
+                },
+                {
+                  "criterionId": "accessibility_mobile",
+                  "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+                  "severity": "major",
+                  "hint": "접근성/반응형 보강"
+                }
+              ],
+              "notes": ""
+            },
+            "regressions": [],
+            "degraded": false,
+            "rolledBack": false,
+            "effectivePassed": false,
+            "costKrw": 0,
+            "artifactKey": "scope_goal|intake_fields|privacy_anonymous"
+          },
+          {
+            "version": 3,
+            "roundNo": 3,
+            "producedBy": "fix",
+            "requestedDefectIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "claimedFixedIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "changes": [
+              "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+              "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+              "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+            ],
+            "evaluation": {
+              "score": 100,
+              "passed": true,
+              "defects": [],
+              "notes": ""
+            },
+            "regressions": [],
+            "degraded": false,
+            "rolledBack": false,
+            "effectivePassed": true,
+            "costKrw": 0,
+            "artifactKey": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile"
+          }
+        ],
+        "roundsRun": 3,
+        "revisionCount": 2,
+        "defectsFixedTotal": 6,
+        "rollbackCount": 0,
+        "regressionCount": 0,
+        "bestVersion": 3,
+        "finalVersion": 3,
+        "approval": {
+          "approved": true,
+          "approver": "연수 담당 교사(가상 예제)",
+          "note": "완주 예제 승인",
+          "decidedAt": "2026-12-20T00:00:00.000Z"
+        },
+        "haltReason": null,
+        "totalCostKrw": 0,
+        "pendingDefectIds": [],
+        "fixedEver": [
+          "scope_goal",
+          "intake_fields",
+          "privacy_anonymous",
+          "process_sla",
+          "validation_feedback",
+          "accessibility_mobile"
+        ],
+        "baselineDefectIds": [],
+        "log": [
+          {
+            "seq": 1,
+            "ts": "2026-12-20T08:42:33.620Z",
+            "stage": "round_start",
+            "round": 1,
+            "costChargedKrw": 0,
+            "totalCostKrw": 0
+          },
+          {
+            "seq": 2,
+            "ts": "2026-12-20T08:42:33.620Z",
+            "stage": "evaluate_done",
+            "round": 1,
+            "score": 0,
+            "evaluatorPassed": false,
+            "effectivePassed": false,
+            "defectIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous",
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "regressions": []
+          },
+          {
+            "seq": 3,
+            "ts": "2026-12-20T08:42:33.620Z",
+            "stage": "new_best",
+            "round": 1,
+            "score": 0
+          },
+          {
+            "seq": 4,
+            "ts": "2026-12-20T08:42:33.620Z",
+            "stage": "next_fix_targets",
+            "round": 1,
+            "targetDefectIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ]
+          },
+          {
+            "seq": 5,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "round_start",
+            "round": 2,
+            "costChargedKrw": 0,
+            "totalCostKrw": 0
+          },
+          {
+            "seq": 6,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "fix_done",
+            "round": 2,
+            "targetDefectIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ],
+            "claimedFixedIds": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ],
+            "changes": [
+              "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+              "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+              "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+            ]
+          },
+          {
+            "seq": 7,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "evaluate_done",
+            "round": 2,
+            "score": 50,
+            "evaluatorPassed": false,
+            "effectivePassed": false,
+            "defectIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "regressions": []
+          },
+          {
+            "seq": 8,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "defects_resolved_confirmed",
+            "round": 2,
+            "resolved": [
+              "scope_goal",
+              "intake_fields",
+              "privacy_anonymous"
+            ]
+          },
+          {
+            "seq": 9,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "new_best",
+            "round": 2,
+            "score": 50
+          },
+          {
+            "seq": 10,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "next_fix_targets",
+            "round": 2,
+            "targetDefectIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ]
+          },
+          {
+            "seq": 11,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "round_start",
+            "round": 3,
+            "costChargedKrw": 0,
+            "totalCostKrw": 0
+          },
+          {
+            "seq": 12,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "fix_done",
+            "round": 3,
+            "targetDefectIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "claimedFixedIds": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ],
+            "changes": [
+              "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+              "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+              "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+            ]
+          },
+          {
+            "seq": 13,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "evaluate_done",
+            "round": 3,
+            "score": 100,
+            "evaluatorPassed": true,
+            "effectivePassed": true,
+            "defectIds": [],
+            "regressions": []
+          },
+          {
+            "seq": 14,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "defects_resolved_confirmed",
+            "round": 3,
+            "resolved": [
+              "process_sla",
+              "validation_feedback",
+              "accessibility_mobile"
+            ]
+          },
+          {
+            "seq": 15,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "early_exit_pass",
+            "round": 3,
+            "remainingRounds": 0
+          },
+          {
+            "seq": 16,
+            "ts": "2026-12-20T08:42:33.622Z",
+            "stage": "approval_gate",
+            "status": "AWAITING_APPROVAL",
+            "outcome": "PASS",
+            "finalVersion": 3,
+            "autoApprove": false
+          },
+          {
+            "seq": 17,
+            "ts": "2026-12-20T08:42:33.624Z",
+            "stage": "approval_decision",
+            "status": "APPROVED",
+            "approved": true,
+            "approver": "연수 담당 교사(가상 예제)"
+          }
+        ]
+      },
+      "pendingFix": null,
+      "versionArtifacts": {
+        "1": {
+          "key": "",
+          "html": "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>캠퍼스 시설 불편 신고 (가상 시제품)</title>\n<style>\n\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: system-ui, -apple-system, \"Apple SD Gothic Neo\", \"Malgun Gothic\", sans-serif; color: #1f2933; background: #f5f7fa; line-height: 1.6; }\nmain { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }\n.hero, header:not(.hero) { max-width: 760px; margin: 0 auto; padding: 20px 16px 0; }\n.card { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 24px; margin-bottom: 20px; }\nh1 { font-size: 1.5rem; margin: 0 0 8px; }\nh2 { font-size: 1.2rem; margin: 0 0 12px; }\n.lead { color: #334e68; }\n.muted, .hint { color: #52606d; font-size: 0.9rem; }\n.field { margin-bottom: 16px; }\n.label { font-weight: 600; margin: 0 0 6px; }\ninput[type=\"text\"], input[type=\"tel\"], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; background: #fff; }\n.options { display: flex; flex-wrap: wrap; gap: 8px; }\n.opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid #bcccdc; border-radius: 8px; }\n.check { display: flex; align-items: center; gap: 8px; }\n.actions { margin-top: 20px; }\nbutton { background: #1f6feb; color: #ffffff; border: 0; border-radius: 8px; padding: 12px 20px; font: inherit; font-weight: 600; cursor: pointer; }\nbutton:disabled { background: #8da2b5; cursor: not-allowed; }\n.status { margin-top: 12px; min-height: 1.5em; font-weight: 600; color: #1a4d2e; }\n.status.error { color: #8a1c1c; }\nol.steps li { margin-bottom: 6px; }\ntable { border-collapse: collapse; width: 100%; }\nth, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }\n\n</style>\n</head>\n<body>\n<header><h1>캠퍼스 시설 불편 신고</h1></header>\n<main id=\"main\">\n\n    <section class=\"card\" id=\"report\">\n      <h2>불편 시설 신고</h2>\n      <p>불편한 시설이 있으면 아래에 적어 주세요.</p>\n      <form>\n        <p>위치</p>\n        <input type=\"text\" name=\"simple-location\">\n        <p>내용</p>\n        <textarea name=\"simple-detail\"></textarea>\n        <button type=\"submit\">보내기</button>\n      </form>\n    </section>\n</main>\n</body>\n</html>\n",
+          "md": "# 캠퍼스 시설 불편 신고\n\n불편한 시설이 있으면 아래 양식으로 적어 주세요.\n\n- 위치:\n- 내용:\n"
+        },
+        "2": {
+          "key": "scope_goal|intake_fields|privacy_anonymous",
+          "html": "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>캠퍼스 시설 불편 신고 (가상 시제품)</title>\n<style>\n\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: system-ui, -apple-system, \"Apple SD Gothic Neo\", \"Malgun Gothic\", sans-serif; color: #1f2933; background: #f5f7fa; line-height: 1.6; }\nmain { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }\n.hero, header:not(.hero) { max-width: 760px; margin: 0 auto; padding: 20px 16px 0; }\n.card { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 24px; margin-bottom: 20px; }\nh1 { font-size: 1.5rem; margin: 0 0 8px; }\nh2 { font-size: 1.2rem; margin: 0 0 12px; }\n.lead { color: #334e68; }\n.muted, .hint { color: #52606d; font-size: 0.9rem; }\n.field { margin-bottom: 16px; }\n.label { font-weight: 600; margin: 0 0 6px; }\ninput[type=\"text\"], input[type=\"tel\"], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; background: #fff; }\n.options { display: flex; flex-wrap: wrap; gap: 8px; }\n.opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid #bcccdc; border-radius: 8px; }\n.check { display: flex; align-items: center; gap: 8px; }\n.actions { margin-top: 20px; }\nbutton { background: #1f6feb; color: #ffffff; border: 0; border-radius: 8px; padding: 12px 20px; font: inherit; font-weight: 600; cursor: pointer; }\nbutton:disabled { background: #8da2b5; cursor: not-allowed; }\n.status { margin-top: 12px; min-height: 1.5em; font-weight: 600; color: #1a4d2e; }\n.status.error { color: #8a1c1c; }\nol.steps li { margin-bottom: 6px; }\ntable { border-collapse: collapse; width: 100%; }\nth, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }\n\n</style>\n</head>\n<body>\n<header class=\"hero\" id=\"guide\">\n  <h1>캠퍼스 시설 불편 신고</h1>\n  <p class=\"lead\">한빛대학교(가상) 재학생·교직원이 교내 시설 불편을 접수하면 담당 부서가 처리 상태를 안내합니다.</p>\n  <p class=\"muted\">신고 범위: 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·강의실 비품</p>\n</header>\n<main id=\"main\">\n\n    <section class=\"card\" id=\"report\">\n      <h2>불편 시설 신고서</h2>\n      <p class=\"muted\">* 표시는 필수 입력 항목입니다.</p>\n      <form id=\"report-form\" novalidate>\n      <div class=\"field\">\n        <p class=\"label\">건물 *</p>\n        <input id=\"building\" name=\"building\" type=\"text\" placeholder=\"예: 한빛관\" autocomplete=\"off\">\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">층 *</p>\n        <input id=\"floor\" name=\"floor\" type=\"text\" inputmode=\"numeric\" placeholder=\"예: 3\">\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">호실·구역 *</p>\n        <input id=\"room\" name=\"room\" type=\"text\" placeholder=\"예: 302호 앞 복도\">\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">시설 유형 *</p>\n        <select id=\"category\" name=\"category\">\n          <option value=\"\">선택해 주세요</option>\n          <option value=\"lighting\">조명</option>\n          <option value=\"hvac\">냉난방</option>\n          <option value=\"water\">수도·배수</option>\n          <option value=\"wifi\">무선 인터넷</option>\n          <option value=\"door\">출입문·잠금장치</option>\n          <option value=\"elevator\">엘리베이터</option>\n          <option value=\"other\">기타</option>\n        </select>\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">긴급도 *</p>\n        <div class=\"options\" role=\"radiogroup\" aria-label=\"긴급도\">\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"urgent\"> 긴급</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"normal\"> 보통</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"low\"> 낮음</label>\n        </div>\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">상세 설명 *</p>\n        <textarea id=\"detail\" name=\"detail\" rows=\"4\" placeholder=\"언제부터 어떤 불편이 있었는지 적어 주세요.\"></textarea>\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">사진 첨부 (선택)</p>\n        <input id=\"photo\" name=\"photo\" type=\"file\" accept=\"image/*\">\n      </div>\n      <div class=\"field\">\n        <p class=\"label\">연락처 (선택)</p>\n        <input id=\"contact\" name=\"contact\" type=\"tel\" inputmode=\"tel\" placeholder=\"처리 결과를 받을 연락처(선택)\" autocomplete=\"off\">\n      </div>\n      <div class=\"field check\">\n        <p class=\"label\">익명 신고</p>\n        <input id=\"anonymous\" name=\"anonymous\" type=\"checkbox\" value=\"yes\">\n        <span>익명으로 신고하기</span>\n      </div>\n        <div class=\"actions\">\n          <button id=\"submit-btn\" type=\"submit\">신고 접수</button>\n        </div>\n      </form>\n    </section>\n<section class=\"card\" id=\"privacy\">\n  <h2>익명 신고와 개인정보 보호</h2>\n  <ul>\n    <li>익명 신고를 선택하면 이름·연락처를 수집하지 않습니다.</li>\n    <li>연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용합니다.</li>\n    <li>수집한 개인정보는 처리 담당 부서 외 제3자에게 제공하지 않습니다.</li>\n    <li>처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기합니다(가상 시제품 기준).</li>\n    <li>사진에 얼굴·학번 등 개인정보가 보이면 가려서 올려 주세요.</li>\n  </ul>\n</section>\n</main>\n</body>\n</html>\n",
+          "md": "# 캠퍼스 시설 불편 신고\n\n> 가상 시제품 안내: 이 문서와 HTML은 한빛대학교(가상)의 시설 신고 흐름을 설명하는 예시이며 실제 학교 시스템과 연결되지 않습니다.\n\n## 1. 목적과 대상\n- **목적**: 캠퍼스 시설 불편을 빠르게 접수하고 담당 부서가 처리 상태를 알 수 있도록 한다.\n- **대상**: 한빛대학교 재학생·교직원\n- **신고 범위**: 교내 건물의 조명, 냉난방, 수도·배수, 무선 인터넷, 출입문·잠금장치, 엘리베이터, 강의실·화장실 비품\n- **운영 원칙**: 접수 즉시 담당 부서를 지정하고, 처리 단계를 신고자에게 안내한다.\n\n## 2. 입력 항목\n| 항목 | 필수 | 설명 |\n|---|---|---|\n| 위치(건물) | 필수 | 예: 한빛관 |\n| 위치(층) | 필수 | 예: 3 |\n| 위치(호실·구역) | 필수 | 예: 302호 앞 복도 |\n| 시설 유형 | 필수 | 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·기타 |\n| 긴급도 | 필수 | 긴급·보통·낮음 |\n| 상세 설명 | 필수 | 10자 이상, 언제부터 어떤 불편이 있었는지 |\n| 사진 첨부 | 선택 | 1장, 개인정보가 보이면 가림 |\n| 연락처 | 선택 | 처리 결과 알림용, 익명 신고 시 수집하지 않음 |\n| 익명 신고 | 선택 | 체크 시 이름·연락처 미수집 |\n\n## 4. 익명 신고와 개인정보 보호\n- **익명 신고**: '익명으로 신고하기'를 선택하면 이름·연락처를 수집하지 않는다.\n- **최소 수집**: 연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용한다.\n- **제3자 제공 없음**: 수집한 정보는 시설 처리 담당 부서 외에 제공하지 않는다.\n- **보관·파기**: 처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기한다(가상 시제품 기준).\n- **사진 주의**: 얼굴·학번 등 개인정보가 보이는 사진은 가려서 첨부하도록 안내한다.\n"
+        },
+        "3": {
+          "key": "scope_goal|intake_fields|privacy_anonymous|process_sla|validation_feedback|accessibility_mobile",
+          "html": "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>캠퍼스 시설 불편 신고 (가상 시제품)</title>\n<style>\n\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: system-ui, -apple-system, \"Apple SD Gothic Neo\", \"Malgun Gothic\", sans-serif; color: #1f2933; background: #f5f7fa; line-height: 1.6; }\nmain { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }\n.hero, header:not(.hero) { max-width: 760px; margin: 0 auto; padding: 20px 16px 0; }\n.card { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 24px; margin-bottom: 20px; }\nh1 { font-size: 1.5rem; margin: 0 0 8px; }\nh2 { font-size: 1.2rem; margin: 0 0 12px; }\n.lead { color: #334e68; }\n.muted, .hint { color: #52606d; font-size: 0.9rem; }\n.field { margin-bottom: 16px; }\n.label { font-weight: 600; margin: 0 0 6px; }\ninput[type=\"text\"], input[type=\"tel\"], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; background: #fff; }\n.options { display: flex; flex-wrap: wrap; gap: 8px; }\n.opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid #bcccdc; border-radius: 8px; }\n.check { display: flex; align-items: center; gap: 8px; }\n.actions { margin-top: 20px; }\nbutton { background: #1f6feb; color: #ffffff; border: 0; border-radius: 8px; padding: 12px 20px; font: inherit; font-weight: 600; cursor: pointer; }\nbutton:disabled { background: #8da2b5; cursor: not-allowed; }\n.status { margin-top: 12px; min-height: 1.5em; font-weight: 600; color: #1a4d2e; }\n.status.error { color: #8a1c1c; }\nol.steps li { margin-bottom: 6px; }\ntable { border-collapse: collapse; width: 100%; }\nth, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }\n\n.skip { position: absolute; left: -9999px; top: 0; background: #1f6feb; color: #fff; padding: 8px 12px; }\n.skip:focus { left: 8px; z-index: 10; }\n:focus-visible { outline: 3px solid #0b3d91; outline-offset: 2px; }\ninput:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 3px solid #0b3d91; outline-offset: 2px; }\n@media (max-width: 640px) {\n  main { padding: 12px 10px 32px; }\n  .card { padding: 16px; }\n  button, .opt { min-height: 44px; }\n  .options { flex-direction: column; align-items: stretch; }\n}\n\n.invalid { border-color: #b42318 !important; }\n\n</style>\n</head>\n<body>\n<a class=\"skip\" href=\"#report-form\">본문 바로가기</a>\n<header class=\"hero\" id=\"guide\">\n  <h1>캠퍼스 시설 불편 신고</h1>\n  <p class=\"lead\">한빛대학교(가상) 재학생·교직원이 교내 시설 불편을 접수하면 담당 부서가 처리 상태를 안내합니다.</p>\n  <p class=\"muted\">신고 범위: 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·강의실 비품</p>\n</header>\n<main id=\"main\">\n\n    <section class=\"card\" id=\"report\">\n      <h2>불편 시설 신고서</h2>\n      <p class=\"muted\">* 표시는 필수 입력 항목입니다.</p>\n      <form id=\"report-form\" novalidate>\n      <div class=\"field\">\n        <label for=\"building\">건물 *</label>\n        <input id=\"building\" name=\"building\" type=\"text\" placeholder=\"예: 한빛관\" autocomplete=\"off\" required>\n      </div>\n      <div class=\"field\">\n        <label for=\"floor\">층 *</label>\n        <input id=\"floor\" name=\"floor\" type=\"text\" inputmode=\"numeric\" placeholder=\"예: 3\" required>\n      </div>\n      <div class=\"field\">\n        <label for=\"room\">호실·구역 *</label>\n        <input id=\"room\" name=\"room\" type=\"text\" placeholder=\"예: 302호 앞 복도\" required aria-describedby=\"room-hint\">\n        <p class=\"hint\" id=\"room-hint\">호실을 모르면 가까운 출입구나 층 안내판 기준으로 적어 주세요.</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"category\">시설 유형 *</label>\n        <select id=\"category\" name=\"category\" required>\n          <option value=\"\">선택해 주세요</option>\n          <option value=\"lighting\">조명</option>\n          <option value=\"hvac\">냉난방</option>\n          <option value=\"water\">수도·배수</option>\n          <option value=\"wifi\">무선 인터넷</option>\n          <option value=\"door\">출입문·잠금장치</option>\n          <option value=\"elevator\">엘리베이터</option>\n          <option value=\"other\">기타</option>\n        </select>\n      </div>\n      <fieldset class=\"field\">\n        <legend>긴급도 *</legend>\n        <div class=\"options\" role=\"radiogroup\" aria-label=\"긴급도\">\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"urgent\" required> 긴급</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"normal\" required> 보통</label>\n          <label class=\"opt\"><input type=\"radio\" name=\"urgency\" value=\"low\" required> 낮음</label>\n        </div>\n      </fieldset>\n      <div class=\"field\">\n        <label for=\"detail\">상세 설명 *</label>\n        <textarea id=\"detail\" name=\"detail\" rows=\"4\" placeholder=\"언제부터 어떤 불편이 있었는지 적어 주세요.\" required aria-describedby=\"detail-hint\"></textarea>\n        <p class=\"hint\" id=\"detail-hint\">최소 10자 이상 적어 주세요.</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"photo\">사진 첨부 (선택)</label>\n        <input id=\"photo\" name=\"photo\" type=\"file\" accept=\"image/*\" aria-describedby=\"photo-hint\">\n        <p class=\"hint\" id=\"photo-hint\">얼굴·학번 등 개인정보가 보이면 가린 뒤 올려 주세요. (최대 1장, 가상 시제품)</p>\n      </div>\n      <div class=\"field\">\n        <label for=\"contact\">연락처 (선택)</label>\n        <input id=\"contact\" name=\"contact\" type=\"tel\" inputmode=\"tel\" placeholder=\"처리 결과를 받을 연락처(선택)\" autocomplete=\"off\" aria-describedby=\"contact-hint\">\n        <p class=\"hint\" id=\"contact-hint\">익명으로 신고하면 연락처를 받지 않습니다.</p>\n      </div>\n      <div class=\"field check\">\n        <input id=\"anonymous\" name=\"anonymous\" type=\"checkbox\" value=\"yes\">\n        <label for=\"anonymous\">익명으로 신고하기 (이름·연락처를 수집하지 않습니다)</label>\n      </div>\n        <div class=\"actions\">\n          <button id=\"submit-btn\" type=\"submit\">신고 접수</button>\n        </div>\n        <div id=\"form-status\" class=\"status\" role=\"status\" aria-live=\"polite\"></div>\n      </form>\n    </section>\n<section class=\"card\" id=\"process\">\n  <h2>접수·처리 절차와 처리 기한</h2>\n  <ol class=\"steps\">\n    <li><strong>접수</strong>: 신고서 제출 시 접수번호 발급</li>\n    <li><strong>담당 부서 배정</strong>: 시설 유형에 따라 시설관리팀 또는 정보전산팀 배정</li>\n    <li><strong>처리</strong>: 현장 확인 후 조치 및 상태 갱신</li>\n    <li><strong>완료 알림</strong>: 완료 시 결과 안내</li>\n  </ol>\n  <table>\n    <caption>긴급도별 처리 기한(가상 시제품 기준)</caption>\n    <thead><tr><th scope=\"col\">긴급도</th><th scope=\"col\">처리 기한</th></tr></thead>\n    <tbody>\n      <tr><td>긴급</td><td>접수 후 24시간 이내</td></tr>\n      <tr><td>보통</td><td>3영업일 이내</td></tr>\n      <tr><td>낮음</td><td>7영업일 이내</td></tr>\n    </tbody>\n  </table>\n</section>\n<section class=\"card\" id=\"privacy\">\n  <h2>익명 신고와 개인정보 보호</h2>\n  <ul>\n    <li>익명 신고를 선택하면 이름·연락처를 수집하지 않습니다.</li>\n    <li>연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용합니다.</li>\n    <li>수집한 개인정보는 처리 담당 부서 외 제3자에게 제공하지 않습니다.</li>\n    <li>처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기합니다(가상 시제품 기준).</li>\n    <li>사진에 얼굴·학번 등 개인정보가 보이면 가려서 올려 주세요.</li>\n  </ul>\n</section>\n</main>\n<script>\n\n(function () {\n  var form = document.getElementById('report-form');\n  var statusEl = document.getElementById('form-status');\n  var btn = document.getElementById('submit-btn');\n  var submitting = false;\n  var requiredIds = ['building', 'floor', 'room', 'category', 'detail'];\n\n  function setStatus(message, isError) {\n    statusEl.textContent = message;\n    statusEl.classList.toggle('error', !!isError);\n  }\n\n  form.addEventListener('submit', function (ev) {\n    ev.preventDefault();\n    if (submitting) { return; }\n    var firstInvalid = null;\n    requiredIds.forEach(function (id) {\n      var el = document.getElementById(id);\n      var empty = !el || !el.value || !el.value.trim();\n      if (el) { el.classList.toggle('invalid', empty); }\n      if (empty && !firstInvalid) { firstInvalid = el; }\n    });\n    var urgency = form.querySelector('input[name=\"urgency\"]:checked');\n    if (!urgency) {\n      if (!firstInvalid) { firstInvalid = form.querySelector('input[name=\"urgency\"]'); }\n      setStatus('오류: 긴급도를 선택해 주세요.', true);\n    }\n    if (firstInvalid) {\n      setStatus(statusEl.textContent || '오류: 필수 항목을 모두 입력해 주세요.', true);\n      if (firstInvalid.focus) { firstInvalid.focus(); }\n      return;\n    }\n    submitting = true;\n    btn.disabled = true;\n    btn.textContent = '제출 중…';\n    setStatus('제출 중입니다…', false);\n    window.setTimeout(function () {\n      submitting = false;\n      btn.disabled = false;\n      btn.textContent = '신고 접수';\n      setStatus('접수되었습니다. 가상 접수번호 HB-0000 (오프라인 시제품이라 실제 전송은 없습니다).', false);\n    }, 300);\n  });\n\n  document.getElementById('anonymous').addEventListener('change', function (ev) {\n    var contact = document.getElementById('contact');\n    if (ev.target.checked) {\n      contact.value = '';\n      contact.disabled = true;\n    } else {\n      contact.disabled = false;\n    }\n  });\n})();\n\n</script>\n</body>\n</html>\n",
+          "md": "# 캠퍼스 시설 불편 신고\n\n> 가상 시제품 안내: 이 문서와 HTML은 한빛대학교(가상)의 시설 신고 흐름을 설명하는 예시이며 실제 학교 시스템과 연결되지 않습니다.\n\n## 1. 목적과 대상\n- **목적**: 캠퍼스 시설 불편을 빠르게 접수하고 담당 부서가 처리 상태를 알 수 있도록 한다.\n- **대상**: 한빛대학교 재학생·교직원\n- **신고 범위**: 교내 건물의 조명, 냉난방, 수도·배수, 무선 인터넷, 출입문·잠금장치, 엘리베이터, 강의실·화장실 비품\n- **운영 원칙**: 접수 즉시 담당 부서를 지정하고, 처리 단계를 신고자에게 안내한다.\n\n## 2. 입력 항목\n| 항목 | 필수 | 설명 |\n|---|---|---|\n| 위치(건물) | 필수 | 예: 한빛관 |\n| 위치(층) | 필수 | 예: 3 |\n| 위치(호실·구역) | 필수 | 예: 302호 앞 복도 |\n| 시설 유형 | 필수 | 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·기타 |\n| 긴급도 | 필수 | 긴급·보통·낮음 |\n| 상세 설명 | 필수 | 10자 이상, 언제부터 어떤 불편이 있었는지 |\n| 사진 첨부 | 선택 | 1장, 개인정보가 보이면 가림 |\n| 연락처 | 선택 | 처리 결과 알림용, 익명 신고 시 수집하지 않음 |\n| 익명 신고 | 선택 | 체크 시 이름·연락처 미수집 |\n\n## 3. 접수·처리 절차와 처리 기한\n1. **접수**: 신고서 제출 시 접수번호를 발급한다.\n2. **담당 부서 배정**: 시설 유형에 따라 시설관리팀 또는 정보전산팀에 배정한다.\n3. **처리**: 담당자가 현장 확인 후 조치하고 처리 상태를 갱신한다.\n4. **완료 알림**: 완료 시 접수 화면과 연락처(입력한 경우)로 결과를 안내한다.\n\n| 긴급도 | 처리 기한(가상 시제품 기준) |\n|---|---|\n| 긴급 | 접수 후 24시간 이내 |\n| 보통 | 3영업일 이내 |\n| 낮음 | 7영업일 이내 |\n\n처리 상태는 `접수 → 배정 → 처리 중 → 완료` 4단계로 표시한다.\n\n## 4. 익명 신고와 개인정보 보호\n- **익명 신고**: '익명으로 신고하기'를 선택하면 이름·연락처를 수집하지 않는다.\n- **최소 수집**: 연락처는 선택 항목이며 처리 결과 알림 목적으로만 사용한다.\n- **제3자 제공 없음**: 수집한 정보는 시설 처리 담당 부서 외에 제공하지 않는다.\n- **보관·파기**: 처리 완료 후 목적 달성 시까지 보관하고 지체 없이 파기한다(가상 시제품 기준).\n- **사진 주의**: 얼굴·학번 등 개인정보가 보이는 사진은 가려서 첨부하도록 안내한다.\n\n## 5. 입력 검증과 제출 안내\n- 필수 항목(건물·층·호실·시설 유형·긴급도·상세 설명)이 비어 있으면 첫 오류 항목으로 포커스를 이동하고 오류 메시지를 표시한다.\n- 제출 중에는 버튼을 비활성화해 **중복 제출 방지**를 보장한다.\n- 성공 시 가상 접수번호(HB-0000)와 다음 안내를 표시하고, 실패·검증 오류 시 `role=\"status\"` 영역에 오류를 알린다.\n\n## 6. 접근성과 모바일 사용성\n- 모든 입력에 `<label for>`를 연결하고, 힌트는 `aria-describedby`로 연결한다.\n- 건너뛰기 링크, `:focus-visible` 포커스 표시, 충분한 색 대비(4.5:1 이상)를 적용한다.\n- 640px 이하 화면에서 1열로 접히고 버튼·선택지는 최소 44px 높이를 유지한다.\n- 키보드만으로 모든 항목을 입력·제출할 수 있다.\n"
+        }
+      }
+    },
+    "step9": {
+      "lastExportAt": "2026-12-20T08:42:33.624Z"
+    }
+  }
+}

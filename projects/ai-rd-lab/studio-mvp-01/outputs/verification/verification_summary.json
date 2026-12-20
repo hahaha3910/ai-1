@@ -1,0 +1,219 @@
+{
+  "schema": "studio-mvp-01-verification/1",
+  "static_offline": {
+    "ok": true,
+    "findings": [],
+    "file_bytes": {
+      "index.html": 20224,
+      "assets/styles.css": 8873,
+      "assets/studio_core.js": 62171,
+      "assets/studio_app.js": 77598,
+      "assets/synthetic_scenarios.js": 15676,
+      "assets/studio_data.js": 1738635
+    },
+    "csp_ok": true,
+    "local_refs_ok": true,
+    "script_refs": [
+      "assets/studio_core.js",
+      "assets/studio_data.js",
+      "assets/synthetic_scenarios.js",
+      "assets/studio_app.js"
+    ],
+    "style_refs": [
+      "assets/styles.css"
+    ],
+    "iframe_sandbox_ok": true
+  },
+  "data_integrity": {
+    "ok": true,
+    "errors": [],
+    "checked_subsets": 192,
+    "problems": 3
+  },
+  "loop_parity": {
+    "ok": true,
+    "diffs": [],
+    "scenarios": 8,
+    "names": [
+      "budget_exceeded_fail_closed",
+      "degradation_rollback_then_recover",
+      "early_pass_round1",
+      "max_fixes_per_round_limit",
+      "max_rounds_exhausted",
+      "regression_rollback_blocks_pass",
+      "stop_before_round2",
+      "stop_during_approval"
+    ]
+  },
+  "synthetic_js_run": {
+    "ok": true,
+    "blocked": null,
+    "error": null
+  },
+  "outputs_verification": {
+    "ok": true,
+    "errors": [],
+    "problems": [
+      {
+        "id": "problem-01-campus-facility-report",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      },
+      {
+        "id": "problem-02-team-schedule",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      },
+      {
+        "id": "problem-03-small-business-promo",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      }
+    ]
+  },
+  "python_quality_loop": [
+    {
+      "id": "problem-01-campus-facility-report",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "accessibility_mobile",
+          "intake_fields",
+          "privacy_anonymous",
+          "process_sla",
+          "scope_goal",
+          "validation_feedback"
+        ],
+        [
+          "accessibility_mobile",
+          "process_sla",
+          "validation_feedback"
+        ],
+        []
+      ]
+    },
+    {
+      "id": "problem-02-team-schedule",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "accessibility_mobile",
+          "common_slot_ranking",
+          "edge_cases",
+          "goal_users_scenario",
+          "share_privacy",
+          "time_input_structure"
+        ],
+        [
+          "accessibility_mobile",
+          "edge_cases",
+          "share_privacy"
+        ],
+        []
+      ]
+    },
+    {
+      "id": "problem-03-small-business-promo",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "channels_copy",
+          "cta_contact",
+          "identity_target",
+          "mobile_design_a11y",
+          "offer_story",
+          "seo_honesty"
+        ],
+        [
+          "channels_copy",
+          "mobile_design_a11y",
+          "offer_story"
+        ],
+        []
+      ]
+    }
+  ],
+  "python_vs_js": {
+    "ok": true,
+    "diffs": []
+  },
+  "ok": true
+}

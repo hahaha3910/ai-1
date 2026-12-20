@@ -1,0 +1,147 @@
+# AI-LAB Offline Studio — STUDIO-MVP-01 (오프라인 연수용 최소 통합 작업 흐름)
+
+`GPT-LAB-1220-STUDIO-MVP-01`(TASK 202, pickle-1) 격리 구현물입니다.
+12/22 디자인 씽킹 연수를 위해 **인터넷 없이 로컬 HTML 파일만으로** 주제 정의부터 시제품·독립 검토·반복 개선·승인·내보내기까지 9단계를 한 화면에서 실행합니다.
+
+- **비용 0원** · **외부 요청 0건** · **합성(가상) 데이터 전용** · **`STOP=TRUE` 유지**(이 앱은 연구소의 STOP 상태를 바꾸지 않습니다)
+- `main` 변경·병합 없음 — 격리 브랜치 `feat/studio-mvp-01-1220`에서만 작업
+- 기존 자산 재사용: `main`(보안 경계·CI) + `feat/quality-02-1220`의 `projects/ai-rd-lab/quality-loop-poc/`(루프 엔진·가상 문제 3종·루브릭)
+
+## 1. 바로 실행하기
+
+**방법 A — 파일 더블클릭 (권장, 서버 불필요)**
+`projects/ai-rd-lab/studio-mvp-01/index.html`을 Chromium/Edge/Chrome 브라우저로 엽니다. `file://`에서 그대로 동작합니다.
+
+**방법 B — 로컬 정적 서버 (127.0.0.1 전용, 선택)**
+```bash
+cd projects/ai-rd-lab/studio-mvp-01
+python3 -m http.server 8765 --bind 127.0.0.1
+# 브라우저에서 http://127.0.0.1:8765/index.html
+```
+외부로 나가는 요청은 없습니다. 페이지 CSP가 `default-src 'none'; connect-src 'none'; form-action 'none'`으로 통신을 차단합니다.
+
+## 2. 9단계 작업 흐름
+
+| 단계 | 화면 | 하는 일 |
+|---|---|---|
+| 1 | 주제·관찰 근거 | 주제, 대상 사용자, 관찰 요약, 관찰 근거 목록(추가/삭제) |
+| 2 | HMW 문제정의 | who/need/insight → "HMW 문장 만들기" → 직접 수정 |
+| 3 | 아이디어 3개·가중 평가 | 평가 기준·가중치 표(추가/삭제), 아이디어 3개, 기준별 1~5점 → **가중 평가 계산**(Σ(가중치×점수) ÷ (Σ가중치×5) × 100, 순위·동점 처리·계산 내역 표시), 사용할 아이디어 선택 |
+| 4 | 유사 서비스·반론 | 유사 서비스/사례 표, 예상 반론과 대응 |
+| 5 | 요구사항·수용기준 | 요구사항마다 측정 가능한 수용기준 |
+| 6 | 시제품 | 합성 예제는 문제별 로컬 HTML 시제품(iframe 미리보기), 빈 프로젝트는 "간단 시제품 만들기"로 버튼·폼이 작동하는 단일 HTML 생성. HTML/MD 다운로드 |
+| 7 | 독립 검토(수동 인계) | 인계 명세 카드(역할·입력/출력·수용 테스트·승인) + 인계서 MD 다운로드, 검토 결과 입력(검토자·점수·PASS·결함 목록), 합성 문제는 **가상 검토자 실행**(QUALITY-02 루브릭 평가) |
+| 8 | 결함 수정 최대 3라운드 | 다음 버전 결함 선택(우선순위 critical→major→minor, 회차당 최대 3개) → "수정 적용" → 7단계에서 새 버전 검토 등록. **PASS 조기 종료**, **품질 악화·회귀 시 직전 최고 버전으로 롤백**, 기록 표. **승인 게이트**(승인자 이름 필수, STOP 시 거부), "예제 자동 완주", 승인된 최종본 HTML 다운로드 |
+| 9 | 내보내기 | 발표용 요약 MD/HTML, 편집 가능한 원본 MD, JSON 기록 내보내기(전체 상태), 백업·복구 안내 |
+
+### 합성 예제 3종 (QUALITY-02 가상 문제 재사용)
+
+| 버튼 | 문제 | 역할 |
+|---|---|---|
+| ① 캠퍼스 시설 신고 | 한빛대학교(가상) 시설 불편 신고 폼 | **최초 완주 예제** (v1 점수 0 → v2 50 → v3 100 PASS → 승인 대기 → 승인) |
+| ② 학생 팀 일정 조율 | 4~6인 학생 팀 공통 슬롯 추천 | 회귀 테스트 1 |
+| ③ 소상공인 홍보 | 해변 빵집 '파도빵'(가상) 랜딩·홍보 문구 | 회귀 테스트 2 |
+
+예제를 불러오면 1~6단계 입력과 v1 시제품이 채워지고, 7단계의 "가상 검토자 실행"으로 QUALITY-02 루브릭(6기준) 평가를 불러와 8단계 "예제 자동 완주"까지 클릭 몇 번으로 재현할 수 있습니다.
+
+## 3. 폴더 구성
+
+```
+projects/ai-rd-lab/studio-mvp-01/
+├── index.html                     # 오프라인 앱 진입점 (CSP 메타, 로컬 자산만)
+├── README.md                      # 이 문서 (실행법·백업/복구·수용 테스트)
+├── assets/
+│   ├── styles.css
+│   ├── studio_core.js             # 순수 로직: 이스케이프·민감값·가중평가·루프 엔진·검증·문서 생성
+│   ├── studio_app.js              # DOM 배선(모든 사용자 값은 textContent로만 표시)
+│   ├── studio_data.js             # (생성물) QUALITY-02 가상 문제 3종 × 기능 부분집합 64개의 시제품·평가표
+│   └── synthetic_scenarios.js     # 합성 예제 3종의 1~5단계 가이드 입력(가상)
+├── handoff/INDEPENDENT_REVIEW_HANDOFF.md   # 독립 검토 수동 인계 명세 템플릿
+├── tools/
+│   ├── build_data.py              # QUALITY-02 composer+RubricEvaluator로 studio_data.js 재생성
+│   ├── parity.py                  # Python quality_loop ↔ JS StudioCore 패리티 픽스처(8 시나리오)
+│   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·3문제 검증
+│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 85항목
+├── js_tests/
+│   ├── run_parity.js              # Deno: 패리티 시나리오 실행
+│   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
+│   └── parity_fixtures.json       # (생성물) 입력 시나리오 + Python 기준 결과
+├── tests/test_studio_mvp.py       # stdlib unittest (정적·무결성·패리티·3문제·문서)
+└── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
+```
+
+## 4. 데이터 백업·복구
+
+- **자동 저장**: 모든 단계 입력·평가·시제품·반복 기록·승인 상태가 브라우저 `localStorage` 키 `studio-mvp-01:v1`에 자동 저장됩니다(외부 전송 없음).
+- **백업**: 상단 **JSON 내보내기**(또는 9단계 버튼) → `studio-mvp-01-record-YYYYMMDD-HHmm.json` 파일로 저장. 기록에는 `status`, `approved`, `loop`(버전별 기록·승인), `project`(전체 입력)가 들어 있습니다.
+- **복구**: 상단 **JSON 불러오기**로 내보낸 JSON을 선택 → 그 시점 상태로 복원됩니다. 내보내기 기록(record) JSON과 프로젝트 JSON 모두 인식합니다.
+- **오류 시 동작(fail-closed)**: 깨진 JSON·다른 스키마 JSON·민감값이 든 JSON은 거부되고 **기존 내용이 유지**됩니다. 빈 상태에서는 안내 문구가 표시됩니다.
+- **주의**: 브라우저 방문 기록/사이트 데이터를 지우면 `localStorage` 초안이 사라집니다. 연수 중에는 단계가 바뀔 때마다 또는 하루 마무리 시 JSON으로 백업하세요.
+- **민감값 차단**: 전화번호·이메일·주민번호·카드번호·토큰 같은 패턴이 감지되면 자동 저장과 모든 내보내기를 멈추고 배너로 알립니다. 합성(가상) 데이터만 입력하세요.
+
+## 5. 안전 경계 (fail-closed)
+
+| 항목 | 구현 |
+|---|---|
+| 오프라인 외부 요청 0 | 외부 URL·통신 API 코드 없음, CSP `default-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'`, 시제품은 `sandbox` iframe + `srcdoc` |
+| STOP | 상단 "긴급 중지(STOP)"를 켜면 진행 중 루프를 `HALTED_STOP`으로 멈추고 수정·승인·저장·내보내기를 모두 차단. Python/JS 테스트에서 STOP 주입 시 `HALTED_STOP`·승인 거부 확인 |
+| 승인 게이트 | PASS여도 항상 `AWAITING_APPROVAL`. 승인자 이름이 비면 `APPROVER_REQUIRED` 오류. 승인 전 최종본 다운로드 버튼 비활성, `requireApproved()` 예외. STOP 중 승인 시도 → `HALTED_STOP` |
+| 비용 0원 | 정책 `budgetLimitKrw=0`, `roundCostKrw=0`. 회차 비용 >0 주입 시 첫 라운드에서 `HALTED_BUDGET`(fail-closed) |
+| 최대 3라운드 | `MAX_ROUNDS=3` 하드 상한(`maxRounds>3` → `INVALID_POLICY`), PASS 시 조기 종료, 회귀·점수 하락 시 직전 최고 버전 롤백 |
+| XSS | 사용자 값은 `textContent`/DOM API로만 표시. 커스텀 시제품 HTML은 모든 값을 HTML 이스케이프하고 스크립트에는 `<`를 `\u003c`로 이스케이프한 JSON만 넣음 |
+| 민감값 | 저장·내보내기 전 `scanSensitive`로 검사, 감지 시 차단(원문 값은 로그·화면에 다시 쓰지 않고 유형만 표시) |
+| 경계 입력 | 길이 제한(200/500/1000/4000자), 제어문자 제거, 기준 8개·항목 20개 상한, 잘못된 가중치·점수·JSON 거부 |
+
+> 앱의 STOP 토글은 로컬 데모용입니다. 연구소 전역 `STOP=TRUE`·`main` 브랜치·외부 배포는 이 작업에서 **변경하지 않았습니다**.
+
+## 6. 재사용 매핑
+
+| 재사용 원본 | 사용 방식 |
+|---|---|
+| `main@0bddb7a` (HARDEN-01 병합본) | 격리 브랜치의 베이스. `tests/test_security.py` 비밀·개인정보 스캔 규칙을 그대로 통과 |
+| `feat/quality-02-1220@239fd90` `quality-loop-poc/sample_problems.py` | 가상 문제 3종의 명세·루브릭 6기준·기능 변경 노트·시제품 composer를 `build_data.py`가 직접 import해 192개 부분집합 산출물·평가표 생성 |
+| `quality-loop-poc/quality_loop.py` (`RubricEvaluator`, `run_quality_loop`) | `tools/studio_check.py`가 Python 기준 구현으로 직접 실행. JS `studio_core.js` 루프 엔진은 이 의미론(최대 3회·조기 종료·롤백·STOP·예산·승인 대기)을 브라우저용으로 옮기고 **8개 주입 시나리오 패리티 테스트**로 일치 확인 |
+| `GPT-DEV-043` orchestrator 패턴 | "자동 호출 불가한 소비자 세션은 수동 인계 명세 + 영수증/상태 기록" 원칙을 7단계 수동 인계·8단계 JSON 기록에 적용 |
+| 기존 `AI-LAB Offline Studio` 6단계 구조 | 파일 미확보(임의 접근 금지). "수동 프롬프트/답변 기록" 개념만 호환 참고하여 7단계 수동 인계·가상 검토자로 구현 |
+
+## 7. STUDIO-MVP-02 최소 수용 테스트 대응
+
+| 수용 항목 | 구현 위치 | 검증 증거 |
+|---|---|---|
+| 오프라인 외부 요청 0 | CSP, `index.html`, `studio_app.js` | `studio_check.py` 정적 검사 PASS, E2E 요청 기록(로컬만), CSP `fetch` 차단 확인 |
+| 사용자 입력 보존·복원 | `localStorage` 자동 저장, JSON 내보내기/불러오기, 백업·복구 안내 | E2E 새로고침 복원·JSON 복구·깨진 JSON/다른 스키마 거부 |
+| 아이디어/평가 가중 계산 | `StudioCore.evaluateIdeas` + 3단계 표 | E2E 92점 계산·계산식 표시·잘못된 가중치 오류, 단위 테스트 |
+| 실제 버튼·폼 | 9단계 UI, 커스텀 시제품 생성기, 합성 시제품(v3) | E2E: 빈 제출 오류 → 입력 → 성공 안내(시제품 폼 포함) |
+| 오류·빈 상태 | 단계별 오류 박스, 빈 목록 안내, 검토·가져오기 오류 | E2E 다수 확인 |
+| 시제품 산출물 생성/보고서 내보내기 | 6단계 시제품 HTML/MD, 9단계 요약 MD/HTML·원본 MD·JSON | E2E 다운로드 파일 내용 검증 |
+| 최대 3회/조기 종료/악화 롤백 | `createLoop/startLoop/applyFix` | 패리티 8/8, 합성 3종(0→50→100 PASS), 롤백·회귀·조기종료 주입 테스트 |
+| STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, 예산 정책 | E2E STOP→승인 거부·내보내기 차단, 예산 주입 `HALTED_BUDGET`, 패리티 |
+| 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`, 길이 제한, 이스케이프 | E2E: 전화번호 입력 시 저장 차단·미저장, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
+| 통제된 데이터만 | 가상 문제 3종·가상 시나리오, 모든 문서에 가상 표시 | 데이터 무결성 192 부분집합 PASS |
+
+## 8. 검증 실행 명령
+
+```bash
+cd <repo root>
+# 1) 정적·데이터 무결성·패리티·합성 3종 검증 (Deno 필요)
+python3 projects/ai-rd-lab/studio-mvp-01/tools/studio_check.py
+
+# 2) 단위 테스트 (stdlib unittest)
+python3 -m unittest discover -s projects/ai-rd-lab/studio-mvp-01/tests -p "test_*.py" -v
+
+# 3) (선택) 동적 브라우저 E2E — headless Chromium + Playwright
+LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e2e_browser.py --out <out dir>
+
+# 4) 기존 저장소 보안·단위 테스트 (회귀)
+python3 -m unittest tests.test_security -v
+python3 -m unittest discover -s tests
+```
+
+## 9. 미검증 · 한계 (정직성 표기)
+
+- **실제 Windows PC·운영 환경 실행 없음**: 격리 리눅스 컨테이너에서 정적 검사·Deno·headless Chromium로만 시험했습니다. 실제 연수장 PC 브라우저·Windows 파일 연결은 미검증(BLOCKED)입니다.
+- **실제 AI 자동 호출 없음**: 오프라인·0원 원칙상 독립 검토는 수동 인계 명세로만 동작하며, "가상 검토자"는 QUALITY-02 루브릭의 결정적 평가표(미리 계산된 64개 부분집합)를 조회할 뿐 실제 LLM의 응답이 아닙니다.
+- **시제품 품질**: 합성 3종의 시제품은 QUALITY-02 composer 산출물(가상 예시)이며, 연수 참가자가 직접 만든 커스텀 시제품의 품질은 자동 평가하지 않습니다(수동 검토 입력).
+- **브라우저 호환성**: Chromium 계열에서만 동적 검증했습니다. Firefox/Safari/모바일 실기기는 미검증입니다.
+- **localStorage 용량**: 대형 시제품을 여러 프로젝트로 누적하면 브라우저 저장 한도(약 5MB)에 걸릴 수 있습니다. 초과 시 저장 실패 배너가 표시되며 JSON 내보내기를 권장합니다.
+- **오프라인 데이터 파일 크기**: `studio_data.js`는 1.7MB(3문제 × 64 부분집합)이며 브라우저에서 로컬 파일로 읽습니다.

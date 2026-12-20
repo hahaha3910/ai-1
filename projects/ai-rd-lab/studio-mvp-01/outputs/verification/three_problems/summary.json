@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "problems": [
+    {
+      "id": "problem-01-campus-facility-report",
+      "folder": "problem-01-campus-facility-report",
+      "role": "최초 완주 예제",
+      "ok": true,
+      "stop_ok": true
+    },
+    {
+      "id": "problem-02-team-schedule",
+      "folder": "problem-02-team-schedule",
+      "role": "회귀 테스트 1",
+      "ok": true,
+      "stop_ok": true
+    },
+    {
+      "id": "problem-03-small-business-promo",
+      "folder": "problem-03-small-business-promo",
+      "role": "회귀 테스트 2",
+      "ok": true,
+      "stop_ok": true
+    }
+  ],
+  "engine": {
+    "budget_ok": true,
+    "stop_before_round1_ok": true,
+    "max_rounds_cap_ok": true,
+    "degrade_rollback_ok": true,
+    "early_exit_ok": true,
+    "regression_blocks_pass_ok": true
+  },
+  "generatedAt": "2026-12-20T08:42:33.660Z"
+}

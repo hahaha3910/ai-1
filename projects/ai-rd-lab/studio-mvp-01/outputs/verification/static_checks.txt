@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "findings": [],
+  "file_bytes": {
+    "index.html": 20224,
+    "assets/styles.css": 8873,
+    "assets/studio_core.js": 62171,
+    "assets/studio_app.js": 77598,
+    "assets/synthetic_scenarios.js": 15676,
+    "assets/studio_data.js": 1738635
+  },
+  "csp_ok": true,
+  "local_refs_ok": true,
+  "script_refs": [
+    "assets/studio_core.js",
+    "assets/studio_data.js",
+    "assets/synthetic_scenarios.js",
+    "assets/studio_app.js"
+  ],
+  "style_refs": [
+    "assets/styles.css"
+  ],
+  "iframe_sandbox_ok": true
+}

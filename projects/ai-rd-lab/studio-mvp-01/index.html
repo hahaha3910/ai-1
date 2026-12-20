@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' file:; style-src 'self' 'unsafe-inline' file:; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'self' file: data: blob:;">
+<meta name="description" content="AI-LAB Offline Studio — 12/22 디자인 씽킹 연수용 오프라인 로컬 HTML 최소 통합 작업 흐름 (STUDIO-MVP-01)">
+<title>AI-LAB Offline Studio — STUDIO-MVP-01</title>
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<a class="skip" href="#main">본문 바로가기</a>
+<header class="app-header">
+  <div class="wrap">
+    <div class="title-row">
+      <div>
+        <p class="eyebrow">AI-LAB Offline Studio · STUDIO-MVP-01 · 12/22 디자인 씽킹 연수용</p>
+        <h1>오프라인 최소 통합 작업 흐름 <span class="ver">v1.0</span></h1>
+      </div>
+      <div class="badges" aria-label="상태 표시">
+        <span class="badge" id="badge-cost">비용 0원</span>
+        <span class="badge" id="badge-save">저장 대기</span>
+        <span class="badge off" id="badge-stop">STOP 꺼짐(데모)</span>
+        <span class="badge" id="badge-status">미시작</span>
+      </div>
+    </div>
+    <p class="offline-note">외부 요청 0 · 인터넷 연결 없이 이 파일 하나로 동작합니다 · 합성(가상) 데이터 전용 · 실제 개인정보 입력 금지</p>
+    <div class="toolbar" role="toolbar" aria-label="전역 도구">
+      <button type="button" id="btn-new" class="btn ghost">새 프로젝트</button>
+      <span class="divider" aria-hidden="true">|</span>
+      <span class="toolbar-label">합성 예제:</span>
+      <button type="button" id="btn-example-p1" class="btn ghost">① 캠퍼스 시설 신고 (완주 예제)</button>
+      <button type="button" id="btn-example-p2" class="btn ghost">② 학생 팀 일정 조율</button>
+      <button type="button" id="btn-example-p3" class="btn ghost">③ 소상공인 홍보</button>
+      <span class="divider" aria-hidden="true">|</span>
+      <button type="button" id="btn-export-json" class="btn">JSON 내보내기</button>
+      <button type="button" id="btn-import" class="btn">JSON 불러오기</button>
+      <input type="file" id="file-import" accept="application/json,.json" hidden>
+      <button type="button" id="btn-stop" class="btn danger">긴급 중지(STOP)</button>
+    </div>
+  </div>
+</header>
+
+<div id="banner" class="banner" role="alert" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<nav id="stepper" class="stepper" aria-label="9단계 작업 흐름"></nav>
+
+<main id="main" class="wrap">
+
+  <!-- 1. 주제 / 관찰 근거 -->
+  <section class="panel" id="panel-step1" data-step="1" aria-labelledby="h-step1">
+    <h2 id="h-step1">1단계 · 주제와 관찰 근거</h2>
+    <p class="hint">해결하려는 주제와, 그 문제를 뒤받침하는 관찰·근거를 적습니다. 모든 내용은 가상(합성) 시나리오로 적어 주세요.</p>
+    <div class="field">
+      <label for="s1-topic">주제 <span aria-hidden="true">*</span></label>
+      <input id="s1-topic" type="text" maxlength="200" autocomplete="off" placeholder="예: 캠퍼스 시설 불편 신고 창구 정리">
+    </div>
+    <div class="field">
+      <label for="s1-user">대상 사용자 <span aria-hidden="true">*</span></label>
+      <input id="s1-user" type="text" maxlength="200" autocomplete="off" placeholder="예: 야간에 강의실을 쓰는 재학생(가상)">
+    </div>
+    <div class="field">
+      <label for="s1-observation">관찰 요약</label>
+      <textarea id="s1-observation" rows="4" maxlength="4000" placeholder="무엇을 보았는지 2~3문장으로 적어 주세요."></textarea>
+    </div>
+    <h3>관찰 근거 목록</h3>
+    <ul id="s1-evidence-list" class="item-list"></ul>
+    <p id="s1-evidence-empty" class="empty-state">아직 관찰 근거가 없습니다.</p>
+    <div class="row">
+      <label class="sr-only" for="s1-evidence-input">관찰 근거 한 줄 입력</label>
+      <input id="s1-evidence-input" type="text" maxlength="500" autocomplete="off" placeholder="관찰 근거 한 줄 (가상 예시)">
+      <button type="button" id="s1-evidence-add" class="btn">근거 추가</button>
+    </div>
+    <div id="s1-errors" class="errors" role="alert"></div>
+    <div class="nav-row"><button type="button" class="btn next" data-next="2">다음: HMW 문제정의 →</button></div>
+  </section>
+
+  <!-- 2. HMW -->
+  <section class="panel" id="panel-step2" data-step="2" aria-labelledby="h-step2" hidden>
+    <h2 id="h-step2">2단계 · HMW(How Might We) 문제정의</h2>
+    <p class="hint">"누가 / 무엇을 할 수 있도록 / 어떤 변화를 만드는가"를 채우고 HMW 문장을 만듭니다.</p>
+    <div class="field"><label for="s2-who">누구를 위해 (who)</label><input id="s2-who" type="text" maxlength="200" autocomplete="off"></div>
+    <div class="field"><label for="s2-need">무엇을 할 수 있도록 (need)</label><input id="s2-need" type="text" maxlength="200" autocomplete="off"></div>
+    <div class="field"><label for="s2-insight">어떤 변화·통찰 (insight)</label><input id="s2-insight" type="text" maxlength="200" autocomplete="off"></div>
+    <p><button type="button" id="s2-build" class="btn">HMW 문장 만들기</button></p>
+    <div class="field">
+      <label for="s2-statement">HMW 문제정의 문장 <span aria-hidden="true">*</span> (직접 고쳐 쓸 수 있습니다)</label>
+      <textarea id="s2-statement" rows="3" maxlength="1000"></textarea>
+    </div>
+    <div id="s2-errors" class="errors" role="alert"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="1">← 이전</button><button type="button" class="btn next" data-next="3">다음: 아이디어 3개 →</button></div>
+  </section>
+
+  <!-- 3. 아이디어 3개 + 가중 평가 -->
+  <section class="panel" id="panel-step3" data-step="3" aria-labelledby="h-step3" hidden>
+    <h2 id="h-step3">3단계 · 아이디어 3개와 가중 평가</h2>
+    <p class="hint">평가 기준과 가중치(0보다 큰 숫자)를 정하고, 아이디어 3개에 기준별 점수(1~5)를 매긴 뒤 "가중 평가 계산"을 누릅니다.</p>
+    <h3>평가 기준과 가중치</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">기준 이름</th><th scope="col">가중치</th><th scope="col">삭제</th></tr></thead>
+        <tbody id="s3-criteria-body"></tbody>
+      </table>
+    </div>
+    <p><button type="button" id="s3-criterion-add" class="btn ghost small">기준 추가</button> <span id="s3-weight-sum" class="muted"></span></p>
+    <h3>아이디어 3개</h3>
+    <div id="s3-ideas" class="idea-grid"></div>
+    <p><button type="button" id="s3-calc" class="btn">가중 평가 계산</button></p>
+    <div id="s3-errors" class="errors" role="alert"></div>
+    <div id="s3-result" aria-live="polite"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="2">← 이전</button><button type="button" class="btn next" data-next="4">다음: 유사 서비스·반론 →</button></div>
+  </section>
+
+  <!-- 4. 유사 서비스 / 반론 -->
+  <section class="panel" id="panel-step4" data-step="4" aria-labelledby="h-step4" hidden>
+    <h2 id="h-step4">4단계 · 유사 서비스·사례와 반론</h2>
+    <p class="hint">이미 있는 서비스·사례(가상 예시 포함)와 우리 아이디어의 차이를 적고, 예상 반론과 대응을 준비합니다.</p>
+    <h3>유사 서비스 / 사례</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">이름</th><th scope="col">제공 기능</th><th scope="col">차이점·한계</th><th scope="col">삭제</th></tr></thead>
+        <tbody id="s4-similar-body"></tbody>
+      </table>
+    </div>
+    <p id="s4-similar-empty" class="empty-state">아직 등록된 유사 서비스가 없습니다.</p>
+    <p><button type="button" id="s4-similar-add" class="btn ghost small">유사 서비스 추가</button></p>
+    <h3>예상 반론과 대응</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">반론</th><th scope="col">대응</th><th scope="col">삭제</th></tr></thead>
+        <tbody id="s4-obj-body"></tbody>
+      </table>
+    </div>
+    <p id="s4-obj-empty" class="empty-state">아직 등록된 반론이 없습니다.</p>
+    <p><button type="button" id="s4-obj-add" class="btn ghost small">반론 추가</button></p>
+    <div id="s4-errors" class="errors" role="alert"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="3">← 이전</button><button type="button" class="btn next" data-next="5">다음: 요구사항·수용기준 →</button></div>
+  </section>
+
+  <!-- 5. 요구사항 / 수용기준 -->
+  <section class="panel" id="panel-step5" data-step="5" aria-labelledby="h-step5" hidden>
+    <h2 id="h-step5">5단계 · 요구사항과 수용기준</h2>
+    <p class="hint">요구사항마다 "무엇이 되면 통과인지" 측정 가능한 수용기준을 함께 적습니다.</p>
+    <div id="s5-req-body" class="req-list"></div>
+    <p id="s5-req-empty" class="empty-state">아직 요구사항이 없습니다.</p>
+    <p><button type="button" id="s5-req-add" class="btn ghost small">요구사항 추가</button></p>
+    <div id="s5-errors" class="errors" role="alert"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="4">← 이전</button><button type="button" class="btn next" data-next="6">다음: 시제품 →</button></div>
+  </section>
+
+  <!-- 6. 시제품 -->
+  <section class="panel" id="panel-step6" data-step="6" aria-labelledby="h-step6" hidden>
+    <h2 id="h-step6">6단계 · 시제품 (로컬 HTML/CSS/JS)</h2>
+    <p class="hint">합성 예제를 불러오면 문제별 시제품(로컬 HTML)이 생성됩니다. 빈 프로젝트에서는 아래 "간단 시제품 만들기"로 버튼·폼이 실제로 작동하는 HTML을 만듭니다.</p>
+    <div id="s6-source-info" class="card"></div>
+    <h3>시제품 미리보기</h3>
+    <iframe id="s6-preview" class="preview" title="시제품 미리보기" sandbox="allow-scripts allow-forms"></iframe>
+    <p class="row">
+      <button type="button" id="s6-download-html" class="btn">시제품 HTML 다운로드</button>
+      <button type="button" id="s6-download-md" class="btn ghost">시제품 설명 MD 다운로드</button>
+    </p>
+    <details id="s6-custom" class="card custom-builder">
+      <summary>간단 시제품 만들기 (사용자 정의 폼)</summary>
+      <p class="hint">제목·안내·입력 항목을 정하면 필수값 검증과 성공 안내가 들어간 오프라인 HTML 시제품을 만듭니다.</p>
+      <div class="field"><label for="s6c-title">시제품 제목 *</label><input id="s6c-title" type="text" maxlength="200" autocomplete="off"></div>
+      <div class="field"><label for="s6c-intro">안내문</label><input id="s6c-intro" type="text" maxlength="500" autocomplete="off"></div>
+      <div class="field"><label for="s6c-submit-label">버튼 이름</label><input id="s6c-submit-label" type="text" maxlength="60" autocomplete="off" value="제출"></div>
+      <div class="field"><label for="s6c-success">성공 안내문</label><input id="s6c-success" type="text" maxlength="500" autocomplete="off" value="접수되었습니다. (로컬 시제품)"></div>
+      <h4>입력 항목</h4>
+      <div id="s6c-fields"></div>
+      <p><button type="button" id="s6c-field-add" class="btn ghost small">항목 추가</button></p>
+      <p><button type="button" id="s6c-generate" class="btn">시제품 생성</button></p>
+      <div id="s6c-errors" class="errors" role="alert"></div>
+    </details>
+    <div id="s6-errors" class="errors" role="alert"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="5">← 이전</button><button type="button" class="btn next" data-next="7">다음: 독립 검토 →</button></div>
+  </section>
+
+  <!-- 7. 독립 검토 -->
+  <section class="panel" id="panel-step7" data-step="7" aria-labelledby="h-step7" hidden>
+    <h2 id="h-step7">7단계 · 독립 검토 (수동 인계 명세)</h2>
+    <p class="hint">오프라인에서는 AI를 자동 호출하지 않습니다. 아래 인계 명세(역할·입력/출력·수용 테스트·승인 규칙)를 다른 사람이나 외부 도구에 건네고, 받은 검토 결과를 여기에 등록합니다.</p>
+    <div id="s7-handoff" class="card handoff"></div>
+    <p><button type="button" id="s7-download-handoff" class="btn ghost">인계서 MD 다운로드</button></p>
+    <h3>검토 결과 입력</h3>
+    <div class="grid2">
+      <div class="field"><label for="s7-reviewer">검토자(역할·이름, 가상 가능) *</label><input id="s7-reviewer" type="text" maxlength="100" autocomplete="off" placeholder="예: 독립 검토자(가상)"></div>
+      <div class="field"><label for="s7-score">점수 (0~100) *</label><input id="s7-score" type="number" min="0" max="100" step="0.01" inputmode="decimal"></div>
+    </div>
+    <div class="field check"><input id="s7-passed" type="checkbox"><label for="s7-passed">검토자 판정 PASS (결함 0건일 때만 유효)</label></div>
+    <h4>발견된 결함</h4>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">기준 ID</th><th scope="col">심각도</th><th scope="col">요약</th><th scope="col">수정 힌트</th><th scope="col">삭제</th></tr></thead>
+        <tbody id="s7-defects-body"></tbody>
+      </table>
+      <datalist id="s7-crit-list"></datalist>
+    </div>
+    <p id="s7-defects-empty" class="empty-state">아직 입력된 결함이 없습니다. 결함 0건이면 그대로 두고 PASS를 체크합니다.</p>
+    <p class="row">
+      <button type="button" id="s7-defect-add" class="btn ghost small">결함 추가</button>
+      <button type="button" id="s7-virtual-run" class="btn ghost">가상 검토자 실행 (합성 문제 전용)</button>
+    </p>
+    <div class="field"><label for="s7-note">검토 메모</label><input id="s7-note" type="text" maxlength="500" autocomplete="off"></div>
+    <p><button type="button" id="s7-submit-review" class="btn">검토 결과 등록</button></p>
+    <div id="s7-errors" class="errors" role="alert"></div>
+    <h3>등록된 검토 기록</h3>
+    <div id="s7-reviews-list" class="card"></div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="6">← 이전</button><button type="button" class="btn next" data-next="8">다음: 결함 수정 →</button></div>
+  </section>
+
+  <!-- 8. 반복 개선 -->
+  <section class="panel" id="panel-step8" data-step="8" aria-labelledby="h-step8" hidden>
+    <h2 id="h-step8">8단계 · 결함 수정 최대 3라운드 (조기 종료 · 악화 시 롤백)</h2>
+    <div id="s8-status" class="card status-card" aria-live="polite"></div>
+    <h3>다음 버전을 위한 결함 수정</h3>
+    <div id="s8-pending"></div>
+    <div class="field">
+      <label for="s8-changes">수정 내역 메모 (선택)</label>
+      <textarea id="s8-changes" rows="2" maxlength="500" placeholder="예: [scope_goal] 목적·대상 안내 섹션 추가"></textarea>
+    </div>
+    <p class="row">
+      <button type="button" id="s8-apply-fix" class="btn">수정 적용 (다음 버전 준비)</button>
+      <button type="button" id="s8-auto-run" class="btn ghost">예제 자동 완주 (가상 검토자)</button>
+    </p>
+    <div id="s8-errors" class="errors" role="alert"></div>
+    <h3>버전별 기록</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">버전</th><th scope="col">생성</th><th scope="col">요청 결함</th><th scope="col">점수</th><th scope="col">남은 결함</th><th scope="col">회귀</th><th scope="col">롤백</th><th scope="col">PASS</th></tr></thead>
+        <tbody id="s8-history"></tbody>
+      </table>
+    </div>
+    <p id="s8-history-empty" class="empty-state">아직 반복 기록이 없습니다. 7단계에서 v1 검토 결과를 등록하면 시작됩니다.</p>
+    <h3>승인 게이트</h3>
+    <div class="card">
+      <p class="hint">PASS여도 자동 승인되지 않습니다. 승인자 이름을 적고 직접 승인해야 최종본을 열 수 있습니다. STOP이 켜져 있으면 승인은 거부됩니다.</p>
+      <div class="grid2">
+        <div class="field"><label for="s8-approver">승인자 이름 *</label><input id="s8-approver" type="text" maxlength="100" autocomplete="off" placeholder="예: 연수 담당 교사(가상)"></div>
+        <div class="field"><label for="s8-note">승인 메모</label><input id="s8-note" type="text" maxlength="500" autocomplete="off"></div>
+      </div>
+      <p class="row">
+        <button type="button" id="s8-approve" class="btn">승인</button>
+        <button type="button" id="s8-reject" class="btn ghost">거절</button>
+        <button type="button" id="s8-download-final" class="btn">승인된 최종본 HTML 다운로드</button>
+      </p>
+      <div id="s8-approval-info" class="muted"></div>
+    </div>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="7">← 이전</button><button type="button" class="btn next" data-next="9">다음: 내보내기 →</button></div>
+  </section>
+
+  <!-- 9. 내보내기 -->
+  <section class="panel" id="panel-step9" data-step="9" aria-labelledby="h-step9" hidden>
+    <h2 id="h-step9">9단계 · 발표용 요약 / 편집 가능한 원본 / JSON 기록 내보내기</h2>
+    <div id="s9-status" class="card"></div>
+    <div class="row wrap">
+      <button type="button" id="s9-download-summary-md" class="btn">발표용 요약 MD</button>
+      <button type="button" id="s9-download-summary-html" class="btn">발표용 요약 HTML</button>
+      <button type="button" id="s9-download-source-md" class="btn ghost">편집 가능한 원본 MD</button>
+      <button type="button" id="s9-download-record-json" class="btn">JSON 기록 내보내기</button>
+    </div>
+    <div id="s9-errors" class="errors" role="alert"></div>
+    <h3>발표용 요약 미리보기</h3>
+    <pre id="s9-summary-md" class="summary-preview"></pre>
+    <h3>데이터 백업·복구 안내</h3>
+    <ul class="guide">
+      <li><strong>자동 저장:</strong> 입력 내용은 이 브라우저의 <code>localStorage</code>(키 <code>studio-mvp-01:v1</code>)에 자동 저장됩니다. 외부로 전송되지 않습니다.</li>
+      <li><strong>백업:</strong> 상단 <strong>JSON 내보내기</strong>로 프로젝트 전체(단계 입력·평가·시제품·반복 기록·승인 상태)를 <code>studio-mvp-01-record-*.json</code> 파일로 저장하세요.</li>
+      <li><strong>복구:</strong> 상단 <strong>JSON 불러오기</strong>로 내보낸 JSON을 선택하면 그 시점 상태로 되돌립니다. 형식이 잘못된 JSON은 거부되고 기존 내용이 유지됩니다.</li>
+      <li><strong>주의:</strong> 브라우저 방문 기록·사이트 데이터를 지우면 localStorage 초안이 사라집니다. 중요한 시점마다 JSON으로 내보내 두세요.</li>
+      <li><strong>민감값 차단:</strong> 전화번호·이메일·주민번호·카드번호·토큰 같은 값이 감지되면 저장·내보내기를 멈춥니다. 합성(가상) 데이터만 입력하세요.</li>
+    </ul>
+    <div class="nav-row"><button type="button" class="btn ghost" data-prev="8">← 이전</button></div>
+  </section>
+</main>
+
+<footer class="app-footer">
+  <div class="wrap">
+    <p>AI-LAB Offline Studio · STUDIO-MVP-01 · 격리 PoC · 비용 0원 · <code>STOP=TRUE</code> 연구소 전역 상태는 이 앱이 바꾸지 않습니다.</p>
+    <p>모든 문제·기관·상호·수치는 가상 예시입니다. 실제 개인정보·비밀값을 입력하지 마세요.</p>
+  </div>
+</footer>
+
+<script src="assets/studio_core.js"></script>
+<script src="assets/studio_data.js"></script>
+<script src="assets/synthetic_scenarios.js"></script>
+<script src="assets/studio_app.js"></script>
+</body>
+</html>

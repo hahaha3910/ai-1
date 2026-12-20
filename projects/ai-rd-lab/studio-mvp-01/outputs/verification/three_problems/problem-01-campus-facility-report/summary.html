@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>캠퍼스 시설 불편 신고 (가상 완주 예제) — 발표용 요약</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;color:#1f2933;background:#f5f7fa;line-height:1.65}
+main{max-width:820px;margin:0 auto;padding:28px 18px 56px}
+h1{font-size:1.7rem;margin:0 0 12px}h2{font-size:1.2rem;margin:28px 0 10px;padding-bottom:6px;border-bottom:2px solid #d9e2ec}
+ul{padding-left:20px}li{margin:4px 0}.num{margin:4px 0}
+body::before{content:"가상 시제품 · 오프라인 · 비용 0원";display:block;background:#103b4a;color:#e6f4f8;padding:8px 18px;font-size:.85rem}
+@media print{body{background:#fff}body::before{display:none}}
+</style>
+</head>
+<body>
+<main>
+<h1>캠퍼스 시설 불편 신고 (가상 완주 예제) — 발표용 요약</h1>
+<ul>
+<li>상태: 승인 완료 (APPROVED)</li>
+<li>비용: 0원 · 오프라인 · 외부 요청 0건 · 합성 데이터 전용</li>
+</ul>
+<h2>한 줄 문제정의</h2>
+<p>How might we — 야간에 강의실 시설 고장을 겪은 재학생이 건물·층·호실·시설 유형·긴급도를 한 화면에서 익명으로도 접수하고, 접수 즉시 담당 부서와 처리 기한을 안내받을 수 있는 신고 양식을 만들면 어떻게 될까?</p>
+<h2>핵심 근거</h2>
+<ul>
+<li>연수 시연용 가상 시나리오: 야간에 강의실 조명이 꺼진 것을 본 학생이 어느 창구로 알려야 할지 몰라 학과 사무실·시설 게시판·단체 채팅방을 전전한다고 가정한다. 어디에·무엇을·얼마나 급한지 한 번에 전달할 양식과 처리 기한 안내가 없어 접수가 늦어진다는 관찰이다.</li>
+<li>가상 관찰 1: 고장 위치를 말로 설명하기 어려워 사진과 함께 건물·층·호실을 적고 싶어 한다(연수용 예시).</li>
+<li>가상 관찰 2: 익명을 원하는 학생이 있어 이름·연락처를 필수로 받으면 신고를 포기한다(연수용 예시).</li>
+<li>가상 관찰 3: 긴급도에 따라 처리 기한이 다르다는 안내가 없어 처리 여부를 알 수 없다(연수용 예시).</li>
+</ul>
+<h2>선택한 아이디어</h2>
+<ul>
+<li>한 화면 시설 신고 폼 (위치·유형·긴급도·익명) — 가중 점수 92점 (100점 환산, Σ가중치 10)</li>
+<li>대안 2순위: 단체 채팅방 신고 봇 — 70점</li>
+<li>대안 3순위: 복도 게시판 QR 접수 — 70점</li>
+</ul>
+<h2>차별점과 반론 대응</h2>
+<ul>
+<li>유사: 학과 사무실 유선 연락(가상 사례) → 차이: 근무 시간에만 받고 위치·사진 기록이 남지 않으며 처리 기한 안내가 없다.</li>
+<li>유사: 일반 민원 접수 앱(가상 사례) → 차이: 로그인·실명 인증과 개인정보 수집이 기본이라 익명 신고가 어렵고 교내 시설 유형과 맞지 않는다.</li>
+<li>반론: 사진에 얼굴·학번이 찍히면 개인정보가 새어 나가지 않을까? → 대응: 사진은 선택 항목으로 두고 &quot;개인정보가 보이면 가린 뒤 올려 주세요&quot; 안내를 넣는다. 익명 신고 시 연락처 입력을 비활성화한다.</li>
+<li>반론: 실제 학교 시스템과 연결되지 않으면 의미가 없는 것 아닐까? → 대응: 연수 시연용 시제품이며 실제 접수 연동은 하지 않는다. 대신 접수번호와 처리 단계·기한 안내로 흐름을 검증한다.</li>
+</ul>
+<h2>요구사항과 수용기준</h2>
+<p class="num">1. 위치(건물·층·호실), 시설 유형, 긴급도, 상세 설명을 입력할 수 있다. — 필수 항목 6개(건물·층·호실·시설 유형·긴급도·상세 설명)를 비우고 제출하면 오류 안내와 함께 첫 오류 항목으로 포커스가 이동한다.</p>
+<p class="num">2. 익명 신고를 선택할 수 있다. — 익명을 체크하면 연락처 입력이 비활성화되고 이름·연락처를 받지 않는다는 안내가 보인다.</p>
+<p class="num">3. 긴급도별 처리 절차와 기한을 안내한다. — 긴급 24시간·보통 3영업일·낮음 7영업일 안내와 접수→배정→처리→완료 4단계가 화면에 보인다.</p>
+<p class="num">4. 접근성과 모바일 사용성을 지킨다. — 모든 입력에 label이 연결되고 640px 이하에서 1열로 접히며 키보드만으로 제출할 수 있다.</p>
+<h2>시제품과 검증</h2>
+<ul>
+<li>시제품: 로컬 단일 HTML (8614자), 버튼·폼 동작 포함</li>
+<li>반복 개선: 3/3라운드, 종료=PASS, 최종=v3, 롤백=0회, 회귀=0건</li>
+<li>승인: 승인 (연수 담당 교사(가상 예제))</li>
+<li>비용: 0원</li>
+</ul>
+</main>
+</body>
+</html>

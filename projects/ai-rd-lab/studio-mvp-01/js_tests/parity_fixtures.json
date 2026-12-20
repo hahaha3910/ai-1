@@ -1,0 +1,1043 @@
+{
+ "schema": "studio-mvp-01-parity/1",
+ "scenarios": [
+  {
+   "name": "early_pass_round1",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1 내용",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 100.0,
+      "passed": true,
+      "defects": []
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": {
+    "approved": true,
+    "approver": "사용자(가상)",
+    "note": "승인",
+    "stop_check": false
+   }
+  },
+  {
+   "name": "max_rounds_exhausted",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 40.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     }
+    },
+    {
+     "artifact": {
+      "content": "v2",
+      "html": "<p>v2</p>"
+     },
+     "evaluation": {
+      "score": 60.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       },
+       {
+        "criterionId": "d2",
+        "summary": "d2 미충족",
+        "severity": "minor",
+        "hint": "d2 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "d1"
+      ],
+      "changes": [
+       "d1 보강"
+      ],
+      "cost": 0.0
+     }
+    },
+    {
+     "artifact": {
+      "content": "v3",
+      "html": "<p>v3</p>"
+     },
+     "evaluation": {
+      "score": 70.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       },
+       {
+        "criterionId": "d2",
+        "summary": "d2 미충족",
+        "severity": "minor",
+        "hint": "d2 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "d1",
+       "d2"
+      ],
+      "changes": [
+       "d1 보강",
+       "d2 보강"
+      ],
+      "cost": 0.0
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": null
+  },
+  {
+   "name": "degradation_rollback_then_recover",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 60.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     }
+    },
+    {
+     "artifact": {
+      "content": "v2",
+      "html": "<p>v2</p>"
+     },
+     "evaluation": {
+      "score": 40.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "d1"
+      ],
+      "changes": [
+       "d1 시도"
+      ],
+      "cost": 0.0
+     }
+    },
+    {
+     "artifact": {
+      "content": "v3",
+      "html": "<p>v3</p>"
+     },
+     "evaluation": {
+      "score": 70.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "d1"
+      ],
+      "changes": [
+       "d1 재시도"
+      ],
+      "cost": 0.0
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": null
+  },
+  {
+   "name": "regression_rollback_blocks_pass",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 50.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "a",
+        "summary": "a 미충족",
+        "severity": "major",
+        "hint": "a 보강"
+       },
+       {
+        "criterionId": "b",
+        "summary": "b 미충족",
+        "severity": "minor",
+        "hint": "b 보강"
+       }
+      ]
+     }
+    },
+    {
+     "artifact": {
+      "content": "v2",
+      "html": "<p>v2</p>"
+     },
+     "evaluation": {
+      "score": 66.67,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "b",
+        "summary": "b 미충족",
+        "severity": "minor",
+        "hint": "b 보강"
+       },
+       {
+        "criterionId": "c",
+        "summary": "c 미충족",
+        "severity": "minor",
+        "hint": "c 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "a"
+      ],
+      "changes": [
+       "a 보강"
+      ],
+      "cost": 0.0
+     }
+    },
+    {
+     "artifact": {
+      "content": "v3",
+      "html": "<p>v3</p>"
+     },
+     "evaluation": {
+      "score": 50.0,
+      "passed": true,
+      "defects": [
+       {
+        "criterionId": "a",
+        "summary": "a 미충족",
+        "severity": "major",
+        "hint": "a 보강"
+       },
+       {
+        "criterionId": "b",
+        "summary": "b 미충족",
+        "severity": "minor",
+        "hint": "b 보강"
+       },
+       {
+        "criterionId": "c",
+        "summary": "c 미충족",
+        "severity": "minor",
+        "hint": "c 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "b",
+       "c"
+      ],
+      "changes": [
+       "b 보강",
+       "c 보강"
+      ],
+      "cost": 0.0
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": null
+  },
+  {
+   "name": "stop_before_round2",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 50.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     }
+    },
+    {
+     "artifact": {
+      "content": "v2",
+      "html": "<p>v2</p>"
+     },
+     "evaluation": {
+      "score": 80.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "d1"
+      ],
+      "changes": [
+       "d1 보강"
+      ],
+      "cost": 0.0
+     }
+    }
+   ],
+   "stop_before_round": 2,
+   "approval": null
+  },
+  {
+   "name": "budget_exceeded_fail_closed",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 1.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 50.0,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "d1",
+        "summary": "d1 미충족",
+        "severity": "major",
+        "hint": "d1 보강"
+       }
+      ]
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": null
+  },
+  {
+   "name": "stop_during_approval",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 100.0,
+      "passed": true,
+      "defects": []
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": {
+    "approved": true,
+    "approver": "사용자(가상)",
+    "note": "승인 시도",
+    "stop_check": true
+   }
+  },
+  {
+   "name": "max_fixes_per_round_limit",
+   "spec": {
+    "id": "PARITY-SPEC",
+    "title": "패리티 검증용 가상 명세",
+    "statement": "합성 명세",
+    "requirements": [
+     "요구사항 A",
+     "요구사항 B"
+    ]
+   },
+   "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 1,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true
+   },
+   "versions": [
+    {
+     "artifact": {
+      "content": "v1",
+      "html": "<p>v1</p>"
+     },
+     "evaluation": {
+      "score": 33.33,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "a",
+        "summary": "a 미충족",
+        "severity": "critical",
+        "hint": "a 보강"
+       },
+       {
+        "criterionId": "b",
+        "summary": "b 미충족",
+        "severity": "major",
+        "hint": "b 보강"
+       },
+       {
+        "criterionId": "c",
+        "summary": "c 미충족",
+        "severity": "minor",
+        "hint": "c 보강"
+       }
+      ]
+     }
+    },
+    {
+     "artifact": {
+      "content": "v2",
+      "html": "<p>v2</p>"
+     },
+     "evaluation": {
+      "score": 66.67,
+      "passed": false,
+      "defects": [
+       {
+        "criterionId": "b",
+        "summary": "b 미충족",
+        "severity": "major",
+        "hint": "b 보강"
+       },
+       {
+        "criterionId": "c",
+        "summary": "c 미충족",
+        "severity": "minor",
+        "hint": "c 보강"
+       }
+      ]
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "a"
+      ],
+      "changes": [
+       "a 보강"
+      ],
+      "cost": 0.0
+     }
+    },
+    {
+     "artifact": {
+      "content": "v3",
+      "html": "<p>v3</p>"
+     },
+     "evaluation": {
+      "score": 100.0,
+      "passed": true,
+      "defects": []
+     },
+     "fix": {
+      "fixed_defect_ids": [
+       "b"
+      ],
+      "changes": [
+       "b 보강"
+      ],
+      "cost": 0.0
+     }
+    }
+   ],
+   "stop_before_round": null,
+   "approval": {
+    "approved": false,
+    "approver": "사용자(가상)",
+    "note": "거절",
+    "stop_check": false
+   }
+  }
+ ],
+ "expected": {
+  "early_pass_round1": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "PASS",
+   "rounds_run": 1,
+   "revision_count": 0,
+   "defects_fixed_total": 0,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": 1,
+   "final_version": 1,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": true,
+     "score": 100.0,
+     "defect_ids": []
+    }
+   ],
+   "approval_error": null,
+   "approval_status": "APPROVED",
+   "approval": {
+    "approved": true,
+    "approver": "사용자(가상)",
+    "note": "승인",
+    "decided_at": "2026-12-20T08:34:39.218584+00:00"
+   }
+  },
+  "max_rounds_exhausted": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "MAX_ROUNDS",
+   "rounds_run": 3,
+   "revision_count": 2,
+   "defects_fixed_total": 0,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": 3,
+   "final_version": 3,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 40.0,
+     "defect_ids": [
+      "d1"
+     ]
+    },
+    {
+     "version": 2,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "d1"
+     ],
+     "claimed_fixed_ids": [
+      "d1"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 60.0,
+     "defect_ids": [
+      "d1",
+      "d2"
+     ]
+    },
+    {
+     "version": 3,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "d1",
+      "d2"
+     ],
+     "claimed_fixed_ids": [
+      "d1",
+      "d2"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 70.0,
+     "defect_ids": [
+      "d1",
+      "d2"
+     ]
+    }
+   ],
+   "approval_error": null,
+   "approval_status": null,
+   "approval": null
+  },
+  "degradation_rollback_then_recover": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "MAX_ROUNDS",
+   "rounds_run": 3,
+   "revision_count": 2,
+   "defects_fixed_total": 0,
+   "rollback_count": 1,
+   "regression_count": 0,
+   "best_version": 3,
+   "final_version": 3,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 60.0,
+     "defect_ids": [
+      "d1"
+     ]
+    },
+    {
+     "version": 2,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "d1"
+     ],
+     "claimed_fixed_ids": [
+      "d1"
+     ],
+     "regressions": [],
+     "degraded": true,
+     "rolled_back": true,
+     "effective_passed": false,
+     "score": 40.0,
+     "defect_ids": [
+      "d1"
+     ]
+    },
+    {
+     "version": 3,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "d1"
+     ],
+     "claimed_fixed_ids": [
+      "d1"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 70.0,
+     "defect_ids": [
+      "d1"
+     ]
+    }
+   ],
+   "approval_error": null,
+   "approval_status": null,
+   "approval": null
+  },
+  "regression_rollback_blocks_pass": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "MAX_ROUNDS",
+   "rounds_run": 3,
+   "revision_count": 2,
+   "defects_fixed_total": 1,
+   "rollback_count": 1,
+   "regression_count": 1,
+   "best_version": 2,
+   "final_version": 2,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 50.0,
+     "defect_ids": [
+      "a",
+      "b"
+     ]
+    },
+    {
+     "version": 2,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "a",
+      "b"
+     ],
+     "claimed_fixed_ids": [
+      "a"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 66.67,
+     "defect_ids": [
+      "b",
+      "c"
+     ]
+    },
+    {
+     "version": 3,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "b",
+      "c"
+     ],
+     "claimed_fixed_ids": [
+      "b",
+      "c"
+     ],
+     "regressions": [
+      "a"
+     ],
+     "degraded": true,
+     "rolled_back": true,
+     "effective_passed": false,
+     "score": 50.0,
+     "defect_ids": [
+      "a",
+      "b",
+      "c"
+     ]
+    }
+   ],
+   "approval_error": null,
+   "approval_status": null,
+   "approval": null
+  },
+  "stop_before_round2": {
+   "status": "HALTED_STOP",
+   "outcome": "STOP",
+   "rounds_run": 1,
+   "revision_count": 0,
+   "defects_fixed_total": 0,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": 1,
+   "final_version": null,
+   "halt_reason": "stop_before_round_2",
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 50.0,
+     "defect_ids": [
+      "d1"
+     ]
+    }
+   ],
+   "approval_error": null,
+   "approval_status": null,
+   "approval": null
+  },
+  "budget_exceeded_fail_closed": {
+   "status": "HALTED_BUDGET",
+   "outcome": "BUDGET",
+   "rounds_run": 0,
+   "revision_count": 0,
+   "defects_fixed_total": 0,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": null,
+   "final_version": null,
+   "halt_reason": "budget_exceeded_before_round_1",
+   "total_cost_krw": 0.0,
+   "rounds": [],
+   "approval_error": null,
+   "approval_status": null,
+   "approval": null
+  },
+  "stop_during_approval": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "PASS",
+   "rounds_run": 1,
+   "revision_count": 0,
+   "defects_fixed_total": 0,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": 1,
+   "final_version": 1,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": true,
+     "score": 100.0,
+     "defect_ids": []
+    }
+   ],
+   "approval_error": null,
+   "approval_status": "HALTED_STOP",
+   "approval": null
+  },
+  "max_fixes_per_round_limit": {
+   "status": "AWAITING_APPROVAL",
+   "outcome": "PASS",
+   "rounds_run": 3,
+   "revision_count": 2,
+   "defects_fixed_total": 3,
+   "rollback_count": 0,
+   "regression_count": 0,
+   "best_version": 3,
+   "final_version": 3,
+   "halt_reason": null,
+   "total_cost_krw": 0.0,
+   "rounds": [
+    {
+     "version": 1,
+     "produced_by": "draft",
+     "requested_defect_ids": [],
+     "claimed_fixed_ids": [],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 33.33,
+     "defect_ids": [
+      "a",
+      "b",
+      "c"
+     ]
+    },
+    {
+     "version": 2,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "a"
+     ],
+     "claimed_fixed_ids": [
+      "a"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": false,
+     "score": 66.67,
+     "defect_ids": [
+      "b",
+      "c"
+     ]
+    },
+    {
+     "version": 3,
+     "produced_by": "fix",
+     "requested_defect_ids": [
+      "b"
+     ],
+     "claimed_fixed_ids": [
+      "b"
+     ],
+     "regressions": [],
+     "degraded": false,
+     "rolled_back": false,
+     "effective_passed": true,
+     "score": 100.0,
+     "defect_ids": []
+    }
+   ],
+   "approval_error": null,
+   "approval_status": "REJECTED",
+   "approval": {
+    "approved": false,
+    "approver": "사용자(가상)",
+    "note": "거절",
+    "decided_at": "2026-12-20T08:34:39.220194+00:00"
+   }
+  }
+ }
+}
