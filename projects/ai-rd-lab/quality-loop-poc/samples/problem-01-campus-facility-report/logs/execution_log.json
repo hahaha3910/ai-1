@@ -1,0 +1,600 @@
+{
+  "spec_id": "QUALITY-02-P1",
+  "status": "AWAITING_APPROVAL",
+  "outcome": "PASS",
+  "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true,
+    "currency": "KRW"
+  },
+  "metrics": {
+    "status": "AWAITING_APPROVAL",
+    "outcome": "PASS",
+    "rounds_run": 3,
+    "versions": 3,
+    "revision_count": 2,
+    "defects_fixed_total": 6,
+    "rollback_count": 0,
+    "regression_count": 0,
+    "best_version": 3,
+    "final_version": 3,
+    "halt_reason": null,
+    "approved": false,
+    "publishable": false,
+    "total_cost_krw": 0.0,
+    "currency": "KRW",
+    "total_duration_sec": 0.000637
+  },
+  "approval": null,
+  "best_version": 3,
+  "final_version": 3,
+  "best_artifact": {
+    "content_chars": 1699,
+    "html_chars": 8614
+  },
+  "final_artifact": {
+    "content_chars": 1699,
+    "html_chars": 8614
+  },
+  "final_evaluation": {
+    "score": 100.0,
+    "passed": true,
+    "defects": []
+  },
+  "history": [
+    {
+      "version": 1,
+      "round_no": 1,
+      "produced_by": "draft",
+      "requested_defect_ids": [],
+      "claimed_fixed_ids": [],
+      "fix_changes": [],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 6.9e-05,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "scope_goal",
+          "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "안내 섹션 추가"
+        },
+        {
+          "criterion_id": "intake_fields",
+          "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+          "severity": "critical",
+          "hint": "입력 항목 표와 폼 추가"
+        },
+        {
+          "criterion_id": "privacy_anonymous",
+          "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+          "severity": "critical",
+          "hint": "개인정보 안내 추가"
+        },
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 57,
+      "html_chars": 2243
+    },
+    {
+      "version": 2,
+      "round_no": 2,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "claimed_fixed_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "fix_changes": [
+        "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+        "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+        "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000186,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 936,
+      "html_chars": 4853
+    },
+    {
+      "version": 3,
+      "round_no": 3,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "fix_changes": [
+        "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+        "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+        "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": true,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000149,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "defects": [],
+      "artifact_chars": 1699,
+      "html_chars": 8614
+    }
+  ],
+  "log": [
+    {
+      "seq": 1,
+      "ts": "2026-12-20T02:59:43.528094+00:00",
+      "stage": "spec_received",
+      "spec_id": "QUALITY-02-P1",
+      "title": "캠퍼스 시설 불편 신고 접수 안내 및 HTML 폼 (가상 문제)",
+      "requirement_count": 6,
+      "policy": {
+        "max_rounds": 3,
+        "max_fixes_per_round": 3,
+        "budget_limit": 0.0,
+        "round_cost": 0.0,
+        "rollback_tolerance": 0.0,
+        "pass_early_exit": true,
+        "currency": "KRW"
+      }
+    },
+    {
+      "seq": 2,
+      "ts": "2026-12-20T02:59:43.528124+00:00",
+      "stage": "stop_check",
+      "at": "before_round_1",
+      "active": false
+    },
+    {
+      "seq": 3,
+      "ts": "2026-12-20T02:59:43.528128+00:00",
+      "stage": "round_start",
+      "round": 1,
+      "version": 1,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 4,
+      "ts": "2026-12-20T02:59:43.528130+00:00",
+      "stage": "draft_start",
+      "round": 1
+    },
+    {
+      "seq": 5,
+      "ts": "2026-12-20T02:59:43.528142+00:00",
+      "stage": "draft_done",
+      "round": 1,
+      "content_chars": 57,
+      "html_chars": 2243,
+      "duration_ms": 0.009
+    },
+    {
+      "seq": 6,
+      "ts": "2026-12-20T02:59:43.528154+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_1",
+      "active": false
+    },
+    {
+      "seq": 7,
+      "ts": "2026-12-20T02:59:43.528156+00:00",
+      "stage": "evaluate_start",
+      "round": 1,
+      "version": 1,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 8,
+      "ts": "2026-12-20T02:59:43.528253+00:00",
+      "stage": "evaluate_done",
+      "round": 1,
+      "version": 1,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "effective_passed": false,
+      "defect_ids": [
+        "accessibility_mobile",
+        "intake_fields",
+        "privacy_anonymous",
+        "process_sla",
+        "scope_goal",
+        "validation_feedback"
+      ],
+      "defects": [
+        {
+          "criterion_id": "scope_goal",
+          "summary": "목적·대상(재학생·교직원)·신고 범위가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "안내 섹션 추가"
+        },
+        {
+          "criterion_id": "intake_fields",
+          "summary": "위치·시설 유형·긴급도·설명·사진·연락처·익명 입력 필드가 부족합니다.",
+          "severity": "critical",
+          "hint": "입력 항목 표와 폼 추가"
+        },
+        {
+          "criterion_id": "privacy_anonymous",
+          "summary": "익명 신고와 개인정보 최소 수집·파기 안내가 없습니다.",
+          "severity": "critical",
+          "hint": "개인정보 안내 추가"
+        },
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "duration_ms": 0.036
+    },
+    {
+      "seq": 9,
+      "ts": "2026-12-20T02:59:43.528258+00:00",
+      "stage": "new_best",
+      "round": 1,
+      "version": 1,
+      "gate_score_internal": 0.0
+    },
+    {
+      "seq": 10,
+      "ts": "2026-12-20T02:59:43.528266+00:00",
+      "stage": "next_fix_targets",
+      "round": 1,
+      "target_defect_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ]
+    },
+    {
+      "seq": 11,
+      "ts": "2026-12-20T02:59:43.528279+00:00",
+      "stage": "stop_check",
+      "at": "before_round_2",
+      "active": false
+    },
+    {
+      "seq": 12,
+      "ts": "2026-12-20T02:59:43.528282+00:00",
+      "stage": "round_start",
+      "round": 2,
+      "version": 2,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 13,
+      "ts": "2026-12-20T02:59:43.528292+00:00",
+      "stage": "stop_check",
+      "at": "before_fix_2",
+      "active": false
+    },
+    {
+      "seq": 14,
+      "ts": "2026-12-20T02:59:43.528294+00:00",
+      "stage": "fix_start",
+      "round": 2,
+      "base_version": 1,
+      "target_defect_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ]
+    },
+    {
+      "seq": 15,
+      "ts": "2026-12-20T02:59:43.528346+00:00",
+      "stage": "fix_done",
+      "round": 2,
+      "target_defect_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "claimed_fixed_ids": [
+        "scope_goal",
+        "intake_fields",
+        "privacy_anonymous"
+      ],
+      "changes": [
+        "[scope_goal] 목적·대상(재학생·교직원)·신고 범위를 담은 안내 섹션 추가",
+        "[intake_fields] 위치(건물/층/호실)·시설 유형·긴급도·상세 설명·사진·연락처·익명 필드 표와 폼 추가",
+        "[privacy_anonymous] 익명 신고·최소 수집·제3자 미제공·보관/파기 안내 추가"
+      ],
+      "out_of_scope_claims": [],
+      "duration_ms": 0.047
+    },
+    {
+      "seq": 16,
+      "ts": "2026-12-20T02:59:43.528419+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_2",
+      "active": false
+    },
+    {
+      "seq": 17,
+      "ts": "2026-12-20T02:59:43.528421+00:00",
+      "stage": "evaluate_start",
+      "round": 2,
+      "version": 2,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 18,
+      "ts": "2026-12-20T02:59:43.528497+00:00",
+      "stage": "evaluate_done",
+      "round": 2,
+      "version": 2,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "effective_passed": false,
+      "defect_ids": [
+        "accessibility_mobile",
+        "process_sla",
+        "validation_feedback"
+      ],
+      "defects": [
+        {
+          "criterion_id": "process_sla",
+          "summary": "접수→배정→처리→완료 단계와 긴급도별 처리 기한이 없습니다.",
+          "severity": "major",
+          "hint": "절차와 SLA 추가"
+        },
+        {
+          "criterion_id": "validation_feedback",
+          "summary": "필수값 검증·성공/오류 안내·중복 제출 방지가 없습니다.",
+          "severity": "major",
+          "hint": "검증 스크립트와 상태 영역 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label 연결·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "duration_ms": 0.043
+    },
+    {
+      "seq": 19,
+      "ts": "2026-12-20T02:59:43.528501+00:00",
+      "stage": "defects_resolved_confirmed",
+      "round": 2,
+      "version": 2,
+      "resolved_defect_ids": [
+        "intake_fields",
+        "privacy_anonymous",
+        "scope_goal"
+      ]
+    },
+    {
+      "seq": 20,
+      "ts": "2026-12-20T02:59:43.528503+00:00",
+      "stage": "new_best",
+      "round": 2,
+      "version": 2,
+      "gate_score_internal": 50.0
+    },
+    {
+      "seq": 21,
+      "ts": "2026-12-20T02:59:43.528520+00:00",
+      "stage": "next_fix_targets",
+      "round": 2,
+      "target_defect_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ]
+    },
+    {
+      "seq": 22,
+      "ts": "2026-12-20T02:59:43.528534+00:00",
+      "stage": "stop_check",
+      "at": "before_round_3",
+      "active": false
+    },
+    {
+      "seq": 23,
+      "ts": "2026-12-20T02:59:43.528536+00:00",
+      "stage": "round_start",
+      "round": 3,
+      "version": 3,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 24,
+      "ts": "2026-12-20T02:59:43.528545+00:00",
+      "stage": "stop_check",
+      "at": "before_fix_3",
+      "active": false
+    },
+    {
+      "seq": 25,
+      "ts": "2026-12-20T02:59:43.528547+00:00",
+      "stage": "fix_start",
+      "round": 3,
+      "base_version": 2,
+      "target_defect_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ]
+    },
+    {
+      "seq": 26,
+      "ts": "2026-12-20T02:59:43.528601+00:00",
+      "stage": "fix_done",
+      "round": 3,
+      "target_defect_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "process_sla",
+        "validation_feedback",
+        "accessibility_mobile"
+      ],
+      "changes": [
+        "[process_sla] 접수→담당 부서 배정→처리→완료 알림 4단계와 긴급도별 처리 기한 추가",
+        "[validation_feedback] 필수값 검증·성공/오류 안내·제출 중 버튼 비활성화(중복 제출 방지) 추가",
+        "[accessibility_mobile] label 연결·건너뛰기 링크·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "out_of_scope_claims": [],
+      "duration_ms": 0.05
+    },
+    {
+      "seq": 27,
+      "ts": "2026-12-20T02:59:43.528614+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_3",
+      "active": false
+    },
+    {
+      "seq": 28,
+      "ts": "2026-12-20T02:59:43.528615+00:00",
+      "stage": "evaluate_start",
+      "round": 3,
+      "version": 3,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 29,
+      "ts": "2026-12-20T02:59:43.528700+00:00",
+      "stage": "evaluate_done",
+      "round": 3,
+      "version": 3,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "effective_passed": true,
+      "defect_ids": [],
+      "defects": [],
+      "duration_ms": 0.067
+    },
+    {
+      "seq": 30,
+      "ts": "2026-12-20T02:59:43.528703+00:00",
+      "stage": "defects_resolved_confirmed",
+      "round": 3,
+      "version": 3,
+      "resolved_defect_ids": [
+        "accessibility_mobile",
+        "process_sla",
+        "validation_feedback"
+      ]
+    },
+    {
+      "seq": 31,
+      "ts": "2026-12-20T02:59:43.528705+00:00",
+      "stage": "early_exit_pass",
+      "round": 3,
+      "version": 3,
+      "remaining_rounds": 0
+    },
+    {
+      "seq": 32,
+      "ts": "2026-12-20T02:59:43.528720+00:00",
+      "stage": "approval_gate",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "final_version": 3,
+      "auto_approve": false,
+      "note": "사용자 승인 전에는 발행/반영할 수 없습니다"
+    },
+    {
+      "seq": 33,
+      "ts": "2026-12-20T02:59:43.528730+00:00",
+      "stage": "run_finished",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "total_duration_sec": 0.000637
+    }
+  ]
+}

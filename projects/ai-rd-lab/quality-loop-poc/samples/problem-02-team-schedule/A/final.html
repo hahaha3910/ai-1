@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>학생 팀 일정 조율 도우미 (가상 시제품)</title>
+<style>
+
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; color: #16202a; background: #f4f7fb; line-height: 1.55; }
+main { max-width: 900px; margin: 0 auto; padding: 20px 14px 48px; }
+.card { background: #fff; border: 1px solid #d7e0ea; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+h1 { font-size: 1.45rem; margin: 0 0 6px; }
+h2 { font-size: 1.1rem; margin: 0 0 10px; }
+.muted { color: #52606d; font-size: 0.92rem; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+input[type="text"] { padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; min-width: 220px; }
+button { background: #2457c5; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+button.secondary { background: #e8eef7; color: #16325c; border: 1px solid #b8c7dc; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+.slot-grid { display: grid; gap: 6px; margin-top: 10px; }
+.slot-row { display: grid; grid-template-columns: 54px repeat(4, 1fr); gap: 6px; align-items: center; }
+.slot-check-label { display: flex; align-items: center; gap: 6px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fbfdff; }
+.day { font-weight: 700; text-align: center; }
+.member-list { list-style: none; padding: 0; margin: 10px 0 0; }
+.member-list li { padding: 8px 10px; border: 1px solid #d7e0ea; border-radius: 8px; margin-bottom: 6px; }
+.ranking { margin: 8px 0 0; padding-left: 20px; }
+.empty-state { color: #52606d; font-style: italic; }
+.status { margin-top: 8px; min-height: 1.4em; font-weight: 600; color: #164a2c; }
+.status.error { color: #9b1c1c; }
+
+</style>
+</head>
+<body>
+<main id="main">
+<header class="card" id="goal">
+  <h1>학생 팀 일정 조율 도우미</h1>
+  <p class="muted">4~6명 학생 팀이 가능한 시간을 한 화면에서 모아 공통 슬롯을 찾는 오프라인 시제품입니다.</p>
+  <p>사용 시나리오: 시험 기간·공강이 달라도 각자 가능한 시간을 체크하고 추천 시간 상위 3개로 회의 시간을 정합니다.</p>
+</header>
+<section class="card" id="input">
+  <h2>가능한 시간 입력</h2>
+<div class="row">
+  <p class="muted">팀원 이름</p>
+  <input id="member-name" type="text" placeholder="예: 김하늘" autocomplete="off">
+  <button id="add-member" type="button">가능 시간 추가</button>
+</div>
+  <div class="card"><h2>가능한 시간대 선택 (20개 슬롯)</h2>
+    <div class="slot-grid">
+        <div class="slot-row"><div class="day">월</div><span class="slot-check-label"><input class="slot-check" id="slot-0" type="checkbox" data-slot="월 09-12" value="월 09-12"><span>09-12</span></span><span class="slot-check-label"><input class="slot-check" id="slot-1" type="checkbox" data-slot="월 12-15" value="월 12-15"><span>12-15</span></span><span class="slot-check-label"><input class="slot-check" id="slot-2" type="checkbox" data-slot="월 15-18" value="월 15-18"><span>15-18</span></span><span class="slot-check-label"><input class="slot-check" id="slot-3" type="checkbox" data-slot="월 18-21" value="월 18-21"><span>18-21</span></span></div>
+        <div class="slot-row"><div class="day">화</div><span class="slot-check-label"><input class="slot-check" id="slot-4" type="checkbox" data-slot="화 09-12" value="화 09-12"><span>09-12</span></span><span class="slot-check-label"><input class="slot-check" id="slot-5" type="checkbox" data-slot="화 12-15" value="화 12-15"><span>12-15</span></span><span class="slot-check-label"><input class="slot-check" id="slot-6" type="checkbox" data-slot="화 15-18" value="화 15-18"><span>15-18</span></span><span class="slot-check-label"><input class="slot-check" id="slot-7" type="checkbox" data-slot="화 18-21" value="화 18-21"><span>18-21</span></span></div>
+        <div class="slot-row"><div class="day">수</div><span class="slot-check-label"><input class="slot-check" id="slot-8" type="checkbox" data-slot="수 09-12" value="수 09-12"><span>09-12</span></span><span class="slot-check-label"><input class="slot-check" id="slot-9" type="checkbox" data-slot="수 12-15" value="수 12-15"><span>12-15</span></span><span class="slot-check-label"><input class="slot-check" id="slot-10" type="checkbox" data-slot="수 15-18" value="수 15-18"><span>15-18</span></span><span class="slot-check-label"><input class="slot-check" id="slot-11" type="checkbox" data-slot="수 18-21" value="수 18-21"><span>18-21</span></span></div>
+        <div class="slot-row"><div class="day">목</div><span class="slot-check-label"><input class="slot-check" id="slot-12" type="checkbox" data-slot="목 09-12" value="목 09-12"><span>09-12</span></span><span class="slot-check-label"><input class="slot-check" id="slot-13" type="checkbox" data-slot="목 12-15" value="목 12-15"><span>12-15</span></span><span class="slot-check-label"><input class="slot-check" id="slot-14" type="checkbox" data-slot="목 15-18" value="목 15-18"><span>15-18</span></span><span class="slot-check-label"><input class="slot-check" id="slot-15" type="checkbox" data-slot="목 18-21" value="목 18-21"><span>18-21</span></span></div>
+        <div class="slot-row"><div class="day">금</div><span class="slot-check-label"><input class="slot-check" id="slot-16" type="checkbox" data-slot="금 09-12" value="금 09-12"><span>09-12</span></span><span class="slot-check-label"><input class="slot-check" id="slot-17" type="checkbox" data-slot="금 12-15" value="금 12-15"><span>12-15</span></span><span class="slot-check-label"><input class="slot-check" id="slot-18" type="checkbox" data-slot="금 15-18" value="금 15-18"><span>15-18</span></span><span class="slot-check-label"><input class="slot-check" id="slot-19" type="checkbox" data-slot="금 18-21" value="금 18-21"><span>18-21</span></span></div>
+    </div>
+  </div>
+  <h2>등록된 팀원</h2>
+  <ul class="member-list" id="member-list"></ul>
+  <p class="empty-state" id="empty-state">아직 등록된 팀원이 없습니다.</p>
+  <div class="status" id="form-status" role="status" aria-live="polite"></div>
+</section>
+</main>
+<script>
+
+(function () {
+  var SLOTS = ['월 09-12', '월 12-15', '월 15-18', '월 18-21', '화 09-12', '화 12-15', '화 15-18', '화 18-21', '수 09-12', '수 12-15', '수 15-18', '수 18-21', '목 09-12', '목 12-15', '목 15-18', '목 18-21', '금 09-12', '금 12-15', '금 15-18', '금 18-21'];
+  var members = [];
+  var nameInput = document.getElementById('member-name');
+  var addBtn = document.getElementById('add-member');
+  var memberList = document.getElementById('member-list');
+  var statusEl = document.getElementById('form-status');
+  var emptyEl = document.getElementById('empty-state');
+
+  function setStatus(message, isError) {
+    if (!statusEl) { return; }
+    statusEl.textContent = message;
+    statusEl.classList.toggle('error', !!isError);
+  }
+
+  function selectedSlots() {
+    return Array.prototype.slice.call(document.querySelectorAll('.slot-check:checked'))
+      .map(function (el) { return el.getAttribute('data-slot'); });
+  }
+
+  function resetSlots() {
+    Array.prototype.slice.call(document.querySelectorAll('.slot-check')).forEach(function (el) {
+      el.checked = false;
+    });
+  }
+
+  function renderRanking() {}
+
+  function renderMembers() {
+    if (!memberList) { return; }
+    memberList.innerHTML = '';
+    members.forEach(function (m) {
+      var li = document.createElement('li');
+      li.textContent = m.name + ' — ' + (m.slots.length ? m.slots.join(', ') : '선택한 시간 없음');
+      memberList.appendChild(li);
+    });
+  }
+
+  if (addBtn && nameInput) {
+    addBtn.addEventListener('click', function () {
+      var name = (nameInput.value || '').trim();
+      var slots = selectedSlots();
+      if (!name) {
+        setStatus('이름을 입력해 주세요.', true);
+        nameInput.focus();
+        return;
+      }
+      if (members.some(function (m) { return m.name === name; })) {
+        setStatus('이미 등록된 이름입니다.', true);
+        nameInput.focus();
+        return;
+      }
+      if (slots.length === 0) {
+        setStatus('가능한 시간을 하나 이상 선택해 주세요.', true);
+        return;
+      }
+      members.push({ name: name, slots: slots });
+      nameInput.value = '';
+      resetSlots();
+      setStatus(name + ' 님의 가능 시간을 추가했습니다.', false);
+      renderMembers();
+      renderRanking();
+      if (members.length === 1 && emptyEl) {
+        emptyEl.textContent = '현재 팀원 1명의 가능 시간만 입력되었습니다.';
+      }
+      nameInput.focus();
+    });
+  }
+
+})();
+
+</script>
+</body>
+</html>

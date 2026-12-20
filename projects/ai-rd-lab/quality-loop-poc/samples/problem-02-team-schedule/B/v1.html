@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>학생 팀 일정 조율 도우미 (가상 시제품)</title>
+<style>
+
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; color: #16202a; background: #f4f7fb; line-height: 1.55; }
+main { max-width: 900px; margin: 0 auto; padding: 20px 14px 48px; }
+.card { background: #fff; border: 1px solid #d7e0ea; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+h1 { font-size: 1.45rem; margin: 0 0 6px; }
+h2 { font-size: 1.1rem; margin: 0 0 10px; }
+.muted { color: #52606d; font-size: 0.92rem; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+input[type="text"] { padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; min-width: 220px; }
+button { background: #2457c5; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+button.secondary { background: #e8eef7; color: #16325c; border: 1px solid #b8c7dc; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+.slot-grid { display: grid; gap: 6px; margin-top: 10px; }
+.slot-row { display: grid; grid-template-columns: 54px repeat(4, 1fr); gap: 6px; align-items: center; }
+.slot-check-label { display: flex; align-items: center; gap: 6px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fbfdff; }
+.day { font-weight: 700; text-align: center; }
+.member-list { list-style: none; padding: 0; margin: 10px 0 0; }
+.member-list li { padding: 8px 10px; border: 1px solid #d7e0ea; border-radius: 8px; margin-bottom: 6px; }
+.ranking { margin: 8px 0 0; padding-left: 20px; }
+.empty-state { color: #52606d; font-style: italic; }
+.status { margin-top: 8px; min-height: 1.4em; font-weight: 600; color: #164a2c; }
+.status.error { color: #9b1c1c; }
+
+</style>
+</head>
+<body>
+<main id="main">
+<header class="card"><h1>학생 팀 일정 조율</h1><p>가능한 시간을 모아 주세요.</p></header>
+<section class="card" id="input">
+  <h2>가능한 시간 입력</h2>
+  <p class="muted">팀원 이름</p>
+  <input id="member-name" type="text">
+  <p class="muted">가능한 시간</p>
+  <textarea id="simple-times" rows="3"></textarea>
+</section>
+</main>
+</body>
+</html>

@@ -1,0 +1,161 @@
+{
+  "task": "GPT-LAB-1220-QUALITY-02",
+  "title": "반복 개선 시스템 PoC 공통 비교 산출물",
+  "generated_at": "2026-12-20T02:59:43.527634+00:00",
+  "currency": "KRW",
+  "total_cost_krw": 0.0,
+  "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true,
+    "currency": "KRW"
+  },
+  "blind_grading_files": "각 문제 폴더의 A/final.md, A/final.html, B/final.md, B/final.html",
+  "self_grading": "not performed (블라인드 채점: QUALITY-01 / 피클 3)",
+  "problems": [
+    {
+      "id": "problem-01-campus-facility-report",
+      "folder": "problem-01-campus-facility-report",
+      "spec": "problem-01-campus-facility-report/spec.md",
+      "blind_grading_files": {
+        "A": [
+          "problem-01-campus-facility-report/A/final.md",
+          "problem-01-campus-facility-report/A/final.html"
+        ],
+        "B": [
+          "problem-01-campus-facility-report/B/final.md",
+          "problem-01-campus-facility-report/B/final.html"
+        ]
+      },
+      "condition_a": {
+        "condition": "A_oneshot",
+        "description": "평가·수정 루프 없이 한 번에 만든 초안",
+        "versions": 1,
+        "revisions": 0,
+        "cost_krw": 0.0,
+        "duration_ms": 0.034,
+        "evaluated": false,
+        "files": [
+          "A/final.md",
+          "A/final.html"
+        ]
+      },
+      "condition_b": {
+        "status": "AWAITING_APPROVAL",
+        "outcome": "PASS",
+        "rounds_run": 3,
+        "revision_count": 2,
+        "defects_fixed_total": 6,
+        "rollback_count": 0,
+        "regression_count": 0,
+        "approved": false,
+        "total_cost_krw": 0.0,
+        "duration_ms": 0.637,
+        "final_version": 3
+      },
+      "logs": [
+        "problem-01-campus-facility-report/logs/execution_log.json",
+        "problem-01-campus-facility-report/logs/execution_log.md",
+        "problem-01-campus-facility-report/logs/metrics.json",
+        "problem-01-campus-facility-report/logs/condition_a.json"
+      ]
+    },
+    {
+      "id": "problem-02-team-schedule",
+      "folder": "problem-02-team-schedule",
+      "spec": "problem-02-team-schedule/spec.md",
+      "blind_grading_files": {
+        "A": [
+          "problem-02-team-schedule/A/final.md",
+          "problem-02-team-schedule/A/final.html"
+        ],
+        "B": [
+          "problem-02-team-schedule/B/final.md",
+          "problem-02-team-schedule/B/final.html"
+        ]
+      },
+      "condition_a": {
+        "condition": "A_oneshot",
+        "description": "평가·수정 루프 없이 한 번에 만든 초안",
+        "versions": 1,
+        "revisions": 0,
+        "cost_krw": 0.0,
+        "duration_ms": 0.032,
+        "evaluated": false,
+        "files": [
+          "A/final.md",
+          "A/final.html"
+        ]
+      },
+      "condition_b": {
+        "status": "AWAITING_APPROVAL",
+        "outcome": "PASS",
+        "rounds_run": 3,
+        "revision_count": 2,
+        "defects_fixed_total": 6,
+        "rollback_count": 0,
+        "regression_count": 0,
+        "approved": false,
+        "total_cost_krw": 0.0,
+        "duration_ms": 0.478,
+        "final_version": 3
+      },
+      "logs": [
+        "problem-02-team-schedule/logs/execution_log.json",
+        "problem-02-team-schedule/logs/execution_log.md",
+        "problem-02-team-schedule/logs/metrics.json",
+        "problem-02-team-schedule/logs/condition_a.json"
+      ]
+    },
+    {
+      "id": "problem-03-small-business-promo",
+      "folder": "problem-03-small-business-promo",
+      "spec": "problem-03-small-business-promo/spec.md",
+      "blind_grading_files": {
+        "A": [
+          "problem-03-small-business-promo/A/final.md",
+          "problem-03-small-business-promo/A/final.html"
+        ],
+        "B": [
+          "problem-03-small-business-promo/B/final.md",
+          "problem-03-small-business-promo/B/final.html"
+        ]
+      },
+      "condition_a": {
+        "condition": "A_oneshot",
+        "description": "평가·수정 루프 없이 한 번에 만든 초안",
+        "versions": 1,
+        "revisions": 0,
+        "cost_krw": 0.0,
+        "duration_ms": 0.008,
+        "evaluated": false,
+        "files": [
+          "A/final.md",
+          "A/final.html"
+        ]
+      },
+      "condition_b": {
+        "status": "AWAITING_APPROVAL",
+        "outcome": "PASS",
+        "rounds_run": 3,
+        "revision_count": 2,
+        "defects_fixed_total": 6,
+        "rollback_count": 0,
+        "regression_count": 0,
+        "approved": false,
+        "total_cost_krw": 0.0,
+        "duration_ms": 0.392,
+        "final_version": 3
+      },
+      "logs": [
+        "problem-03-small-business-promo/logs/execution_log.json",
+        "problem-03-small-business-promo/logs/execution_log.md",
+        "problem-03-small-business-promo/logs/metrics.json",
+        "problem-03-small-business-promo/logs/condition_a.json"
+      ]
+    }
+  ]
+}

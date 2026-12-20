@@ -1,0 +1,13 @@
+{
+  "condition": "A_oneshot",
+  "description": "평가·수정 루프 없이 한 번에 만든 초안",
+  "versions": 1,
+  "revisions": 0,
+  "cost_krw": 0.0,
+  "duration_ms": 0.032,
+  "evaluated": false,
+  "files": [
+    "A/final.md",
+    "A/final.html"
+  ]
+}
