@@ -62,7 +62,7 @@ projects/ai-rd-lab/studio-mvp-01/
 │   ├── build_data.py              # QUALITY-02 composer+RubricEvaluator로 studio_data.js 재생성
 │   ├── parity.py                  # Python quality_loop ↔ JS StudioCore 패리티 픽스처(8 시나리오)
 │   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·연동 슬롯 계약·P2 4건·3문제 검증
-│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 209항목
+│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 213항목
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
@@ -123,7 +123,7 @@ projects/ai-rd-lab/studio-mvp-01/
 | STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, `saveNow/scheduleSave` STOP 차단, `applyStopLock`, `sanitizeImportedLoop`, 예산 정책 | E2E STOP→입력 잠금·저장 0건·승인/내보내기 차단·새로고침 래치, 조작 loop 승인/정책 거부, 예산 주입 `HALTED_BUDGET`, 패리티 |
 | 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`(NFKC 정규화·전각/제로폭/줄바꿈·한국어 라벨·git SHA 예외), `normalizeProject` 중첩 타입 검증, 길이 제한, 이스케이프 | E2E: 전화번호·전각·한국어 라벨 입력 시 저장 차단·미저장, git SHA는 저장됨, 손상 JSON 거부·롤백, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
 | 통제된 데이터만 | 가상 문제 3종·가상 시나리오, 모든 문서에 가상 표시 | 데이터 무결성 192 부분집합 PASS |
-| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · P2 4건+P3 보강 35항목 PASS · unittest 31건 · E2E 209항목 PASS |
+| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · P2 4건+P3 보강 35항목 PASS · unittest 32건 · E2E 213항목 PASS |
 
 ## 8. 검증 실행 명령
 
@@ -203,6 +203,6 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 
 - `tools/studio_check.py`에 `integration_contract` 검사 추가: 정적 검사(`innerHTML` 대입·`eval`·통신 API 0, 필수 토큰/패널 존재) + Deno `js_tests/run_integrations.js` 45항목(스킬 25 · adapter 18 · 공통 2).
 - `tests/test_studio_mvp.py`: `IntegrationSlotStaticTests` 4건(오프라인 경계·패널 위치·textContent 배선·정적 검사) + `IntegrationContractJsTests` 3건(Deno, 스킬 카드 검증/적용·MOCK adapter 전이/실패닫힘·0원/외부 0).
-- `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 그 밖에 P2 4건(S-01 STOP 잠금·저장 0건·래치, L-03/L-04 손상 JSON 거부·롤백·복구, L-05 조작 loop 승인 리셋·정책 거부, L-08 민감값 변형 차단·git SHA 비차단) 회귀 63항목 + P3 보강 17항목(STOP 시 연동 슬롯 컨트롤 잠금·`<summary>` 열람 유지·해제 시 복원, 1MB 초과 파일·깊은 중첩 fail-closed, 비가시 문자·구분자·0505·Amex 4-4-4-3·소문자 키·`api key` 공백·한국어 조사 차단) + 12/21 리허설 회귀 11항목(4단계 유사 서비스/반론 표) — 총 209항목.
+- `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 그 밖에 P2 4건(S-01 STOP 잠금·저장 0건·래치, L-03/L-04 손상 JSON 거부·롤백·복구, L-05 조작 loop 승인 리셋·정책 거부, L-08 민감값 변형 차단·git SHA 비차단) 회귀 63항목 + P3 보강 17항목(STOP 시 연동 슬롯 컨트롤 잠금·`<summary>` 열람 유지·해제 시 복원, 1MB 초과 파일·깊은 중첩 fail-closed, 비가시 문자·구분자·0505·Amex 4-4-4-3·소문자 키·`api key` 공백·한국어 조사 차단) + 12/21 리허설 회귀 15항목(4단계 유사 서비스/반론 표 11 + p3 시제품 CTA 앵커 미리보기 4) — 총 213항목.
 - P3 보강(PKL3-RP-054 잔여·피클 2 참고 메모): `js_tests/run_p2_security.js` 25→35항목(비가시 문자·구분자·0505·Amex 4-4-4-3·대소문자 무관 키·`api key` 공백·한국어 조사, prototype 키 안전 맵, 정책 라운드 초과·`RUNNING`+`PASS`·롤백 최종버전·결함 100개 초과·깊이 상한), 합성 음성 리터럴은 정적 스캐너 오탐을 피하도록 `J(...)` 조각 결합으로 조립. `tests/test_studio_mvp.py` 27→30건.
-- **12/21 연수 리허설 회귀 수정**: 4단계 `renderStep4()`가 예상 반론 행을 유사 서비스 표(`#s4-similar-body`, `tb`)에 잘못 붙이고 반론 표(`#s4-obj-body`, `ob`)를 비워 두던 렌더 버그를 수정(`ob.appendChild(tr)`). `tools/e2e_browser.py`에 4단계 표 11항목(예시 행 수·표 비혼합·빈 상태 숨김·유사 서비스 추가/편집/삭제·반론 추가/편집/삭제) 추가(198→209항목), `tests/test_studio_mvp.py`에 `RehearsalRegressionTests` 1건 추가(30→31건).
+- **12/21 연수 리허설 회귀 수정 2건** (025e778 → cd0cb14): ① 4단계 `renderStep4()`가 예상 반론 행을 유사 서비스 표(`#s4-similar-body`, `tb`)에 잘못 붙이고 반론 표(`#s4-obj-body`, `ob`)를 비워 두던 렌더 버그를 수정(`ob.appendChild(tr)`). ② 합성 문제 ③(파도빵) 시제품의 같은 문서 앵커(`href="#cta"`)를 sandbox srcdoc 미리보기에서 누르면 프레임이 부모 `index.html#cta`로 내비게이션되어 앱이 안쪽에 다시 열리던 문제를 `previewSrcdoc()` 가드 주입으로 수정(저장 산출물 `artifact.html`은 불변, 미리보기 srcdoc 사본에만 앵커 기본동작 차단 스크립트 추가). `tools/e2e_browser.py`에 4단계 표 11항목 + p3 CTA 미리보기 4항목 추가(198→213항목), `tests/test_studio_mvp.py`에 `RehearsalRegressionTests` 2건 추가(30→32건).

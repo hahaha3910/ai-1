@@ -626,6 +626,18 @@
   // ------------------------------------------------------------------
   // 6단계
   // ------------------------------------------------------------------
+  // 12/21 리허설 회귀: 합성 시제품의 같은 문서 앵커(href="#...")는 sandbox srcdoc 프레임에서
+  // 부모 index.html#... 로 내비게이션되어 미리보기 안에 앱이 다시 열린다.
+  // 저장 산출물(artifact.html)은 그대로 두고, 미리보기 srcdoc 사본에만 앵커 클릭 가드를 넣는다.
+  var PREVIEW_ANCHOR_GUARD = '<scr' + 'ipt>(function(){document.addEventListener("click",function(e){var t=e.target;' +
+    'while(t&&t!==document){if(t.tagName==="A"){var h=t.getAttribute("href")||"";if(h.charAt(0)==="#"){e.preventDefault();}break;}t=t.parentNode;}' +
+    '},true);})();</scr' + 'ipt>';
+  function previewSrcdoc(html) {
+    if (typeof html !== 'string' || !html) { return html; }
+    var at = html.indexOf('</body>');
+    return at >= 0 ? (html.slice(0, at) + PREVIEW_ANCHOR_GUARD + html.slice(at)) : (html + PREVIEW_ANCHOR_GUARD);
+  }
+
   function renderStep6() {
     var s6 = project.step6;
     var problem = getProblem(s6.problemId);
@@ -655,7 +667,7 @@
     var frame = byId('s6-preview');
     if (ui.lastHtml !== html) {
       ui.lastHtml = html;
-      if (html) { frame.srcdoc = html; } else { frame.removeAttribute('srcdoc'); }
+      if (html) { frame.srcdoc = previewSrcdoc(html); } else { frame.removeAttribute('srcdoc'); }
     }
 
     // 커스텀 빌더 필드

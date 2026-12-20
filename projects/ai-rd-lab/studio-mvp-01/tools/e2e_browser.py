@@ -549,6 +549,27 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.wait_for_timeout(200)
                 check("p3_approved", "승인됨" in page.inner_text("#s8-approval-info"))
 
+                # ---------- N1. 6단계 p3 시제품 CTA 앵커 미리보기 가드 (12/21 리허설 회귀 4항목) ----------
+                page.locator("#stepper button").nth(5).click()
+                page.wait_for_selector("#panel-step6", state="visible")
+                page.wait_for_timeout(200)
+                frame_p3 = page.frame_locator("#s6-preview")
+                check("p3_preview_v3_h1", "파도빵" in frame_p3.locator("h1").first.inner_text(), frame_p3.locator("h1").first.inner_text())
+                frame_p3.locator("#cta-reserve").click()
+                page.wait_for_timeout(200)
+                try:
+                    p3_cta_status = frame_p3.locator("#cta-status").inner_text()
+                except Exception:  # noqa: BLE001
+                    p3_cta_status = "(미리보기 이탈 — CTA 클릭 후 #cta-status 없음)"
+                p3_frame_urls = [f.url for f in page.frames]
+                check("p3_preview_cta_message", "가상 시제품" in p3_cta_status, p3_cta_status[:80])
+                check("p3_preview_cta_no_parent_navigation",
+                      any(u.startswith("about:srcdoc") for u in p3_frame_urls)
+                      and not any("index.html#" in u for u in p3_frame_urls), "; ".join(p3_frame_urls)[:160])
+                check("p3_preview_h1_still_visible", "파도빵" in frame_p3.locator("h1").first.inner_text())
+                page.locator("#stepper button").nth(7).click()
+                page.wait_for_selector("#panel-step8", state="visible")
+
                 # ---------- N2. 연동 슬롯 (DRAFT · 오프라인 모의) ----------
                 page.locator("#integration-details summary").click()
                 page.wait_for_timeout(100)

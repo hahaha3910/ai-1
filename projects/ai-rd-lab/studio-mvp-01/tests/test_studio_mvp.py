@@ -414,6 +414,16 @@ class RehearsalRegressionTests(unittest.TestCase):
         self.assertIn("aria-label', '반론 '", obj_part)
         self.assertEqual(body.count("appendChild(tr);"), 2, body.count("appendChild(tr);"))
 
+    def test_preview_srcdoc_injects_same_document_anchor_guard(self):
+        """12/21 리허설 회귀: 합성 시제품의 href="#..." CTA가 sandbox srcdoc 프레임을 부모 index.html로 내비게이션하지 않도록 미리보기 사본에만 가드를 주입한다."""
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        self.assertIn("function previewSrcdoc(html)", app)
+        self.assertIn("frame.srcdoc = previewSrcdoc(html);", app)
+        self.assertIn("PREVIEW_ANCHOR_GUARD", app)
+        self.assertIn("if(h.charAt(0)===\"#\"){e.preventDefault();}", app)
+        # 저장 산출물은 바꾸지 않는다: srcdoc 대입은 단일 지점
+        self.assertEqual(app.count(".srcdoc ="), 1)
+
 
 class HandoffAndDocsTests(unittest.TestCase):
     def test_handoff_template_has_required_sections(self):
