@@ -1,4 +1,4 @@
-E2E PASS — 198 passed / 0 failed / requests=28
+E2E PASS — 214 passed / 0 failed / requests=28
 PASS load_stepper_9
 PASS load_title
 PASS a11y_file_input_aria_label
@@ -7,6 +7,7 @@ PASS empty_step_error
 PASS empty_step_stays
 PASS example_p1_loaded
 PASS stepper_done_count
+PASS hmw_build_korean_particle
 PASS step3_prefilled_titles
 PASS step3_title_markup_is_text
 PASS step3_edit_invalidates
@@ -15,6 +16,17 @@ PASS weighted_calc_formula
 PASS weighted_chosen_winner
 PASS weighted_invalid_weight_error
 PASS weighted_recalc_ok
+PASS step4_similar_rows_examples
+PASS step4_objection_rows_examples
+PASS step4_tables_not_mixed
+PASS step4_similar_empty_hidden
+PASS step4_objection_empty_hidden
+PASS step4_similar_add_row
+PASS step4_similar_edit_saved
+PASS step4_similar_delete_keeps_objections
+PASS step4_objection_add_row
+PASS step4_objection_edit_saved
+PASS step4_objection_delete_keeps_similar
 PASS step6_preview_h1
 PASS step6_v1_has_simple_form
 PASS step7_virtual_enabled
@@ -108,6 +120,10 @@ PASS stop_off_approval_works
 PASS p3_auto_run_awaiting
 PASS p3_history_3
 PASS p3_approved
+PASS p3_preview_v3_h1
+PASS p3_preview_cta_message
+PASS p3_preview_cta_no_parent_navigation
+PASS p3_preview_h1_still_visible
 PASS slot_panel_opens
 PASS slot_skill_cards_6_draft
 PASS slot_skill_source_draft
