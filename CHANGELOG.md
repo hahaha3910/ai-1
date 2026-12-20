@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.10
+- PC 화면 관찰(D) 수집기·어댑터 격리 선행 개발 — 격리 브랜치 `feat/d-collector-prep-1221`, `origin/main@0bddb7a`·`feat/studio-mvp-01-ext-1220@bcfe289` 무변경, 0원·`STOP=TRUE`·실제 Windows PC 접근/캡처/조작/시험 0·외부 전송 0. 변경: 신규 `lab/pc_assist/collector_adapters.py`·`lab/pc_assist/synthetic_adapter.py`·`lab/pc_assist/collector.py`·`tests/test_pc_assist_collector.py`·`docs/PC_ASSIST_COLLECTOR_PREP.md`, 수정 `lab/pc_assist/__init__.py`.
+  - **어댑터 경계**: `DesktopAdapter` runtime_checkable 프로토콜(`is_live`, `availability`, `list_windows`, `capture_window`)과 `WindowsUiaOcrAdapter` fail-closed 스텁. `pywinauto`/`uiautomation`/`winocr` import 0건, `STOP_ACTIVE`·`UNAVAILABLE_OFFLINE`(NOT_WINDOWS / MISSING_DEPENDENCY / LIVE_CAPTURE_NOT_IMPLEMENTED)만 반환.
+  - **합성 수집기**: `SyntheticWindowEvent`·`ScriptedDesktopAdapter`(명시적 `advance`/`set_frame`, `is_live False`).
+  - **핵심 순수 Python 로직**: 단일 선택 창 필터·민감 앱/제목/프로세스 차단·프로세스 허용목록·`WINDOW_CLOSED` 감지·텍스트 정제/마스킹(`sanitize_observation_text`, `masked_event_fingerprint`)·TTL/시계 역전·디바운스(기본 2초, 슬라이딩)·`STOP` 인터락·재시작 `CollectorRunConfig.after_restart()` 항상 STOP=TRUE·동의 없음·실시간 `lock_checker` 필수(C-04/C-10)·세션당 전달 1회(C-13)·`observe_and_prepare_egress`→`deliver_egress_payload` 단일 경로·분기 시 세션 즉시 `revoke()`·파일/네트워크/OS API 0(정적 테스트).
+  - Tests: **+45** (`tests/test_pc_assist_collector.py`) → `unittest discover` **690/690 OK**, `tests.test_security` 2/2 OK(비밀 스캔 0건).
+  - 미검증/유지: 실제 Windows UIA/OCR/캡처(W-01~W-12) 0, `STOP=TRUE`·D 실행 NO-GO, `main` 미변경.
+
 ## 0.7.9
 - HARDEN-01 (`GPT-LAB-1220-HARDEN-01`) 코드 보강 — 격리 브랜치 `feat/harden-1220`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건·`main` 미변경. 변경: `lab/alert_events.py`, `lab/pc_assist/observer_poc.py`, `tests/test_pc_assist_poc.py`, `tests/test_harden_1220.py`.
   - **P3 개인정보 마스킹 — hex 예외를 검증된 해시 전용 필드로 제한**: `sanitize_alert_text(field=...)`/`validate_alert_event`가 `sha256`·`commit`(40/64 hex)·`digest`(32/40/64/96/128)·`etag`(32/40/64)·`md5`·`sha1`·`sha512` 및 ``sha256:<hex>`` 같은 라벨 문맥과 생성형 `alr-<16 hex>` `event_id`에만 hex 예외를 준다. 임의 자유 텍스트·일반 ID·비정형 해시 필드 값에 삽입된 합성 전화/RRN을 엄격 검사로 탐지하고, 40자 이상 해시 모양 토큰(커밋 SHA·sha256 등)은 `_LONG_TOKEN_RE` 과차단에서 제외해 정상 해시 과마스킹 0건을 회귀 테스트로 고정했다.

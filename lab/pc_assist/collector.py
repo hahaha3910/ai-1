@@ -1,0 +1,671 @@
+"""Fail-closed PC screen-observation collector (synthetic preparation phase).
+
+Pure Python orchestration around ``lab.pc_assist.observer_poc``:
+
+* single selected window only; sensitive app/title and process allowlist filtering
+* text sanitization and PII/secret masking before anything leaves the process
+* TTL expiry, STOP interlock and restart STOP=TRUE lock
+* duplicate event debounce over a masked SHA-256 fingerprint
+* egress only through ``observe_and_prepare_egress`` -> ``deliver_egress_payload``
+* live lock checker required by default (D-PREP C-04 / C-10)
+* session-wide delivery cap (default 1) so a runner cannot issue multiple seals
+* no OS calls, no network, no file writes, no raw UI text in results or stats
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import threading
+import time
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping
+
+from lab.pc_assist.collector_adapters import (
+    AdapterCapture,
+    AdapterStatus,
+    DesktopAdapter,
+    STATUS_STOP_ACTIVE,
+    STATUS_UNAVAILABLE_OFFLINE,
+    STATUS_WINDOW_NOT_FOUND,
+    WindowDescriptor,
+)
+from lab.pc_assist.observer_poc import (
+    BLOCKED_WINDOW_KEYWORDS,
+    EgressGate,
+    ObservationSession,
+    SyntheticWindowSnapshot,
+    _normalize_for_masking,
+    _title_has_visible_content,
+    _validate_snapshot_types,
+    deliver_egress_payload,
+    is_stop_active,
+    mask_sensitive_text,
+    observe_and_prepare_egress,
+    sanitize_element_value,
+)
+
+DEFAULT_DEBOUNCE_SEC = 2.0
+DEFAULT_MAX_ELEMENTS = 2000
+DEFAULT_MAX_OCR_LINES = 200
+DEFAULT_MAX_DELIVERIES_PER_SESSION = 1
+
+
+def _normalize_process_name(name: str) -> str:
+    base = name.strip().replace("/", "\\").split("\\")[-1]
+    return base.strip().lower()
+
+
+def sanitize_observation_text(text: Any, *, max_chars: int = 300) -> str:
+    """Mask PII/secrets, normalize control/format characters and truncate."""
+    if not isinstance(text, str) or not text or not isinstance(max_chars, int) or max_chars <= 0:
+        return ""
+    masked = mask_sensitive_text(text)
+    if len(masked) <= max_chars:
+        return masked
+    if max_chars <= 3:
+        return masked[:max_chars]
+    return masked[: max_chars - 3] + "..."
+
+
+def is_sensitive_descriptor(descriptor: WindowDescriptor) -> bool:
+    """NFKC-normalized keyword check over title, app name and process name."""
+    if not isinstance(descriptor, WindowDescriptor):
+        return True
+    pieces = (descriptor.window_title, descriptor.app_name, descriptor.process_name)
+    for piece in pieces:
+        if not isinstance(piece, str):
+            return True  # fail closed on malformed metadata
+    combined = _normalize_for_masking(" ".join(pieces)).lower()
+    compact = re.sub(r"\s+", "", combined)
+    return any(keyword.lower() in compact or keyword.lower() in combined for keyword in BLOCKED_WINDOW_KEYWORDS)
+
+
+def masked_event_fingerprint(snapshot: SyntheticWindowSnapshot) -> str:
+    """SHA-256 fingerprint of a snapshot after masking/sanitization (never raw text)."""
+    if not isinstance(snapshot, SyntheticWindowSnapshot):
+        raise TypeError("snapshot must be a SyntheticWindowSnapshot")
+    parts: list[list[str]] = []
+    for element in sorted(
+        snapshot.elements,
+        key=lambda item: (str(item.element_id), str(item.name), str(item.control_type)),
+    ):
+        try:
+            value = sanitize_element_value(element)
+        except Exception:
+            value = "[REDACTED:ERROR]"
+        parts.append(
+            [
+                sanitize_observation_text(element.element_id, max_chars=80),
+                sanitize_observation_text(element.name, max_chars=300),
+                sanitize_observation_text(element.control_type, max_chars=80),
+                "secret" if element.is_password is not False else "plain",
+                sanitize_observation_text(value, max_chars=300),
+            ]
+        )
+    ocr_lines = sorted(
+        {
+            sanitize_observation_text(line.strip(), max_chars=300)
+            for line in snapshot.ocr_lines
+            if isinstance(line, str) and line.strip()
+        }
+    )
+    material = {
+        "window_id": sanitize_observation_text(snapshot.window_id, max_chars=120),
+        "window_title": sanitize_observation_text(snapshot.window_title, max_chars=300),
+        "elements": parts,
+        "ocr_lines": ocr_lines,
+        "pixel_hash": sanitize_observation_text(snapshot.pixel_hash, max_chars=128),
+        "is_focused": snapshot.is_focused is True,
+        "has_overlay": snapshot.has_overlay is not False,
+        "is_locked": snapshot.is_locked is not False,
+    }
+    raw = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class CollectorPolicy:
+    """Fail-closed policy for one collector instance."""
+
+    allowed_processes: frozenset[str] = frozenset()
+    debounce_sec: float = DEFAULT_DEBOUNCE_SEC
+    max_elements: int = DEFAULT_MAX_ELEMENTS
+    max_ocr_lines: int = DEFAULT_MAX_OCR_LINES
+    require_live_lock_checker: bool = True
+    max_deliveries_per_session: int = DEFAULT_MAX_DELIVERIES_PER_SESSION
+    allow_live_adapter: bool = False
+
+    def __post_init__(self) -> None:
+        allowed = self.allowed_processes
+        if isinstance(allowed, str) or not isinstance(allowed, (frozenset, set, list, tuple)):
+            raise TypeError("allowed_processes must be a set/list/tuple of process names")
+        normalized: list[str] = []
+        for item in allowed:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("allowed_processes entries must be non-blank strings")
+            normalized.append(_normalize_process_name(item))
+        object.__setattr__(self, "allowed_processes", frozenset(normalized))
+
+        debounce = self.debounce_sec
+        if isinstance(debounce, bool) or not isinstance(debounce, (int, float)) or not math.isfinite(debounce):
+            raise ValueError("debounce_sec must be a finite number")
+        if debounce < 0:
+            raise ValueError("debounce_sec must be non-negative")
+
+        for field_name in ("max_elements", "max_ocr_lines", "max_deliveries_per_session"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(field_name + " must be a non-negative int")
+
+        for field_name in ("require_live_lock_checker", "allow_live_adapter"):
+            if not isinstance(getattr(self, field_name), bool):
+                raise TypeError(field_name + " must be a bool")
+
+
+@dataclass(frozen=True)
+class CollectorRunConfig:
+    """Startup configuration for one explicit observation session.
+
+    ``stop_active=True``, ``consent_granted=False`` and ``indicator_visible=False`` are
+    the fail-closed defaults. :meth:`after_restart` always returns this locked state and
+    never restores a prior STOP release, consent or indicator.
+    """
+
+    session_id: str
+    selected_window_id: str
+    selected_window_title: str
+    created_at_ts: float
+    ttl_sec: int = 300
+    consent_granted: bool = False
+    indicator_visible: bool = False
+    stop_active: bool = True
+    work_dir: str | None = None
+
+    @classmethod
+    def fresh_locked(
+        cls,
+        *,
+        session_id: str,
+        selected_window_id: str,
+        selected_window_title: str,
+        created_at_ts: float,
+        ttl_sec: int = 300,
+        work_dir: str | None = None,
+    ) -> "CollectorRunConfig":
+        return cls(
+            session_id=session_id,
+            selected_window_id=selected_window_id,
+            selected_window_title=selected_window_title,
+            created_at_ts=created_at_ts,
+            ttl_sec=ttl_sec,
+            consent_granted=False,
+            indicator_visible=False,
+            stop_active=True,
+            work_dir=work_dir,
+        )
+
+    @classmethod
+    def after_restart(
+        cls,
+        prior: "CollectorRunConfig",
+        *,
+        now_ts: float | None = None,
+        new_session_id: str | None = None,
+    ) -> "CollectorRunConfig":
+        """Restart is always STOP=TRUE and consent-less (no automatic resume)."""
+        if not isinstance(prior, CollectorRunConfig):
+            raise TypeError("prior must be a CollectorRunConfig")
+        if now_ts is not None:
+            if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
+                raise ValueError("now_ts must be a finite number")
+        return cls(
+            session_id=prior.session_id if new_session_id is None else new_session_id,
+            selected_window_id=prior.selected_window_id,
+            selected_window_title=prior.selected_window_title,
+            created_at_ts=prior.created_at_ts if now_ts is None else now_ts,
+            ttl_sec=prior.ttl_sec,
+            consent_granted=False,
+            indicator_visible=False,
+            stop_active=True,
+            work_dir=prior.work_dir,
+        )
+
+    def build_session(
+        self,
+        *,
+        stop_checker: Callable[[], Any] | None = None,
+        lock_checker: Callable[[], Any] | None = None,
+    ) -> ObservationSession:
+        return ObservationSession(
+            session_id=self.session_id,
+            selected_window_id=self.selected_window_id,
+            selected_window_title=self.selected_window_title,
+            consent_granted=self.consent_granted,
+            indicator_visible=self.indicator_visible,
+            created_at_ts=self.created_at_ts,
+            ttl_sec=self.ttl_sec,
+            stop_active=self.stop_active,
+            work_dir=self.work_dir,
+            stop_checker=stop_checker,
+            lock_checker=lock_checker,
+        )
+
+
+class DiscardingLocalSink:
+    """Zero-egress in-memory sink for the prep phase: counts bytes, keeps only a digest."""
+
+    def __init__(self) -> None:
+        self.delivered_count = 0
+        self.delivered_bytes = 0
+        self.last_sha256: str | None = None
+
+    def __call__(self, raw: bytes) -> None:
+        if not isinstance(raw, (bytes, bytearray)):
+            raise TypeError("sink expects bytes")
+        payload = bytes(raw)
+        self.delivered_count += 1
+        self.delivered_bytes += len(payload)
+        self.last_sha256 = hashlib.sha256(payload).hexdigest()
+
+
+class ScreenObservationCollector:
+    """Fail-closed collector; see the module docstring for the safety contract."""
+
+    def __init__(
+        self,
+        session: ObservationSession,
+        adapter: DesktopAdapter,
+        *,
+        policy: CollectorPolicy | None = None,
+        sink: Callable[[bytes], Any] | None = None,
+        gate: EgressGate | None = None,
+        lock_checker: Callable[[], Any] | None = None,
+    ) -> None:
+        if not isinstance(session, ObservationSession):
+            raise TypeError("session must be an ObservationSession")
+        if not isinstance(adapter, DesktopAdapter):
+            raise TypeError("adapter must implement the DesktopAdapter protocol")
+        if policy is None:
+            policy = CollectorPolicy()
+        if not isinstance(policy, CollectorPolicy):
+            raise TypeError("policy must be a CollectorPolicy")
+        if sink is None:
+            sink = DiscardingLocalSink()
+        if not callable(sink):
+            raise TypeError("sink must be callable")
+        if gate is None:
+            gate = EgressGate()
+        if not isinstance(gate, EgressGate):
+            raise TypeError("gate must be an EgressGate")
+        chosen_lock_checker = lock_checker if lock_checker is not None else session.lock_checker
+        if chosen_lock_checker is not None and not callable(chosen_lock_checker):
+            raise TypeError("lock_checker must be callable or None")
+
+        self._session = session
+        self._adapter = adapter
+        self._policy = policy
+        self._sink = sink
+        self._gate = gate
+        self._lock_checker = chosen_lock_checker
+        self._run_lock = threading.RLock()
+
+        self._baseline: SyntheticWindowSnapshot | None = None
+        self._halted_reason: str | None = None
+        self._last_fingerprint: str | None = None
+        self._last_event_ts: float | None = None
+        self._observed_count = 0
+        self._baseline_count = 0
+        self._delivered_count = 0
+        self._debounced_count = 0
+        self._blocked_count = 0
+
+    @property
+    def session(self) -> ObservationSession:
+        return self._session
+
+    @property
+    def halted_reason(self) -> str | None:
+        return self._halted_reason
+
+    @property
+    def delivered_count(self) -> int:
+        return self._delivered_count
+
+    @property
+    def debounced_count(self) -> int:
+        return self._debounced_count
+
+    @property
+    def blocked_count(self) -> int:
+        return self._blocked_count
+
+    @property
+    def baseline_count(self) -> int:
+        return self._baseline_count
+
+    def stats(self) -> Mapping[str, Any]:
+        with self._run_lock:
+            try:
+                gate_stats = dict(self._gate.stats())
+            except Exception:
+                gate_stats = {}
+            return MappingProxyType(
+                {
+                    "adapter": self._adapter.adapter_name(),
+                    "is_live_adapter": self._adapter.is_live() is True,
+                    "observed_count": self._observed_count,
+                    "baseline_count": self._baseline_count,
+                    "delivered_count": self._delivered_count,
+                    "debounced_count": self._debounced_count,
+                    "blocked_count": self._blocked_count,
+                    "halted_reason": self._halted_reason,
+                    "max_deliveries_per_session": self._policy.max_deliveries_per_session,
+                    "gate_stats": gate_stats,
+                }
+            )
+
+    @staticmethod
+    def _result(status: str, reason: str, **extra: Any) -> Mapping[str, Any]:
+        data: dict[str, Any] = {
+            "status": status,
+            "reason": reason,
+            "external_image_sent": False,
+            "image_bytes": None,
+            "cost_krw": 0,
+        }
+        data.update(extra)
+        return MappingProxyType(data)
+
+    def _block(self, reason: str, *, detail: Any = None, revoke_reason: str | None = None) -> Mapping[str, Any]:
+        self._blocked_count += 1
+        self._halted_reason = reason
+        self._baseline = None
+        # Any block ends the session's consent (fail-closed): a new collector reusing
+        # the same session object cannot resume without a brand-new explicit session.
+        try:
+            self._session.revoke(revoke_reason or reason)
+        except Exception:
+            pass
+        extra: dict[str, Any] = {"blocked_count": self._blocked_count}
+        if detail is not None:
+            extra["detail"] = sanitize_observation_text(str(detail), max_chars=80)
+        return self._result("BLOCKED", reason, **extra)
+
+    def _call_live_lock_checker(self) -> Any:
+        checker = self._lock_checker
+        if not callable(checker):
+            return True  # fail closed: no live signal
+        try:
+            value = checker()
+        except Exception:
+            return True
+        # Strict bool only: anything other than an actual False means locked.
+        return value if isinstance(value, bool) else True
+
+    def _check_adapter(self) -> tuple[str | None, str | None]:
+        try:
+            is_live = self._adapter.is_live()
+        except Exception:
+            return "ADAPTER_ERROR", "IS_LIVE_EXCEPTION"
+        if is_live is not False and self._policy.allow_live_adapter is not True:
+            return "LIVE_ADAPTER_BLOCKED", None
+        try:
+            status = self._adapter.availability()
+        except Exception:
+            return "ADAPTER_ERROR", "AVAILABILITY_EXCEPTION"
+        if not isinstance(status, AdapterStatus):
+            return "ADAPTER_ERROR", "INVALID_ADAPTER_STATUS"
+        if status.ok:
+            return None, None
+        code = status.status if isinstance(status.status, str) and status.status.strip() else "ADAPTER_ERROR"
+        if code == STATUS_STOP_ACTIVE:
+            return "STOP_ACTIVE", status.reason
+        if code == STATUS_UNAVAILABLE_OFFLINE:
+            return "UNAVAILABLE_OFFLINE", status.reason
+        return code, status.reason
+
+    def _descriptor_block_reason(
+        self, descriptor: WindowDescriptor, session: ObservationSession
+    ) -> str | None:
+        if not isinstance(descriptor, WindowDescriptor):
+            return "INVALID_INPUT"
+        if not all(
+            isinstance(value, str)
+            for value in (
+                descriptor.window_id,
+                descriptor.window_title,
+                descriptor.app_name,
+                descriptor.process_name,
+            )
+        ):
+            return "INVALID_INPUT"
+        if descriptor.exists is not True:
+            return "WINDOW_CLOSED"
+        if descriptor.window_id != session.selected_window_id:
+            return "UNSELECTED_WINDOW"
+        if descriptor.window_title != session.selected_window_title:
+            return "WINDOW_STATE_CHANGED"
+        if is_sensitive_descriptor(descriptor):
+            return "SENSITIVE_WINDOW_BLOCKED"
+        if self._policy.allowed_processes:
+            if _normalize_process_name(descriptor.process_name) not in self._policy.allowed_processes:
+                return "PROCESS_NOT_ALLOWED"
+        if descriptor.is_minimized is not False:
+            return "WINDOW_MINIMIZED"
+        if descriptor.is_focused is not True:
+            return "UNFOCUSED_WINDOW"
+        if descriptor.is_locked is not False:
+            return "WORKSTATION_LOCKED"
+        if descriptor.has_overlay is not False:
+            return "OVERLAY_DETECTED"
+        return None
+
+    def _snapshot_block_reason(
+        self, snapshot: SyntheticWindowSnapshot, session: ObservationSession
+    ) -> str | None:
+        if not isinstance(snapshot, SyntheticWindowSnapshot):
+            return "INVALID_INPUT"
+        if not _validate_snapshot_types(snapshot):
+            return "INVALID_INPUT"
+        if snapshot.window_id != session.selected_window_id:
+            return "UNSELECTED_WINDOW"
+        if snapshot.window_title != session.selected_window_title:
+            return "WINDOW_STATE_CHANGED"
+        if not _title_has_visible_content(snapshot.window_title):
+            return "INVALID_WINDOW_TITLE"
+        descriptor = WindowDescriptor(
+            window_id=snapshot.window_id,
+            window_title=snapshot.window_title,
+            app_name=snapshot.app_name,
+        )
+        if is_sensitive_descriptor(descriptor):
+            return "SENSITIVE_WINDOW_BLOCKED"
+        if snapshot.is_focused is not True:
+            return "UNFOCUSED_WINDOW"
+        if snapshot.is_locked is not False:
+            return "WORKSTATION_LOCKED"
+        if snapshot.has_overlay is not False:
+            return "OVERLAY_DETECTED"
+        if len(snapshot.elements) > self._policy.max_elements:
+            return "OBSERVATION_LIMIT_EXCEEDED"
+        if len(snapshot.ocr_lines) > self._policy.max_ocr_lines:
+            return "OBSERVATION_LIMIT_EXCEEDED"
+        return None
+
+    def collect_once(self, *, now_ts: float | None = None) -> Mapping[str, Any]:
+        """Run one collect -> filter -> observe -> gate -> deliver cycle.
+
+        Returns a read-only mapping whose ``status`` is one of ``BASELINE``,
+        ``DELIVERED``, ``DEBOUNCED`` or ``BLOCKED``. Once blocked, the collector stays
+        halted (no automatic resume); a new explicit session is required.
+        """
+        with self._run_lock:
+            session = self._session
+
+            if self._halted_reason is not None:
+                self._blocked_count += 1
+                return self._result(
+                    "BLOCKED",
+                    self._halted_reason,
+                    halted=True,
+                    blocked_count=self._blocked_count,
+                )
+
+            self._observed_count += 1
+
+            # 1) Session gate: STOP > revoked > consent > indicator > title > TTL/clock/window.
+            ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
+            if not ok:
+                return self._block(reason)
+            if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+                return self._block("STOP_ACTIVE")
+
+            now_value = time.time() if now_ts is None else now_ts
+            if isinstance(now_value, bool) or not isinstance(now_value, (int, float)) or not math.isfinite(now_value):
+                return self._block("INVALID_TIMESTAMP")
+
+            # 2) Adapter gate: prep branch rejects live adapters; stubs stay offline/STOP.
+            adapter_reason, adapter_detail = self._check_adapter()
+            if adapter_reason is not None:
+                return self._block(adapter_reason, detail=adapter_detail)
+
+            # 3) Live lock signal is mandatory by default (D-PREP C-04 / C-10).
+            if callable(self._lock_checker):
+                if self._call_live_lock_checker() is not False:
+                    return self._block("WORKSTATION_LOCKED")
+                gate_kwargs: dict[str, Any] = {
+                    "now_ts": now_ts,
+                    "is_locked": False,
+                    "lock_checker": self._lock_checker,
+                }
+            else:
+                if self._policy.require_live_lock_checker:
+                    return self._block("LOCK_CHECKER_REQUIRED")
+                gate_kwargs = {"now_ts": now_ts}
+
+            # 4) Window filter: enumerate, then accept only the bound single window.
+            try:
+                listing = self._adapter.list_windows()
+            except Exception:
+                return self._block("ADAPTER_ERROR", detail="LIST_WINDOWS_EXCEPTION")
+            if not isinstance(listing, AdapterCapture) or not listing.ok:
+                ad_status = getattr(listing, "status", "ADAPTER_ERROR")
+                ad_reason = getattr(listing, "reason", None)
+                return self._block(str(ad_status or "ADAPTER_ERROR"), detail=ad_reason)
+            selected: WindowDescriptor | None = None
+            for descriptor in listing.windows:
+                if isinstance(descriptor, WindowDescriptor) and descriptor.window_id == session.selected_window_id:
+                    selected = descriptor
+                    break
+            if selected is None:
+                return self._block("WINDOW_CLOSED", revoke_reason="WINDOW_CLOSED")
+            descriptor_reason = self._descriptor_block_reason(selected, session)
+            if descriptor_reason is not None:
+                return self._block(
+                    descriptor_reason,
+                    revoke_reason="WINDOW_CLOSED" if descriptor_reason == "WINDOW_CLOSED" else None,
+                )
+
+            # 5) Capture only the selected window through the adapter boundary.
+            try:
+                capture = self._adapter.capture_window(session.selected_window_id)
+            except Exception:
+                return self._block("ADAPTER_ERROR", detail="CAPTURE_EXCEPTION")
+            if not isinstance(capture, AdapterCapture) or not capture.ok:
+                cap_status = str(getattr(capture, "status", "ADAPTER_ERROR") or "ADAPTER_ERROR")
+                if cap_status == STATUS_WINDOW_NOT_FOUND:
+                    return self._block("WINDOW_CLOSED", revoke_reason="WINDOW_CLOSED")
+                return self._block(cap_status, detail=getattr(capture, "reason", None))
+            snapshot = capture.snapshot
+            snapshot_reason = self._snapshot_block_reason(snapshot, session)  # type: ignore[arg-type]
+            if snapshot_reason is not None:
+                return self._block(
+                    snapshot_reason,
+                    revoke_reason="WINDOW_CLOSED" if snapshot_reason == "WINDOW_CLOSED" else None,
+                )
+            assert isinstance(snapshot, SyntheticWindowSnapshot)
+
+            # 6) Recheck STOP, revocation and live lock right after capture.
+            if session.revoked:
+                return self._block("CONSENT_REVOKED")
+            if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+                return self._block("STOP_ACTIVE")
+            if callable(self._lock_checker) and self._call_live_lock_checker() is not False:
+                return self._block("WORKSTATION_LOCKED")
+
+            # 7) First valid frame becomes the in-memory baseline (not an egress event).
+            if self._baseline is None:
+                self._baseline = snapshot
+                self._baseline_count += 1
+                return self._result("BASELINE", "OK", baseline=True, baseline_count=self._baseline_count)
+
+            before = self._baseline
+            fingerprint = masked_event_fingerprint(snapshot)
+
+            # 8) Duplicate event debounce over the masked fingerprint.
+            if (
+                self._policy.debounce_sec > 0
+                and self._last_fingerprint is not None
+                and self._last_event_ts is not None
+            ):
+                elapsed = now_value - self._last_event_ts
+                if elapsed < 0:
+                    return self._block("CLOCK_SKEW_BLOCKED")
+                if fingerprint == self._last_fingerprint and elapsed < self._policy.debounce_sec:
+                    self._debounced_count += 1
+                    self._baseline = snapshot
+                    self._last_event_ts = now_value
+                    return self._result(
+                        "DEBOUNCED",
+                        "DUPLICATE_EVENT",
+                        debounced_count=self._debounced_count,
+                        delivered_count=self._delivered_count,
+                    )
+
+            # 9) Session-wide delivery cap (D acceptance: one sealed delivery per session).
+            if self._delivered_count >= self._policy.max_deliveries_per_session:
+                return self._block("SESSION_DELIVERY_LIMIT_REACHED")
+
+            # 10) Observation + egress gate in a single chokepoint.
+            decision = observe_and_prepare_egress(session, before, snapshot, gate=self._gate, **gate_kwargs)
+            if decision.get("status") != "EGRESS_ALLOWED" or decision.get("allowed") is not True:
+                return self._block(str(decision.get("reason", "EGRESS_BLOCKED")))
+
+            # 11) Delivery only through the sealed single chokepoint.
+            delivery = deliver_egress_payload(session, decision, self._sink, **gate_kwargs)
+            if delivery.get("status") != "DELIVERED" or delivery.get("delivered") is not True:
+                return self._block(str(delivery.get("reason", "DELIVERY_BLOCKED")))
+
+            self._delivered_count += 1
+            self._last_fingerprint = fingerprint
+            self._last_event_ts = now_value
+            self._baseline = snapshot
+            return self._result(
+                "DELIVERED",
+                "OK",
+                delivered=True,
+                delivered_count=self._delivered_count,
+                payload_bytes=decision.get("payload_bytes"),
+                payload_sha256=decision.get("payload_sha256"),
+                egress_seq=decision.get("egress_seq"),
+                delivered_bytes=delivery.get("delivered_bytes"),
+                debounced_count=self._debounced_count,
+            )
+
+
+__all__ = [
+    "CollectorPolicy",
+    "CollectorRunConfig",
+    "DEFAULT_DEBOUNCE_SEC",
+    "DEFAULT_MAX_DELIVERIES_PER_SESSION",
+    "DEFAULT_MAX_ELEMENTS",
+    "DEFAULT_MAX_OCR_LINES",
+    "DiscardingLocalSink",
+    "ScreenObservationCollector",
+    "is_sensitive_descriptor",
+    "masked_event_fingerprint",
+    "sanitize_observation_text",
+]
