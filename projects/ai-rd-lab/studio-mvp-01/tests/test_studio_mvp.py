@@ -240,6 +240,93 @@ class IntegrationContractJsTests(unittest.TestCase):
         self.assertIs(self.res.get("syntheticOnly"), True)
 
 
+class P2StaticContractTests(unittest.TestCase):
+    """P2 4건(S-01·L-03/L-04·L-05·L-08) 정적 계약 — Deno 없이도 검증."""
+
+    @staticmethod
+    def _sensitive_block(name: str) -> str:
+        text = (PROJECT_ROOT / "assets" / name).read_text(encoding="utf-8")
+        m = re.search(r"var SENSITIVE_PATTERNS = \[(.*?)\n  \];", text, re.S)
+        assert m is not None, name
+        return re.sub(r"\s+", " ", m.group(1)).strip()
+
+    def test_sensitive_patterns_synced_between_core_and_integrations(self):
+        core = self._sensitive_block("studio_core.js")
+        integ = self._sensitive_block("studio_integrations.js")
+        self.assertEqual(core, integ, "studio_core.js ↔ studio_integrations.js 민감값 패턴 불일치")
+        for token in ("AKIA", "ASIA", "eyJ", "sk-", "비밀번호", "인증번호", "long_token"):
+            self.assertIn(token, core)
+
+    def test_core_has_p2_normalization_and_loop_guards(self):
+        core = (PROJECT_ROOT / "assets" / "studio_core.js").read_text(encoding="utf-8")
+        for token in (
+            "normalizeSensitiveText", "NFKC", "isBenignHexDigest", "MAX_FIXES_PER_ROUND",
+            "sanitizeImportedLoop", "sanitizeImportedRound", "recheckRequired", "shapeError",
+            "isValidIdeaResultShape", "IMPORT_LIMITS",
+        ):
+            self.assertIn(token, core, token)
+        for token in ("normalizeSensitiveText", "NFKC", "isBenignHexDigest"):
+            self.assertIn(token, (PROJECT_ROOT / "assets" / "studio_integrations.js").read_text(encoding="utf-8"), token)
+
+    def test_app_has_stop_save_lock_and_transactional_import(self):
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        for token in (
+            "applyStopLock", "releaseStopLock", "data-stop-locked", "저장 차단(STOP)", "STOP_LATCH_KEY",
+            "clearPendingSave", "prevProject", "recheckRequired", "STOP이 켜져 있어 JSON 불러오기를 차단했습니다",
+        ):
+            self.assertIn(token, app, token)
+
+    def test_p2_security_runner_present(self):
+        runner = PROJECT_ROOT / "js_tests" / "run_p2_security.js"
+        self.assertTrue(runner.is_file())
+        text = runner.read_text(encoding="utf-8")
+        for token in (
+            "filter_detects_phone_variants", "filter_detects_token_and_kv_variants",
+            "filter_allows_git_sha_and_benign_text", "filter_core_integrations_sync",
+            "shape_rejects_bad_nesting", "loop_approved_reset_to_awaiting_recheck",
+            "loop_tampered_policy_and_state_rejected",
+        ):
+            self.assertIn(token, text, token)
+
+
+@unittest.skipUnless(studio_check.find_deno(), "deno 없음 — JS 실행 테스트 BLOCKED(skip)")
+class P2SecurityJsTests(unittest.TestCase):
+    """P2 4건 회귀 — Deno로 studio_core.js/studio_integrations.js 실제 실행."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.res = studio_check.p2_security_check()
+
+    def test_p2_security_runner_all_pass(self):
+        self.assertTrue(self.res["ok"], self.res.get("failed_checks") or self.res.get("error"))
+        self.assertEqual(self.res["failed"], 0)
+        self.assertEqual(self.res.get("syntheticOnly"), True)
+        self.assertGreaterEqual(self.res["passed"], 25)
+
+    def test_l08_filter_group(self):
+        g = self.res["groups"]["filter"]
+        self.assertEqual(g["failed"], 0)
+        self.assertGreaterEqual(g["passed"], 7)
+
+    def test_l03_l04_normalize_group(self):
+        g = self.res["groups"]["normalize"]
+        self.assertEqual(g["failed"], 0)
+        self.assertGreaterEqual(g["passed"], 8)
+
+    def test_l05_loop_group(self):
+        g = self.res["groups"]["loop"]
+        self.assertEqual(g["failed"], 0)
+        self.assertGreaterEqual(g["passed"], 10)
+        names = {c["name"]: c for c in self.res["checks"]}
+        for required in (
+            "loop_approved_reset_to_awaiting_recheck", "loop_recheck_can_be_reapproved",
+            "loop_forged_approval_on_awaiting_cleared", "loop_tampered_policy_and_state_rejected",
+            "loop_approved_without_rounds_rejected", "loop_valid_running_and_two_round_preserved",
+        ):
+            self.assertIn(required, names)
+            self.assertTrue(names[required]["ok"], names[required])
+
+
 class HandoffAndDocsTests(unittest.TestCase):
     def test_handoff_template_has_required_sections(self):
         text = (PROJECT_ROOT / "handoff" / "INDEPENDENT_REVIEW_HANDOFF.md").read_text(encoding="utf-8")

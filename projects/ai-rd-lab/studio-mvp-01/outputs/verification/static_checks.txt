@@ -4,10 +4,11 @@
   "ok": true,
   "findings": [],
   "file_bytes": {
-    "index.html": 20269,
-    "assets/styles.css": 8873,
-    "assets/studio_core.js": 62541,
-    "assets/studio_app.js": 77598,
+    "index.html": 24956,
+    "assets/styles.css": 9303,
+    "assets/studio_core.js": 95166,
+    "assets/studio_app.js": 94723,
+    "assets/studio_integrations.js": 38340,
     "assets/synthetic_scenarios.js": 15676,
     "assets/studio_data.js": 1738635
   },
@@ -17,6 +18,7 @@
     "assets/studio_core.js",
     "assets/studio_data.js",
     "assets/synthetic_scenarios.js",
+    "assets/studio_integrations.js",
     "assets/studio_app.js"
   ],
   "style_refs": [

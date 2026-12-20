@@ -313,6 +313,35 @@ def integration_contract_check() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 3-3. P2 4건 회귀 (L-08 민감값 필터 · L-03/L-04 중첩 타입 · L-05 loop 재검증)
+# ---------------------------------------------------------------------------
+def p2_security_check() -> dict[str, Any]:
+    deno = find_deno()
+    if not deno:
+        return {"ok": False, "blocked": "deno not found", "passed": 0, "failed": 0, "groups": {}, "checks": []}
+    script = PROJECT_ROOT / "js_tests" / "run_p2_security.js"
+    proc = subprocess.run([deno, "run", "--no-remote", "--allow-read", str(script)],
+                          capture_output=True, text=True, timeout=120, env={**os.environ, "NO_COLOR": "1"})
+    if not proc.stdout.strip():
+        return {"ok": False, "error": proc.stderr[-800:], "passed": 0, "failed": 0, "groups": {}, "checks": []}
+    try:
+        summary = json.loads(proc.stdout)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"JSON parse 실패: {exc}", "passed": 0, "failed": 0, "groups": {}, "checks": []}
+    failed_checks = [c for c in summary.get("checks", []) if not c.get("ok")]
+    return {
+        "ok": bool(summary.get("ok")),
+        "schema": summary.get("schema"),
+        "syntheticOnly": summary.get("syntheticOnly"),
+        "passed": summary.get("passed", 0),
+        "failed": summary.get("failed", 0),
+        "groups": summary.get("groups", {}),
+        "failed_checks": failed_checks[:10],
+        "checks": summary.get("checks", []),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 4·5. 합성 문제 3종 JS 완주 + Python 기준 비교 + 산출물 검증
 # ---------------------------------------------------------------------------
 def python_three_problem_run() -> list[dict[str, Any]]:
@@ -481,6 +510,9 @@ def run_all(out_dir: Path) -> dict[str, Any]:
     integ = integration_contract_check()
     result["integration_contract"] = integ
 
+    p2sec = p2_security_check()
+    result["p2_security"] = p2sec
+
     three_dir = out_dir / "three_problems"
     if three_dir.exists():
         shutil.rmtree(three_dir)
@@ -501,7 +533,7 @@ def run_all(out_dir: Path) -> dict[str, Any]:
         (out_dir / "synthetic_js_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     checks = [result["static_offline"]["ok"], result["data_integrity"]["ok"], result["loop_parity"]["ok"],
-              result["integration_contract"]["ok"], bool(result["synthetic_js_run"]["ok"])]
+              result["integration_contract"]["ok"], result["p2_security"]["ok"], bool(result["synthetic_js_run"]["ok"])]
     if "outputs_verification" in result:
         checks.append(result["outputs_verification"]["ok"])
         checks.append(result["python_vs_js"]["ok"])
@@ -515,6 +547,9 @@ def run_all(out_dir: Path) -> dict[str, Any]:
         f"- 루프 패리티(Python quality_loop ↔ JS StudioCore): {'PASS' if result['loop_parity']['ok'] else 'FAIL'} ({result['loop_parity'].get('scenarios')} 시나리오)",
         f"- 연동 슬롯 계약(스킬 카드 6종·MOCK adapter): {'PASS' if result['integration_contract']['ok'] else 'FAIL'} "
         f"({result['integration_contract'].get('passed')}항목 통과·실패 {result['integration_contract'].get('failed')}, 외부 호출 0·STOP 차단)",
+        f"- P2 4건 회귀(L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책): {'PASS' if result['p2_security']['ok'] else 'FAIL'} "
+        f"({result['p2_security'].get('passed')}항목 통과·실패 {result['p2_security'].get('failed')})" +
+        (f" ({result['p2_security'].get('blocked')})" if result['p2_security'].get('blocked') else ''),
         f"- 합성 3종 JS 완주/회귀: {'PASS' if result['synthetic_js_run']['ok'] else 'FAIL'}" + (f" ({result['synthetic_js_run'].get('blocked')})" if result['synthetic_js_run'].get('blocked') else ''),
     ]
     if "outputs_verification" in result:

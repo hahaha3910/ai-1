@@ -267,7 +267,8 @@
     <ul class="guide">
       <li><strong>자동 저장:</strong> 입력 내용은 이 브라우저의 <code>localStorage</code>(키 <code>studio-mvp-01:v1</code>)에 자동 저장됩니다. 외부로 전송되지 않습니다.</li>
       <li><strong>백업:</strong> 상단 <strong>JSON 내보내기</strong>로 프로젝트 전체(단계 입력·평가·시제품·반복 기록·승인 상태)를 <code>studio-mvp-01-record-*.json</code> 파일로 저장하세요.</li>
-      <li><strong>복구:</strong> 상단 <strong>JSON 불러오기</strong>로 내보낸 JSON을 선택하면 그 시점 상태로 되돌립니다. 형식이 잘못된 JSON은 거부되고 기존 내용이 유지됩니다.</li>
+      <li><strong>복구:</strong> 상단 <strong>JSON 불러오기</strong>로 내보낸 JSON을 선택하면 그 시점 상태로 되돌립니다. 형식이 잘못된 JSON·중첩 타입이 손상된 JSON·민감값이 든 JSON은 거부되고 기존 내용이 유지됩니다. 불러온 승인(APPROVED)은 신뢰하지 않아 승인 대기(재확인 필요)로 되돌리며, 8단계에서 승인자 이름을 다시 적어 승인해야 최종본을 열 수 있습니다.</li>
+      <li><strong>STOP:</strong> 긴급 중지(STOP)를 켜면 입력·편집·승인·내보내기가 잠기고 <code>localStorage</code> 저장이 0건으로 차단됩니다(배지 <code>저장 차단(STOP)</code>). 같은 탭에서는 새로고침 후에도 잠금이 유지되며, "STOP 해제(사용자 확인)"을 누르면 다시 편집·저장됩니다.</li>
       <li><strong>주의:</strong> 브라우저 방문 기록·사이트 데이터를 지우면 localStorage 초안이 사라집니다. 중요한 시점마다 JSON으로 내보내 두세요.</li>
       <li><strong>민감값 차단:</strong> 전화번호·이메일·주민번호·카드번호·토큰 같은 값이 감지되면 저장·내보내기를 멈춥니다. 합성(가상) 데이터만 입력하세요.</li>
     </ul>

@@ -47,15 +47,37 @@
 
   // ---------------------------------------------------------------------
   // 민감값 감지 (번들 가져오기 fail-closed 차단용 — 값은 담지 않고 유형만)
+  // L-08 보강: studio_core.js의 normalizeSensitiveText/SENSITIVE_PATTERNS와 같은 규칙을 쓴다.
+  // (NFKC 전각→ASCII · 제로폭/포맷 문자 제거 · 대시 통일 · 줄바꿈/공백 압축 · 40자 git SHA 제외)
   // ---------------------------------------------------------------------
+  var SENSITIVE_SCAN_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/g;
+  var SENSITIVE_SCAN_DASH_RE = /[\u2010-\u2015\u2212\uFF0D]/g;
+
+  function normalizeSensitiveText(text) {
+    var s = String(text === null || text === undefined ? '' : text);
+    if (typeof s.normalize === 'function') {
+      try { s = s.normalize('NFKC'); } catch (e) { /* noop */ }
+    }
+    s = s.replace(SENSITIVE_SCAN_FORMAT_RE, '');
+    s = s.replace(SENSITIVE_SCAN_DASH_RE, '-');
+    s = s.replace(/[\s\u3000]+/g, ' ');
+    return s;
+  }
+
   var SENSITIVE_PATTERNS = [
-    { type: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
-    { type: 'rrn', re: /\b\d{6}[- ]?\d{7}\b/g },
-    { type: 'card', re: /\b(?:\d{4}[- ]?){3}\d{4}\b/g },
-    { type: 'phone', re: /(?:\+?82[- ]?)?0\d{1,2}[- .]?\d{3,4}[- .]?\d{4}/g },
-    { type: 'api_key', re: /(?:ghp_|gho_|ghs_|github_pat_|sk-|AIza)[A-Za-z0-9_\-]{10,}/g },
-    { type: 'long_token', re: /\b[A-Za-z0-9_\-]{40,}\b/g }
+    { type: 'email', re: /[A-Za-z0-9._%+\-\uAC00-\uD7A3]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g },
+    { type: 'rrn', re: /(?<!\d)\d{6}[- .]?\d{7}(?!\d)/g },
+    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})(?!\d)/g },
+    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4})(?!\d)/g },
+    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/g },
+    { type: 'long_token', re: /\b[A-Za-z0-9]{32,}\b/g },
+    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}/gi }
   ];
+
+  // 정상적인 40자 git SHA-1·64자 SHA-256(순수 hex)은 long_token 오탐에서 제외한다.
+  function isBenignHexDigest(token) {
+    return (token.length === 40 || token.length === 64) && /^[0-9a-fA-F]+$/.test(token);
+  }
 
   function containsSensitive(value) {
     var strings = [];
@@ -69,11 +91,16 @@
     })(value);
     var found = {};
     for (var s = 0; s < strings.length; s++) {
+      var scan = normalizeSensitiveText(strings[s]);
       for (var p = 0; p < SENSITIVE_PATTERNS.length; p++) {
         var pat = SENSITIVE_PATTERNS[p];
         pat.re.lastIndex = 0;
-        if (pat.re.test(strings[s])) { found[pat.type] = true; }
-        pat.re.lastIndex = 0;
+        var m;
+        while ((m = pat.re.exec(scan)) !== null) {
+          if (m[0].length === 0) { pat.re.lastIndex++; continue; }
+          if (pat.type === 'long_token' && isBenignHexDigest(m[0])) { continue; }
+          found[pat.type] = true;
+        }
       }
     }
     return Object.keys(found).sort();

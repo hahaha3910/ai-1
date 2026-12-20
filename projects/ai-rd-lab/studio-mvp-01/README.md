@@ -61,12 +61,13 @@ projects/ai-rd-lab/studio-mvp-01/
 ├── tools/
 │   ├── build_data.py              # QUALITY-02 composer+RubricEvaluator로 studio_data.js 재생성
 │   ├── parity.py                  # Python quality_loop ↔ JS StudioCore 패리티 픽스처(8 시나리오)
-│   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·연동 슬롯 계약·3문제 검증
-│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 118항목
+│   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·연동 슬롯 계약·P2 4건·3문제 검증
+│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 181항목
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
 │   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 45항목 (STUDIO-MVP-03/04 수용 슬롯)
+│   ├── run_p2_security.js         # Deno: P2 4건 회귀 25항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책)
 │   └── parity_fixtures.json       # (생성물) 입력 시나리오 + Python 기준 결과
 ├── tests/test_studio_mvp.py       # stdlib unittest (정적·무결성·패리티·3문제·문서)
 └── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
@@ -76,10 +77,10 @@ projects/ai-rd-lab/studio-mvp-01/
 
 ## 4. 데이터 백업·복구
 
-- **자동 저장**: 모든 단계 입력·평가·시제품·반복 기록·승인 상태가 브라우저 `localStorage` 키 `studio-mvp-01:v1`에 자동 저장됩니다(외부 전송 없음).
+- **자동 저장**: 모든 단계 입력·평가·시제품·반복 기록·승인 상태가 브라우저 `localStorage` 키 `studio-mvp-01:v1`에 자동 저장됩니다(외부 전송 없음). 단, **STOP 활성 중에는 입력·편집이 잠기고 `localStorage` 쓰기가 0건**입니다(S-01 — 저장 배지 `저장 차단(STOP)`). 같은 탭에서는 `sessionStorage` 래치로 새로고침 후에도 STOP 잠금이 유지됩니다.
 - **백업**: 상단 **JSON 내보내기**(또는 9단계 버튼) → `studio-mvp-01-record-YYYYMMDD-HHmm.json` 파일로 저장. 기록에는 `status`, `approved`, `loop`(버전별 기록·승인), `project`(전체 입력)가 들어 있으며, 편집 가능한 원본 Markdown을 그대로 담은 `sourceMd`와 그 참조 요약 `sourceMdRef`(`generator`, `format`, `chars`, `lines`)도 함께 들어 있습니다.
-- **복구**: 상단 **JSON 불러오기**로 내보낸 JSON을 선택 → 그 시점 상태로 복원됩니다. 내보내기 기록(record) JSON과 프로젝트 JSON 모두 인식합니다.
-- **오류 시 동작(fail-closed)**: 깨진 JSON·다른 스키마 JSON·민감값이 든 JSON은 거부되고 **기존 내용이 유지**됩니다. 빈 상태에서는 안내 문구가 표시됩니다.
+- **복구**: 상단 **JSON 불러오기**로 내보낸 JSON을 선택 → 그 시점 상태로 복원됩니다. 내보내기 기록(record) JSON과 프로젝트 JSON 모두 인식합니다. **불러온/복원한 승인(`APPROVED`)은 신뢰하지 않아 `AWAITING_APPROVAL`(승인 게이트 재확인 필요, `recheckRequired`)로 되돌리며**, 8단계에서 승인자 이름을 다시 적어 승인해야 최종본을 열 수 있습니다(L-05).
+- **오류 시 동작(fail-closed)**: 깨진 JSON·다른 스키마 JSON·중첩 타입이 손상된 JSON(예: `step1.evidence`가 객체, `step8.loop`가 객체 아님, `step3.criteria`에 null)·민감값이 든 JSON은 거부되고 **기존 내용과 `localStorage`가 유지**됩니다(렌더 실패 시 이전 상태로 롤백, L-03/L-04). 손상된 `localStorage` 초안은 페이지를 죽이지 않고 빈 프로젝트+배너로 복구합니다. 복구 가능한 손상(잘못된 평가 결과, `versionArtifacts: null`)은 안전 기본값(`null`/`{}`)으로 정규화합니다.
 - **주의**: 브라우저 방문 기록/사이트 데이터를 지우면 `localStorage` 초안이 사라집니다. 연수 중에는 단계가 바뀔 때마다 또는 하루 마무리 시 JSON으로 백업하세요.
 - **민감값 차단**: 전화번호·이메일·주민번호·카드번호·토큰 같은 패턴이 감지되면 자동 저장과 모든 내보내기를 멈추고 배너로 알립니다. 합성(가상) 데이터만 입력하세요.
 
@@ -88,13 +89,13 @@ projects/ai-rd-lab/studio-mvp-01/
 | 항목 | 구현 |
 |---|---|
 | 오프라인 외부 요청 0 | 외부 URL·통신 API 코드 없음, CSP `default-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'`, 시제품은 `sandbox` iframe + `srcdoc` |
-| STOP | 상단 "긴급 중지(STOP)"를 켜면 진행 중 루프를 `HALTED_STOP`으로 멈추고 수정·승인·저장·내보내기를 모두 차단. Python/JS 테스트에서 STOP 주입 시 `HALTED_STOP`·승인 거부 확인 |
-| 승인 게이트 | PASS여도 항상 `AWAITING_APPROVAL`. 승인자 이름이 비면 `APPROVER_REQUIRED` 오류. 승인 전 최종본 다운로드 버튼 비활성, `requireApproved()` 예외. STOP 중 승인 시도 → `HALTED_STOP` |
-| 비용 0원 | 정책 `budgetLimitKrw=0`, `roundCostKrw=0`. 회차 비용 >0 주입 시 첫 라운드에서 `HALTED_BUDGET`(fail-closed) |
-| 최대 3라운드 | `MAX_ROUNDS=3` 하드 상한(`maxRounds>3` → `INVALID_POLICY`), PASS 시 조기 종료, 회귀·점수 하락 시 직전 최고 버전 롤백 |
+| STOP | 상단 "긴급 중지(STOP)"를 켜면 진행 중 루프를 `HALTED_STOP`으로 멈추고, 단계 패널의 입력·버튼과 프로젝트를 바꾸는 헤더 버튼(새 프로젝트·예제·불러오기·내보내기)을 잠그며(상태 버튼·단계 이동은 유지) `saveNow()/scheduleSave()`의 `localStorage` 쓰기를 0건으로 차단(배지 `저장 차단(STOP)`). 수정·승인·저장·내보내기를 모두 차단하고, 같은 탭에서는 `sessionStorage` 래치로 새로고침 후에도 STOP 잠금을 유지. Python/JS 패리티·E2E에서 확인 |
+| 승인 게이트 | PASS여도 항상 `AWAITING_APPROVAL`. 승인자 이름이 비면 `APPROVER_REQUIRED` 오류. 승인 전 최종본 다운로드 버튼 비활성, `requireApproved()` 예외. STOP 중 승인 시도 → `HALTED_STOP`. **불러오기·복원 시** `APPROVED`·approval은 무검증 통과하지 않고 `AWAITING_APPROVAL`(재확인 필요)로 리셋하며, `maxRounds>3`·`maxFixesPerRound>3`·0원이 아닌 예산/회차 비용·카운터/버전 불일치·허용되지 않는 상태는 `INVALID_PROJECT`로 거부 |
+| 비용 0원 | 정책 `budgetLimitKrw=0`, `roundCostKrw=0`. 회차 비용 >0 주입 시 첫 라운드에서 `HALTED_BUDGET`(fail-closed). 불러온 loop의 0원 아닌 예산·비용·라운드 비용은 거부 |
+| 최대 3라운드 | `MAX_ROUNDS=3` 하드 상한(`maxRounds>3` → `INVALID_POLICY`), `maxFixesPerRound>3`도 거부, PASS 시 조기 종료, 회귀·점수 하락 시 직전 최고 버전 롤백 |
 | XSS | 사용자 값은 `textContent`/DOM API로만 표시. 커스텀 시제품 HTML은 모든 값을 HTML 이스케이프하고 스크립트에는 `<`를 `\u003c`로 이스케이프한 JSON만 넣음 |
-| 민감값 | 저장·내보내기 전 `scanSensitive`로 검사, 감지 시 차단(원문 값은 로그·화면에 다시 쓰지 않고 유형만 표시) |
-| 경계 입력 | 길이 제한(200/500/1000/4000자), 제어문자 제거, 기준 8개·항목 20개 상한, 잘못된 가중치·점수·JSON 거부 |
+| 민감값 | 저장·내보내기 전 `scanSensitive`로 검사, 감지 시 차단(원문 값은 로그·화면에 다시 쓰지 않고 유형만 표시). NFKC(전각→ASCII)·제로폭/포맷 문자 제거·대시 통일·줄바꿈/공백 압축 후 검사하고 `+82 10-…`·괄호·`/`·`_` 구분 전화, Amex 15자리, AWS `AKIA…`, 한국어 `비밀번호:`/`패스워드:`/`인증번호:` 라벨, 짧은 `sk-`·JWT를 포함. 정상 40자 git SHA-1·64자 SHA-256(순수 hex)은 `long_token` 오탐에서 제외(`studio_core.js`·`studio_integrations.js` 동일 규칙) |
+| 경계 입력 | 길이 제한(200/500/1000/4000자), 제어문자 제거, 기준 8개·항목 20개 상한, 잘못된 가중치·점수·JSON 거부. 불러오기 JSON은 중첩 타입·배열 상한을 엄격 검증 |
 
 > 앱의 STOP 토글은 로컬 데모용입니다. 연구소 전역 `STOP=TRUE`·`main` 브랜치·외부 배포는 이 작업에서 **변경하지 않았습니다**.
 
@@ -119,10 +120,10 @@ projects/ai-rd-lab/studio-mvp-01/
 | 오류·빈 상태 | 단계별 오류 박스, 빈 목록 안내, 검토·가져오기 오류 | E2E 다수 확인 |
 | 시제품 산출물 생성/보고서 내보내기 | 6단계 시제품 HTML/MD, 9단계 요약 MD/HTML·원본 MD·JSON | E2E 다운로드 파일 내용 검증 |
 | 최대 3회/조기 종료/악화 롤백 | `createLoop/startLoop/applyFix` | 패리티 8/8, 합성 3종(0→50→100 PASS), 롤백·회귀·조기종료 주입 테스트 |
-| STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, 예산 정책 | E2E STOP→승인 거부·내보내기 차단, 예산 주입 `HALTED_BUDGET`, 패리티 |
-| 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`, 길이 제한, 이스케이프 | E2E: 전화번호 입력 시 저장 차단·미저장, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
+| STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, `saveNow/scheduleSave` STOP 차단, `applyStopLock`, `sanitizeImportedLoop`, 예산 정책 | E2E STOP→입력 잠금·저장 0건·승인/내보내기 차단·새로고침 래치, 조작 loop 승인/정책 거부, 예산 주입 `HALTED_BUDGET`, 패리티 |
+| 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`(NFKC 정규화·전각/제로폭/줄바꿈·한국어 라벨·git SHA 예외), `normalizeProject` 중첩 타입 검증, 길이 제한, 이스케이프 | E2E: 전화번호·전각·한국어 라벨 입력 시 저장 차단·미저장, git SHA는 저장됨, 손상 JSON 거부·롤백, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
 | 통제된 데이터만 | 가상 문제 3종·가상 시나리오, 모든 문서에 가상 표시 | 데이터 무결성 192 부분집합 PASS |
-| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · unittest 19건 · E2E 23항목(총 118) PASS |
+| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · P2 4건 25항목 PASS · unittest 27건 · E2E 181항목 PASS |
 
 ## 8. 검증 실행 명령
 
@@ -137,8 +138,9 @@ python3 -m unittest discover -s projects/ai-rd-lab/studio-mvp-01/tests -p "test_
 # 3) (선택) 동적 브라우저 E2E — headless Chromium + Playwright
 LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e2e_browser.py --out <out dir>
 
-# 3-1) (선택) 연동 슬롯 계약만 단독 실행 — Deno
+# 3-1) (선택) 연동 슬롯 계약·P2 4건 회귀만 단독 실행 — Deno
 /workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_integrations.js
+/workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_p2_security.js
 
 # 4) 기존 저장소 보안·단위 테스트 (회귀)
 python3 -m unittest tests.test_security -v
@@ -201,4 +203,4 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 
 - `tools/studio_check.py`에 `integration_contract` 검사 추가: 정적 검사(`innerHTML` 대입·`eval`·통신 API 0, 필수 토큰/패널 존재) + Deno `js_tests/run_integrations.js` 45항목(스킬 25 · adapter 18 · 공통 2).
 - `tests/test_studio_mvp.py`: `IntegrationSlotStaticTests` 4건(오프라인 경계·패널 위치·textContent 배선·정적 검사) + `IntegrationContractJsTests` 3건(Deno, 스킬 카드 검증/적용·MOCK adapter 전이/실패닫힘·0원/외부 0).
-- `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 총 118항목.
+- `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 그 밖에 P2 4건(S-01 STOP 잠금·저장 0건·래치, L-03/L-04 손상 JSON 거부·롤백·복구, L-05 조작 loop 승인 리셋·정책 거부, L-08 민감값 변형 차단·git SHA 비차단) 회귀 63항목 추가 — 총 181항목.

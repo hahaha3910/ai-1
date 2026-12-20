@@ -2,6 +2,8 @@ STUDIO-MVP-01 검증 요약 (오프라인·0원)
 - 정적 오프라인 경계: PASS (외부 URL/통신 API 0, CSP OK)
 - 합성 데이터 무결성: PASS (192 subsets)
 - 루프 패리티(Python quality_loop ↔ JS StudioCore): PASS (8 시나리오)
+- 연동 슬롯 계약(스킬 카드 6종·MOCK adapter): PASS (45항목 통과·실패 0, 외부 호출 0·STOP 차단)
+- P2 4건 회귀(L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책): PASS (25항목 통과·실패 0)
 - 합성 3종 JS 완주/회귀: PASS
 - 산출물 검증(외부 URL 0·QUALITY-02 루브릭 재평가·record): PASS problem:[0.0, 50.0, 100.0], problem:[0.0, 50.0, 100.0], problem:[0.0, 50.0, 100.0]
 - Python quality_loop ↔ JS 3문제 지표 일치: PASS

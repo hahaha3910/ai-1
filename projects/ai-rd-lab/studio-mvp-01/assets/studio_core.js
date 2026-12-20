@@ -13,7 +13,20 @@
   var DATA_SCHEMA = 'studio-mvp-01-data/1';
   var CURRENCY = 'KRW';
   var MAX_ROUNDS = 3;
+  var MAX_FIXES_PER_ROUND = 3;
   var DEFAULT_MAX_FIXES = 3;
+  var IMPORT_LIMITS = {
+    evidence: 200,
+    criteria: 8,
+    similar: 100,
+    objections: 100,
+    requirements: 200,
+    customFields: 20,
+    reviews: 100,
+    defects: 100,
+    changes: 100,
+    log: 5000
+  };
 
   var STATUS = {
     RUNNING: 'RUNNING',
@@ -100,29 +113,54 @@
   }
 
   // ---------------------------------------------------------------------
-  // 민감값(개인정보·비밀) 감지 — 저장/내보내기 fail-closed 차단용
+  // 민감값(개인정보·비밀) 감지 — 저장/내보내기 fail-closed 차단용 (L-08 보강)
   // 값 자체는 절대 로그/화면에 다시 쓰지 않고 유형만 보고한다.
+  // 매칭 전에 유니코드 정규화(NFKC: 전각→ASCII)·제로폭/포맷 문자 제거·대시 통일·
+  // 줄바꿈/공백 압축을 적용해 흔한 표기 우회(전각 숫자·제로폭 삽입·줄바꿈 분리)를 막는다.
+  // studio_integrations.js의 containsSensitive도 같은 규칙을 쓴다(동기화 유지).
   // ---------------------------------------------------------------------
+  var SENSITIVE_SCAN_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/g;
+  var SENSITIVE_SCAN_DASH_RE = /[\u2010-\u2015\u2212\uFF0D]/g;
+
+  function normalizeSensitiveText(text) {
+    var s = String(text === null || text === undefined ? '' : text);
+    if (typeof s.normalize === 'function') {
+      try { s = s.normalize('NFKC'); } catch (e) { /* noop */ }
+    }
+    s = s.replace(SENSITIVE_SCAN_FORMAT_RE, '');
+    s = s.replace(SENSITIVE_SCAN_DASH_RE, '-');
+    s = s.replace(/[\s\u3000]+/g, ' ');
+    return s;
+  }
+
   var SENSITIVE_PATTERNS = [
-    { type: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
-    { type: 'rrn', re: /\b\d{6}[- ]?\d{7}\b/g },
-    { type: 'card', re: /\b(?:\d{4}[- ]?){3}\d{4}\b/g },
-    { type: 'phone', re: /(?:\+?82[- ]?)?0\d{1,2}[- .]?\d{3,4}[- .]?\d{4}/g },
-    { type: 'api_key', re: /(?:ghp_|gho_|ghs_|github_pat_|sk-|AIza)[A-Za-z0-9_\-]{10,}/g },
+    { type: 'email', re: /[A-Za-z0-9._%+\-\uAC00-\uD7A3]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g },
+    { type: 'rrn', re: /(?<!\d)\d{6}[- .]?\d{7}(?!\d)/g },
+    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})(?!\d)/g },
+    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4})(?!\d)/g },
+    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/g },
     { type: 'long_token', re: /\b[A-Za-z0-9]{32,}\b/g },
-    { type: 'secret_kv', re: /(?:password|passwd|secret|token)\s*[:=]\s*\S{4,}/gi }
+    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}/gi }
   ];
+
+  // 정상적인 40자 git SHA-1·64자 SHA-256(순수 hex)은 long_token 오탐에서 제외한다.
+  // 실제 API 키·시크릿은 api_key/secret_kv 패턴과 일반 long_token으로 계속 차단된다.
+  function isBenignHexDigest(token) {
+    return (token.length === 40 || token.length === 64) && /^[0-9a-fA-F]+$/.test(token);
+  }
 
   function findSensitive(text) {
     var out = [];
     if (typeof text !== 'string' || text.length === 0) { return out; }
+    var scan = normalizeSensitiveText(text);
     for (var i = 0; i < SENSITIVE_PATTERNS.length; i++) {
       var pat = SENSITIVE_PATTERNS[i];
       pat.re.lastIndex = 0;
       var m;
-      while ((m = pat.re.exec(text)) !== null) {
+      while ((m = pat.re.exec(scan)) !== null) {
+        if (m[0].length === 0) { pat.re.lastIndex++; continue; }
+        if (pat.type === 'long_token' && isBenignHexDigest(m[0])) { continue; }
         out.push({ type: pat.type, index: m.index, length: m[0].length });
-        if (m[0].length === 0) { pat.re.lastIndex++; }
       }
     }
     return out;
@@ -270,6 +308,9 @@
     }
     if (typeof maxFixes !== 'number' || Math.floor(maxFixes) !== maxFixes || maxFixes < 1) {
       throw new StudioError('INVALID_POLICY', 'maxFixesPerRound는 1 이상의 정수여야 합니다.');
+    }
+    if (maxFixes > MAX_FIXES_PER_ROUND) {
+      throw new StudioError('INVALID_POLICY', 'maxFixesPerRound는 하드 상한 MAX_FIXES_PER_ROUND(3)을 넘을 수 없습니다.');
     }
     if (typeof budget !== 'number' || !isFinite(budget) || budget < 0) {
       throw new StudioError('INVALID_POLICY', 'budgetLimitKrw는 0 이상이어야 합니다.');
@@ -706,8 +747,73 @@
   }
 
   function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function isMissing(v) { return v === undefined || v === null; }
+  function shapeError(path, message) {
+    throw new StudioError('INVALID_PROJECT', '프로젝트 JSON 형식이 잘못되었습니다: ' + path + ' — ' + message);
+  }
+  function checkStringField(obj, key, path) {
+    var v = obj[key];
+    if (isMissing(v)) { return; }
+    if (typeof v !== 'string') { shapeError(path + '.' + key, '문자열이어야 합니다.'); }
+  }
+  function checkStringArray(v, path, maxItems) {
+    if (isMissing(v)) { return; }
+    if (!Array.isArray(v)) { shapeError(path, '문자열 배열이어야 합니다.'); }
+    if (maxItems && v.length > maxItems) { shapeError(path, '항목이 너무 많습니다(최대 ' + maxItems + '개).'); }
+    for (var i = 0; i < v.length; i++) {
+      if (typeof v[i] !== 'string') { shapeError(path + '[' + i + ']', '문자열이어야 합니다.'); }
+    }
+  }
+  function checkObjectArray(v, path, maxItems) {
+    if (isMissing(v)) { return; }
+    if (!Array.isArray(v)) { shapeError(path, '배열이어야 합니다.'); }
+    if (maxItems && v.length > maxItems) { shapeError(path, '항목이 너무 많습니다(최대 ' + maxItems + '개).'); }
+    for (var i = 0; i < v.length; i++) {
+      if (!isPlainObject(v[i])) { shapeError(path + '[' + i + ']', '객체여야 합니다.'); }
+    }
+  }
+  function isStringArrayOf(v, maxItems) {
+    if (!Array.isArray(v)) { return false; }
+    if (maxItems && v.length > maxItems) { return false; }
+    for (var i = 0; i < v.length; i++) {
+      if (typeof v[i] !== 'string' || v[i].length > 500) { return false; }
+    }
+    return true;
+  }
 
-  // 외부 JSON 불러오기 검증 — 스키마·필수 구조가 다르면 거부한다.
+  // step3 가중 평가 결과의 형식 검사 — 형식이 어긋나면 결과를 버리고(null) 재계산을 안내한다.
+  function isValidIdeaResultShape(res) {
+    if (!isPlainObject(res)) { return false; }
+    if (typeof res.formula !== 'string') { return false; }
+    if (typeof res.totalWeight !== 'number' || !isFinite(res.totalWeight)) { return false; }
+    if (typeof res.winnerIndex !== 'number' || !isFinite(res.winnerIndex)) { return false; }
+    if (typeof res.winnerTitle !== 'string') { return false; }
+    if (typeof res.winnerPercent !== 'number' || !isFinite(res.winnerPercent)) { return false; }
+    if (!isMissing(res.tie) && typeof res.tie !== 'boolean') { return false; }
+    if (!Array.isArray(res.rows) || res.rows.length > 10) { return false; }
+    if (!Array.isArray(res.ranking) || res.ranking.length > 10) { return false; }
+    for (var i = 0; i < res.rows.length; i++) {
+      var r = res.rows[i];
+      if (!isPlainObject(r)) { return false; }
+      if (typeof r.index !== 'number' || typeof r.rank !== 'number') { return false; }
+      if (typeof r.title !== 'string') { return false; }
+      if (typeof r.percent !== 'number' || typeof r.rawScore !== 'number' || typeof r.maxScore !== 'number') { return false; }
+      if (!Array.isArray(r.breakdown) || r.breakdown.length > 16) { return false; }
+      for (var b = 0; b < r.breakdown.length; b++) {
+        var bd = r.breakdown[b];
+        if (!isPlainObject(bd)) { return false; }
+        if (typeof bd.name !== 'string' || typeof bd.weight !== 'number' || typeof bd.score !== 'number' || typeof bd.contrib !== 'number') { return false; }
+      }
+    }
+    for (var k = 0; k < res.ranking.length; k++) {
+      var q = res.ranking[k];
+      if (!isPlainObject(q)) { return false; }
+      if (typeof q.index !== 'number' || typeof q.title !== 'string' || typeof q.percent !== 'number' || typeof q.rank !== 'number') { return false; }
+    }
+    return true;
+  }
+
+  // 외부 JSON 불러오기 검증 — 스키마·필수 구조·중첩 타입이 다르면 거부한다(fail-closed, L-03/L-04).
   function validateProjectShape(p) {
     if (!isPlainObject(p)) { throw new StudioError('INVALID_PROJECT', '프로젝트 JSON이 객체가 아닙니다.'); }
     if (p.schema !== SCHEMA) {
@@ -719,32 +825,465 @@
         throw new StudioError('INVALID_PROJECT', '필수 구역이 없습니다: ' + required[i]);
       }
     }
+    // meta
+    checkStringField(p.meta, 'title', 'meta');
+    checkStringField(p.meta, 'author', 'meta');
+    // step1
+    ['topic', 'targetUser', 'observation'].forEach(function (k) { checkStringField(p.step1, k, 'step1'); });
+    checkStringArray(p.step1.evidence, 'step1.evidence', IMPORT_LIMITS.evidence);
+    // step2
+    ['who', 'need', 'insight', 'statement'].forEach(function (k) { checkStringField(p.step2, k, 'step2'); });
+    // step3
     if (!Array.isArray(p.step3.criteria) || !Array.isArray(p.step3.ideas)) {
       throw new StudioError('INVALID_PROJECT', 'step3 기준/아이디어 형식이 잘못되었습니다.');
     }
-    if (!Array.isArray(p.step7.reviews)) {
-      throw new StudioError('INVALID_PROJECT', 'step7.reviews 형식이 잘못되었습니다.');
+    if (p.step3.criteria.length > IMPORT_LIMITS.criteria) { shapeError('step3.criteria', '평가 기준은 최대 8개까지입니다.'); }
+    if (p.step3.ideas.length > 3) { shapeError('step3.ideas', '아이디어는 최대 3개까지입니다.'); }
+    checkObjectArray(p.step3.criteria, 'step3.criteria', IMPORT_LIMITS.criteria);
+    checkObjectArray(p.step3.ideas, 'step3.ideas', 3);
+    for (var c = 0; c < p.step3.criteria.length; c++) {
+      var cr = p.step3.criteria[c];
+      checkStringField(cr, 'name', 'step3.criteria[' + c + ']');
+      if (!isMissing(cr.id) && typeof cr.id !== 'string' && typeof cr.id !== 'number') { shapeError('step3.criteria[' + c + '].id', '문자열이어야 합니다.'); }
+      if (!isMissing(cr.weight) && typeof cr.weight !== 'number' && typeof cr.weight !== 'string') { shapeError('step3.criteria[' + c + '].weight', '숫자 또는 문자열이어야 합니다.'); }
     }
-    return true;
-  }
-
-  // 불러온 프로젝트를 빈 프로젝트 기본값 위에 안전하게 병합(누락 키 보완).
-  function normalizeProject(input) {
-    validateProjectShape(input);
-    var base = createEmptyProject();
-    var out = JSON.parse(JSON.stringify(input));
-    var keys = Object.keys(base);
-    for (var i = 0; i < keys.length; i++) {
-      var k = keys[i];
-      if (out[k] === undefined || out[k] === null) { out[k] = base[k]; continue; }
-      if (isPlainObject(base[k]) && isPlainObject(out[k])) {
-        var sub = Object.keys(base[k]);
-        for (var j = 0; j < sub.length; j++) {
-          if (out[k][sub[j]] === undefined) { out[k][sub[j]] = base[k][sub[j]]; }
+    for (var id = 0; id < p.step3.ideas.length; id++) {
+      var idea = p.step3.ideas[id];
+      checkStringField(idea, 'title', 'step3.ideas[' + id + ']');
+      checkStringField(idea, 'desc', 'step3.ideas[' + id + ']');
+      if (!isMissing(idea.id) && typeof idea.id !== 'string' && typeof idea.id !== 'number') { shapeError('step3.ideas[' + id + '].id', '문자열이어야 합니다.'); }
+      if (!isMissing(idea.scores)) {
+        if (!isPlainObject(idea.scores)) { shapeError('step3.ideas[' + id + '].scores', '객체여야 합니다.'); }
+        var skeys = Object.keys(idea.scores);
+        for (var sk = 0; sk < skeys.length; sk++) {
+          var sv = idea.scores[skeys[sk]];
+          if (!isMissing(sv) && typeof sv !== 'number' && typeof sv !== 'string') { shapeError('step3.ideas[' + id + '].scores.' + skeys[sk], '숫자 또는 문자열이어야 합니다.'); }
         }
       }
     }
+    checkStringField(p.step3, 'chosenIdeaId', 'step3');
+    if (!isMissing(p.step3.result) && !isPlainObject(p.step3.result)) { shapeError('step3.result', '객체 또는 null이어야 합니다.'); }
+    // step4
+    checkObjectArray(p.step4.similar, 'step4.similar', IMPORT_LIMITS.similar);
+    if (Array.isArray(p.step4.similar)) {
+      for (var a = 0; a < p.step4.similar.length; a++) {
+        var similarItem = p.step4.similar[a];
+        ['name', 'what', 'difference'].forEach(function (k) { checkStringField(similarItem, k, 'step4.similar[' + a + ']'); });
+      }
+    }
+    checkObjectArray(p.step4.objections, 'step4.objections', IMPORT_LIMITS.objections);
+    if (Array.isArray(p.step4.objections)) {
+      for (var b2 = 0; b2 < p.step4.objections.length; b2++) {
+        var objItem = p.step4.objections[b2];
+        ['objection', 'response'].forEach(function (k) { checkStringField(objItem, k, 'step4.objections[' + b2 + ']'); });
+      }
+    }
+    // step5
+    checkObjectArray(p.step5.requirements, 'step5.requirements', IMPORT_LIMITS.requirements);
+    if (Array.isArray(p.step5.requirements)) {
+      for (var rq = 0; rq < p.step5.requirements.length; rq++) {
+        var reqItem = p.step5.requirements[rq];
+        ['text', 'acceptance'].forEach(function (k) { checkStringField(reqItem, k, 'step5.requirements[' + rq + ']'); });
+      }
+    }
+    // step6
+    checkStringField(p.step6, 'problemId', 'step6');
+    checkStringField(p.step6, 'artifactKey', 'step6');
+    checkStringArray(p.step6.features, 'step6.features', 64);
+    if (!isMissing(p.step6.artifact)) {
+      if (!isPlainObject(p.step6.artifact)) { shapeError('step6.artifact', '객체여야 합니다.'); }
+      ['key', 'html', 'md'].forEach(function (k) { checkStringField(p.step6.artifact, k, 'step6.artifact'); });
+    }
+    if (!isMissing(p.step6.custom)) {
+      if (!isPlainObject(p.step6.custom)) { shapeError('step6.custom', '객체여야 합니다.'); }
+      ['title', 'intro', 'submitLabel', 'successMessage'].forEach(function (k) { checkStringField(p.step6.custom, k, 'step6.custom'); });
+      if (!isMissing(p.step6.custom.fields)) {
+        checkObjectArray(p.step6.custom.fields, 'step6.custom.fields', IMPORT_LIMITS.customFields);
+        for (var f = 0; f < p.step6.custom.fields.length; f++) {
+          var fld = p.step6.custom.fields[f];
+          checkStringField(fld, 'label', 'step6.custom.fields[' + f + ']');
+          checkStringField(fld, 'type', 'step6.custom.fields[' + f + ']');
+          if (!isMissing(fld.required) && typeof fld.required !== 'boolean') { shapeError('step6.custom.fields[' + f + '].required', '불리언이어야 합니다.'); }
+          if (!isMissing(fld.options) && !Array.isArray(fld.options) && typeof fld.options !== 'string') { shapeError('step6.custom.fields[' + f + '].options', '문자열 배열이어야 합니다.'); }
+          if (Array.isArray(fld.options)) {
+            for (var oi = 0; oi < fld.options.length; oi++) {
+              if (typeof fld.options[oi] !== 'string') { shapeError('step6.custom.fields[' + f + '].options[' + oi + ']', '문자열이어야 합니다.'); }
+            }
+          }
+        }
+      }
+    }
+    // step7
+    if (!Array.isArray(p.step7.reviews)) {
+      throw new StudioError('INVALID_PROJECT', 'step7.reviews 형식이 잘못되었습니다.');
+    }
+    if (p.step7.reviews.length > IMPORT_LIMITS.reviews) { shapeError('step7.reviews', '검토 기록이 너무 많습니다(최대 ' + IMPORT_LIMITS.reviews + '개).'); }
+    for (var rv = 0; rv < p.step7.reviews.length; rv++) {
+      var review = p.step7.reviews[rv];
+      if (!isPlainObject(review)) { shapeError('step7.reviews[' + rv + ']', '객체여야 합니다.'); }
+      checkStringField(review, 'reviewer', 'step7.reviews[' + rv + ']');
+      checkStringField(review, 'note', 'step7.reviews[' + rv + ']');
+      checkStringField(review, 'ts', 'step7.reviews[' + rv + ']');
+      if (!isMissing(review.score) && typeof review.score !== 'number') { shapeError('step7.reviews[' + rv + '].score', '숫자여야 합니다.'); }
+      if (!isMissing(review.passed) && typeof review.passed !== 'boolean') { shapeError('step7.reviews[' + rv + '].passed', '불리언이어야 합니다.'); }
+      if (!isMissing(review.version) && typeof review.version !== 'number') { shapeError('step7.reviews[' + rv + '].version', '숫자여야 합니다.'); }
+      checkObjectArray(review.defects, 'step7.reviews[' + rv + '].defects', IMPORT_LIMITS.defects);
+      if (Array.isArray(review.defects)) {
+        for (var df = 0; df < review.defects.length; df++) {
+          var defItem = review.defects[df];
+          ['criterionId', 'severity', 'summary', 'hint'].forEach(function (k) { checkStringField(defItem, k, 'step7.reviews[' + rv + '].defects[' + df + ']'); });
+        }
+      }
+    }
+    // step8
+    if (!isMissing(p.step8.loop) && !isPlainObject(p.step8.loop)) { shapeError('step8.loop', '객체 또는 null이어야 합니다.'); }
+    if (!isMissing(p.step8.pendingFix)) {
+      if (!isPlainObject(p.step8.pendingFix)) { shapeError('step8.pendingFix', '객체 또는 null이어야 합니다.'); }
+      var pf = p.step8.pendingFix;
+      checkStringArray(pf.requestedDefectIds, 'step8.pendingFix.requestedDefectIds', IMPORT_LIMITS.changes);
+      checkStringArray(pf.claimedFixedIds, 'step8.pendingFix.claimedFixedIds', IMPORT_LIMITS.changes);
+      checkStringArray(pf.changes, 'step8.pendingFix.changes', IMPORT_LIMITS.changes);
+      checkStringArray(pf.candidateFeatures, 'step8.pendingFix.candidateFeatures', 64);
+      checkStringField(pf, 'candidateKey', 'step8.pendingFix');
+    }
+    if (!isMissing(p.step8.versionArtifacts)) {
+      if (!isPlainObject(p.step8.versionArtifacts)) { shapeError('step8.versionArtifacts', '객체여야 합니다.'); }
+      var vkeys = Object.keys(p.step8.versionArtifacts);
+      if (vkeys.length > MAX_ROUNDS) { shapeError('step8.versionArtifacts', '버전 산출물은 최대 ' + MAX_ROUNDS + '개입니다.'); }
+      for (var vi = 0; vi < vkeys.length; vi++) {
+        if (!/^[1-9]$/.test(vkeys[vi]) || Number(vkeys[vi]) > MAX_ROUNDS) { shapeError('step8.versionArtifacts', '버전 번호(1~' + MAX_ROUNDS + ') 키가 아닙니다: ' + vkeys[vi].slice(0, 20)); }
+        var snap = p.step8.versionArtifacts[vkeys[vi]];
+        if (!isPlainObject(snap)) { shapeError('step8.versionArtifacts.' + vkeys[vi], '객체여야 합니다.'); }
+        ['key', 'html', 'md'].forEach(function (k) { checkStringField(snap, k, 'step8.versionArtifacts.' + vkeys[vi]); });
+      }
+    }
+    // step9
+    checkStringField(p.step9, 'lastExportAt', 'step9');
+    return true;
+  }
+
+  // 불러온 라운드 기록 1건을 검증·정규화한다(L-05 — 기록 형식·0원 비용·순번 강제).
+  function sanitizeImportedRound(rec, index) {
+    var path = 'step8.loop.rounds[' + index + ']';
+    if (!isPlainObject(rec)) { shapeError(path, '객체여야 합니다.'); }
+    var version = index + 1;
+    if (rec.version !== version || rec.roundNo !== version) { shapeError(path + '.version', '버전 번호가 순서와 맞지 않습니다.'); }
+    if (rec.producedBy !== 'draft' && rec.producedBy !== 'fix') { shapeError(path + '.producedBy', 'draft 또는 fix여야 합니다.'); }
+    if (version === 1 && rec.producedBy !== 'draft') { shapeError(path + '.producedBy', 'v1은 draft여야 합니다.'); }
+    if (version > 1 && rec.producedBy !== 'fix') { shapeError(path + '.producedBy', 'v2 이후는 fix여야 합니다.'); }
+    if (!isStringArrayOf(rec.requestedDefectIds, IMPORT_LIMITS.changes)) { shapeError(path + '.requestedDefectIds', '문자열 배열이어야 합니다.'); }
+    if (!isStringArrayOf(rec.claimedFixedIds, IMPORT_LIMITS.changes)) { shapeError(path + '.claimedFixedIds', '문자열 배열이어야 합니다.'); }
+    if (!isStringArrayOf(rec.changes, IMPORT_LIMITS.changes)) { shapeError(path + '.changes', '문자열 배열이어야 합니다.'); }
+    if (!isStringArrayOf(rec.regressions, IMPORT_LIMITS.changes)) { shapeError(path + '.regressions', '문자열 배열이어야 합니다.'); }
+    if (rec.costKrw !== 0) { shapeError(path + '.costKrw', '비용은 0원만 허용됩니다(0원 고정 정책).'); }
+    if (!isPlainObject(rec.evaluation)) { shapeError(path + '.evaluation', '객체여야 합니다.'); }
+    if (!isMissing(rec.evaluation.defects) && !Array.isArray(rec.evaluation.defects)) { shapeError(path + '.evaluation.defects', '배열이어야 합니다.'); }
+    var evaluation;
+    try { evaluation = normalizeEvaluation(rec.evaluation); }
+    catch (e) { throw new StudioError('INVALID_PROJECT', '프로젝트 JSON 형식이 잘못되었습니다: ' + path + '.evaluation — ' + (e && e.message ? e.message : String(e))); }
+    return {
+      version: version,
+      roundNo: version,
+      producedBy: rec.producedBy,
+      requestedDefectIds: rec.requestedDefectIds.slice(),
+      claimedFixedIds: rec.claimedFixedIds.slice(),
+      changes: rec.changes.map(function (x) { return sanitizeText(x, LIMITS.medium); }),
+      evaluation: evaluation,
+      regressions: rec.regressions.slice(),
+      degraded: rec.degraded === true,
+      rolledBack: rec.rolledBack === true,
+      effectivePassed: rec.effectivePassed === true,
+      costKrw: 0,
+      artifactKey: typeof rec.artifactKey === 'string' ? rec.artifactKey : ''
+    };
+  }
+
+  // 불러온 step8.loop는 신뢰하지 않고 다시 검증·정규화한다(L-05).
+  // - 정책: maxRounds 1..3, maxFixesPerRound 1..3(normalizePolicy가 하드 상한 강제), 예산·회차 비용 0원 고정(그 외 거부)
+  // - 라운드 기록: 1..3 순번·평가 형식·0원 비용 검증(위반 시 거부)
+  // - 상태·카운터·버전 범위: 허용값과 기록과의 교차 검증
+  // - 승인: 외부에서 주입된 APPROVED는 신뢰하지 않고 AWAITING_APPROVAL(승인 게이트 재확인)로 되돌리고 approval을 비우고 recheckRequired=true로 표시
+  function sanitizeImportedLoop(input) {
+    if (input === null || input === undefined) { return null; }
+    if (!isPlainObject(input)) { shapeError('step8.loop', '객체 또는 null이어야 합니다.'); }
+    if (!isPlainObject(input.policy)) { shapeError('step8.loop.policy', '객체여야 합니다.'); }
+    var policy;
+    try { policy = normalizePolicy(input.policy); }
+    catch (e) { throw new StudioError('INVALID_PROJECT', '프로젝트 JSON 형식이 잘못되었습니다: step8.loop.policy — ' + (e && e.message ? e.message : String(e))); }
+    if (policy.budgetLimitKrw !== 0 || policy.roundCostKrw !== 0) {
+      shapeError('step8.loop.policy', '0원 고정 정책 위반(예산·회차 비용은 0이어야 합니다).');
+    }
+    if (!Array.isArray(input.rounds)) { shapeError('step8.loop.rounds', '배열이어야 합니다.'); }
+    if (input.rounds.length > MAX_ROUNDS) { shapeError('step8.loop.rounds', '라운드 기록은 최대 ' + MAX_ROUNDS + '개입니다.'); }
+    var rounds = [];
+    for (var i = 0; i < input.rounds.length; i++) { rounds.push(sanitizeImportedRound(input.rounds[i], i)); }
+    var statuses = [STATUS.RUNNING, STATUS.AWAITING_APPROVAL, STATUS.APPROVED, STATUS.REJECTED, STATUS.HALTED_STOP, STATUS.HALTED_BUDGET];
+    if (statuses.indexOf(input.status) < 0) { shapeError('step8.loop.status', '허용되지 않는 상태입니다: ' + String(input.status).slice(0, 40)); }
+    var outcomes = ['', OUTCOME.PASS, OUTCOME.MAX_ROUNDS, OUTCOME.STOP, OUTCOME.BUDGET];
+    if (outcomes.indexOf(input.outcome) < 0) { shapeError('step8.loop.outcome', '허용되지 않는 종료 사유입니다.'); }
+    if (input.roundsRun !== undefined && input.roundsRun !== rounds.length) { shapeError('step8.loop.roundsRun', '라운드 기록 수와 일치하지 않습니다.'); }
+    var expectedRevisions = rounds.length > 0 ? rounds.length - 1 : 0;
+    if (input.revisionCount !== undefined && input.revisionCount !== expectedRevisions) { shapeError('step8.loop.revisionCount', '라운드 기록과 일치하지 않습니다.'); }
+    var expectedRollbacks = 0;
+    var expectedRegressions = 0;
+    for (var r = 0; r < rounds.length; r++) {
+      if (rounds[r].rolledBack) { expectedRollbacks += 1; }
+      expectedRegressions += rounds[r].regressions.length;
+    }
+    if (input.rollbackCount !== undefined && input.rollbackCount !== expectedRollbacks) { shapeError('step8.loop.rollbackCount', '라운드 기록과 일치하지 않습니다.'); }
+    if (input.regressionCount !== undefined && input.regressionCount !== expectedRegressions) { shapeError('step8.loop.regressionCount', '라운드 기록과 일치하지 않습니다.'); }
+    if (input.totalCostKrw !== undefined && input.totalCostKrw !== 0) { shapeError('step8.loop.totalCostKrw', '비용은 0원만 허용됩니다(0원 고정 정책).'); }
+    function versionOrNull(v, name) {
+      if (v === null || v === undefined) { return null; }
+      if (typeof v !== 'number' || Math.floor(v) !== v || v < 1 || v > rounds.length) {
+        shapeError('step8.loop.' + name, '라운드 기록 범위를 벗어났습니다.');
+      }
+      return v;
+    }
+    var bestVersion = versionOrNull(input.bestVersion, 'bestVersion');
+    var finalVersion = versionOrNull(input.finalVersion, 'finalVersion');
+    if (!isStringArrayOf(input.pendingDefectIds, IMPORT_LIMITS.changes)) { shapeError('step8.loop.pendingDefectIds', '문자열 배열이어야 합니다.'); }
+    if (!isStringArrayOf(input.fixedEver, IMPORT_LIMITS.changes)) { shapeError('step8.loop.fixedEver', '문자열 배열이어야 합니다.'); }
+    if (!isStringArrayOf(input.baselineDefectIds, IMPORT_LIMITS.changes)) { shapeError('step8.loop.baselineDefectIds', '문자열 배열이어야 합니다.'); }
+    if (!Array.isArray(input.log)) { shapeError('step8.loop.log', '배열이어야 합니다.'); }
+    if (input.log.length > IMPORT_LIMITS.log) { shapeError('step8.loop.log', '로그가 너무 많습니다(최대 ' + IMPORT_LIMITS.log + '개).'); }
+    var logOut = [];
+    for (var li = 0; li < input.log.length; li++) {
+      if (!isPlainObject(input.log[li])) { shapeError('step8.loop.log[' + li + ']', '객체여야 합니다.'); }
+      logOut.push(JSON.parse(JSON.stringify(input.log[li])));
+    }
+    if (!isMissing(input.haltReason) && typeof input.haltReason !== 'string') { shapeError('step8.loop.haltReason', '문자열 또는 null이어야 합니다.'); }
+    var defectsFixed = (typeof input.defectsFixedTotal === 'number' && Math.floor(input.defectsFixedTotal) === input.defectsFixedTotal && input.defectsFixedTotal >= 0 && input.defectsFixedTotal <= 1000) ? input.defectsFixedTotal : 0;
+
+    // 상태-기록 정합성
+    if (rounds.length === 0 && (input.status === STATUS.AWAITING_APPROVAL || input.status === STATUS.APPROVED || input.status === STATUS.REJECTED)) {
+      shapeError('step8.loop.status', '라운드 기록 없이 ' + input.status + ' 상태일 수 없습니다.');
+    }
+    if (input.status === STATUS.AWAITING_APPROVAL || input.status === STATUS.APPROVED || input.status === STATUS.REJECTED) {
+      if (finalVersion === null) { shapeError('step8.loop.finalVersion', '승인 단계 상태에는 최종 버전이 있어야 합니다.'); }
+      if (input.outcome !== OUTCOME.PASS && input.outcome !== OUTCOME.MAX_ROUNDS) { shapeError('step8.loop.outcome', '승인 단계 상태의 종료 사유가 PASS/MAX_ROUNDS가 아닙니다.'); }
+    }
+    if (rounds.length > 0 && input.status === STATUS.RUNNING && rounds.length >= policy.maxRounds) {
+      shapeError('step8.loop.status', '최대 라운드에 도달한 기록은 RUNNING일 수 없습니다.');
+    }
+
+    var approvalOut = null;
+    if (!isMissing(input.approval)) {
+      if (!isPlainObject(input.approval)) { shapeError('step8.loop.approval', '객체 또는 null이어야 합니다.'); }
+      if (typeof input.approval.approver !== 'string' || !input.approval.approver.trim()) { shapeError('step8.loop.approval.approver', '승인자 이름이 비어 있습니다.'); }
+      if (typeof input.approval.approved !== 'boolean') { shapeError('step8.loop.approval.approved', '불리언이어야 합니다.'); }
+      approvalOut = {
+        approved: input.approval.approved,
+        approver: sanitizeText(input.approval.approver, 100),
+        note: typeof input.approval.note === 'string' ? sanitizeText(input.approval.note, LIMITS.medium) : '',
+        decidedAt: typeof input.approval.decidedAt === 'string' ? input.approval.decidedAt : ''
+      };
+    }
+
+    var loop = {
+      policy: policy,
+      status: input.status,
+      outcome: input.outcome,
+      rounds: rounds,
+      roundsRun: rounds.length,
+      revisionCount: expectedRevisions,
+      defectsFixedTotal: defectsFixed,
+      rollbackCount: expectedRollbacks,
+      regressionCount: expectedRegressions,
+      bestVersion: bestVersion,
+      finalVersion: finalVersion,
+      approval: approvalOut,
+      haltReason: typeof input.haltReason === 'string' ? sanitizeText(input.haltReason, LIMITS.short) : null,
+      totalCostKrw: 0,
+      pendingDefectIds: input.pendingDefectIds.slice(),
+      fixedEver: input.fixedEver.slice(),
+      baselineDefectIds: input.baselineDefectIds.slice(),
+      log: logOut,
+      recheckRequired: false
+    };
+
+    // 외부에서 불러온 승인(APPROVED)은 신뢰하지 않는다 — 승인 게이트 재확인 상태로 되돌린다.
+    if (loop.status === STATUS.APPROVED) {
+      loop.status = STATUS.AWAITING_APPROVAL;
+      loop.approval = null;
+      loop.recheckRequired = true;
+    } else if (loop.status === STATUS.AWAITING_APPROVAL) {
+      if (loop.approval) { loop.approval = null; }
+    } else if (loop.status === STATUS.REJECTED) {
+      if (!loop.approval || loop.approval.approved !== false) { shapeError('step8.loop.approval', '거절 상태에는 거절 기록이 있어야 합니다.'); }
+    } else if (loop.approval) {
+      loop.approval = null;
+    }
+    return loop;
+  }
+
+  function fillString(obj, key, def) {
+    return (obj && typeof obj[key] === 'string') ? obj[key] : (def === undefined ? '' : def);
+  }
+  function fillStringArray(arr, maxItems) {
+    if (!Array.isArray(arr)) { return []; }
+    var out = [];
+    for (var i = 0; i < arr.length && i < (maxItems || arr.length); i++) { out.push(arr[i]); }
+    return out;
+  }
+  function normalizeNamedObjects(arr, fields) {
+    var out = [];
+    if (!Array.isArray(arr)) { return out; }
+    for (var i = 0; i < arr.length; i++) {
+      var item = {};
+      for (var f = 0; f < fields.length; f++) { item[fields[f]] = fillString(arr[i], fields[f]); }
+      out.push(item);
+    }
+    return out;
+  }
+
+  // 불러온 프로젝트를 빈 프로젝트 기본값 위에 안전하게 정규화한다.
+  // (누락 필드 기본값 보완 · 중첩 타입은 validateProjectShape에서 엄격 검증 · step8.loop는 재검증/승인 리셋)
+  function normalizeProject(input) {
+    validateProjectShape(input);
+    var base = createEmptyProject();
+    var src = JSON.parse(JSON.stringify(input));
+    var out = createEmptyProject();
     out.schema = SCHEMA;
+    out.createdAt = (typeof src.createdAt === 'string' && src.createdAt) ? src.createdAt : base.createdAt;
+    out.updatedAt = (typeof src.updatedAt === 'string' && src.updatedAt) ? src.updatedAt : base.updatedAt;
+    out.stop = src.stop === true;
+    out.meta = {
+      title: fillString(src.meta, 'title'),
+      author: fillString(src.meta, 'author'),
+      syntheticOnly: true
+    };
+    out.step1 = {
+      topic: fillString(src.step1, 'topic'),
+      targetUser: fillString(src.step1, 'targetUser'),
+      observation: fillString(src.step1, 'observation'),
+      evidence: fillStringArray(src.step1.evidence, IMPORT_LIMITS.evidence)
+    };
+    out.step2 = {
+      who: fillString(src.step2, 'who'),
+      need: fillString(src.step2, 'need'),
+      insight: fillString(src.step2, 'insight'),
+      statement: fillString(src.step2, 'statement')
+    };
+    // step3
+    var criteria = [];
+    for (var ci = 0; ci < src.step3.criteria.length; ci++) {
+      var c = src.step3.criteria[ci];
+      var cid = (isMissing(c.id) || String(c.id) === '') ? ('c' + (ci + 1)) : String(c.id);
+      var w = (c.weight === undefined || c.weight === null) ? '' : c.weight;
+      criteria.push({ id: sanitizeText(cid, 40) || ('c' + (ci + 1)), name: fillString(c, 'name'), weight: w });
+    }
+    if (criteria.length === 0) { criteria = JSON.parse(JSON.stringify(base.step3.criteria)); }
+    var ideas = [];
+    for (var ii = 0; ii < 3; ii++) {
+      var srcIdea = src.step3.ideas[ii] || {};
+      var scores = {};
+      if (isPlainObject(srcIdea.scores)) {
+        var skeys = Object.keys(srcIdea.scores);
+        for (var si = 0; si < skeys.length; si++) {
+          var sv = srcIdea.scores[skeys[si]];
+          if (typeof sv === 'number' || typeof sv === 'string') { scores[skeys[si]] = sv; }
+        }
+      }
+      ideas.push({
+        id: (isMissing(srcIdea.id) || String(srcIdea.id) === '') ? ('i' + (ii + 1)) : String(srcIdea.id),
+        title: fillString(srcIdea, 'title'),
+        desc: fillString(srcIdea, 'desc'),
+        scores: scores
+      });
+    }
+    out.step3 = {
+      criteria: criteria,
+      ideas: ideas,
+      chosenIdeaId: fillString(src.step3, 'chosenIdeaId'),
+      result: (src.step3.result && isValidIdeaResultShape(src.step3.result)) ? src.step3.result : null
+    };
+    out.step4 = {
+      similar: normalizeNamedObjects(src.step4.similar, ['name', 'what', 'difference']),
+      objections: normalizeNamedObjects(src.step4.objections, ['objection', 'response'])
+    };
+    out.step5 = { requirements: normalizeNamedObjects(src.step5.requirements, ['text', 'acceptance']) };
+    // step6
+    var customSrc = isPlainObject(src.step6.custom) ? src.step6.custom : {};
+    var customFields = [];
+    var srcFields = Array.isArray(customSrc.fields) ? customSrc.fields : [];
+    for (var fi = 0; fi < srcFields.length && fi < IMPORT_LIMITS.customFields; fi++) {
+      var f0 = srcFields[fi];
+      var opts = [];
+      if (Array.isArray(f0.options)) { opts = f0.options.slice(0, 50); }
+      else if (typeof f0.options === 'string') { opts = f0.options.split(',').map(function (x) { return x.trim(); }).filter(Boolean); }
+      customFields.push({
+        label: fillString(f0, 'label'),
+        type: FIELD_TYPES.indexOf(f0.type) >= 0 ? f0.type : 'text',
+        required: f0.required === true,
+        options: opts
+      });
+    }
+    var artSrc = isPlainObject(src.step6.artifact) ? src.step6.artifact : {};
+    out.step6 = {
+      problemId: fillString(src.step6, 'problemId'),
+      features: fillStringArray(src.step6.features, 64),
+      artifactKey: fillString(src.step6, 'artifactKey'),
+      custom: {
+        title: fillString(customSrc, 'title'),
+        intro: fillString(customSrc, 'intro'),
+        submitLabel: fillString(customSrc, 'submitLabel') || base.step6.custom.submitLabel,
+        successMessage: fillString(customSrc, 'successMessage') || base.step6.custom.successMessage,
+        fields: customFields
+      },
+      artifact: { key: fillString(artSrc, 'key'), html: fillString(artSrc, 'html'), md: fillString(artSrc, 'md') }
+    };
+    // step7
+    var reviews = [];
+    for (var ri = 0; ri < src.step7.reviews.length; ri++) {
+      var rv = src.step7.reviews[ri];
+      var defects = [];
+      if (Array.isArray(rv.defects)) {
+        for (var di = 0; di < rv.defects.length; di++) {
+          var d0 = rv.defects[di];
+          defects.push({
+            criterionId: fillString(d0, 'criterionId'),
+            severity: SEVERITIES.indexOf(d0.severity) >= 0 ? d0.severity : 'major',
+            summary: fillString(d0, 'summary'),
+            hint: fillString(d0, 'hint')
+          });
+        }
+      }
+      reviews.push({
+        reviewer: fillString(rv, 'reviewer'),
+        score: (typeof rv.score === 'number' && isFinite(rv.score)) ? rv.score : 0,
+        passed: rv.passed === true,
+        defects: defects,
+        note: fillString(rv, 'note'),
+        ts: fillString(rv, 'ts'),
+        version: (typeof rv.version === 'number' && isFinite(rv.version)) ? rv.version : null
+      });
+    }
+    out.step7 = { reviews: reviews };
+    // step8
+    var vaOut = {};
+    if (isPlainObject(src.step8.versionArtifacts)) {
+      var vaKeys = Object.keys(src.step8.versionArtifacts);
+      for (var vk = 0; vk < vaKeys.length; vk++) {
+        var vkey = vaKeys[vk];
+        if (!/^[1-9]$/.test(vkey) || Number(vkey) > MAX_ROUNDS) { continue; }
+        var sn = src.step8.versionArtifacts[vkey];
+        vaOut[vkey] = { key: fillString(sn, 'key'), html: fillString(sn, 'html'), md: fillString(sn, 'md') };
+      }
+    }
+    var loopOut = sanitizeImportedLoop(src.step8.loop);
+    var pfOut = null;
+    if (loopOut && loopOut.status === STATUS.RUNNING && isPlainObject(src.step8.pendingFix)) {
+      pfOut = {
+        requestedDefectIds: fillStringArray(src.step8.pendingFix.requestedDefectIds, IMPORT_LIMITS.changes),
+        claimedFixedIds: fillStringArray(src.step8.pendingFix.claimedFixedIds, IMPORT_LIMITS.changes),
+        changes: fillStringArray(src.step8.pendingFix.changes, IMPORT_LIMITS.changes),
+        candidateKey: fillString(src.step8.pendingFix, 'candidateKey'),
+        candidateFeatures: fillStringArray(src.step8.pendingFix.candidateFeatures, 64)
+      };
+    }
+    out.step8 = { loop: loopOut, pendingFix: pfOut, versionArtifacts: vaOut };
+    out.step9 = { lastExportAt: fillString(src.step9, 'lastExportAt') };
     return out;
   }
 

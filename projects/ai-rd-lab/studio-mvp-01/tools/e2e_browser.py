@@ -220,14 +220,24 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.screenshot(path=str(out_dir / "shot-08-approved.png"), full_page=True)
                 screenshots.append("shot-08-approved.png")
 
-                # ---------- H. 저장·복원 (localStorage) ----------
+                # ---------- H. 저장·복원 (localStorage) + L-05 승인 재확인 ----------
                 page.reload()
                 page.wait_for_selector("#stepper button")
                 check("reload_restores_topic", "캠퍼스 시설" in page.input_value("#s1-topic"), page.input_value("#s1-topic"))
-                check("reload_restores_approved_badge", "APPROVED" in page.inner_text("#badge-status"),
-                      page.inner_text("#badge-status"))
+                # L-05: 저장된/불러온 APPROVED는 신뢰하지 않고 승인 대기(재확인 필요)로 되돌린다.
+                badge_after_reload = page.inner_text("#badge-status")
+                check("reload_resets_approval_recheck", "승인 대기" in badge_after_reload and "재확인" in badge_after_reload
+                      and "APPROVED" not in badge_after_reload, badge_after_reload)
+                check("reload_recheck_banner", "재확인" in page.inner_text("#banner"), page.inner_text("#banner")[:140])
                 page.locator("#stepper button").nth(7).click()
                 check("reload_restores_history", page.locator("#s8-history tr").count() == 3)
+                check("reload_final_disabled_until_reapproval", page.locator("#s8-download-final").is_disabled())
+                check("reload_recheck_notice_step8", "되돌렸습니다" in page.inner_text("#s8-status"), page.inner_text("#s8-status")[:200])
+                page.fill("#s8-approver", "연수 담당 교사(가상)")
+                page.click("#s8-approve")
+                page.wait_for_timeout(200)
+                check("reload_reapprove_ok", "APPROVED" in page.inner_text("#badge-status") and page.locator("#s8-download-final").is_enabled(),
+                      page.inner_text("#badge-status"))
 
                 # ---------- I. JSON 내보내기 ----------
                 page.locator("#stepper button").nth(8).click()
@@ -268,7 +278,18 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.set_input_files("#file-import", str(rec_path))
                 page.wait_for_function("document.getElementById('s1-topic').value.length > 0")
                 check("import_restores_project", "캠퍼스 시설" in page.input_value("#s1-topic"))
-                check("import_restores_status", "APPROVED" in page.inner_text("#badge-status"))
+                # L-05: 파일에서 불러온 APPROVED는 무검증 통과하지 않고 승인 게이트 재확인 상태로 돌린다.
+                imp_badge = page.inner_text("#badge-status")
+                check("import_resets_approval_recheck", "승인 대기" in imp_badge and "재확인" in imp_badge
+                      and "APPROVED" not in imp_badge, imp_badge)
+                check("import_recheck_banner", "되돌렸습니다" in page.inner_text("#banner"), page.inner_text("#banner")[:160])
+                page.locator("#stepper button").nth(7).click()
+                check("import_final_disabled_before_recheck", page.locator("#s8-download-final").is_disabled())
+                page.fill("#s8-approver", "연수 담당 교사(가상)")
+                page.click("#s8-approve")
+                page.wait_for_timeout(200)
+                check("import_reapprove_restores_approved", "APPROVED" in page.inner_text("#badge-status"),
+                      page.inner_text("#badge-status"))
                 bad = out_dir / "bad-input.json"
                 bad.write_text("{ this is not json", encoding="utf-8")
                 before = page.input_value("#s1-topic")
@@ -368,7 +389,7 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.wait_for_timeout(200)
                 check("manual_v2_approved", "승인됨" in page.inner_text("#s8-approval-info"))
 
-                # ---------- M. STOP fail-closed ----------
+                # ---------- M. STOP fail-closed + S-01 저장·편집 차단 ----------
                 page.click("#btn-new")
                 page.click("#btn-example-p2")
                 page.wait_for_timeout(200)
@@ -378,20 +399,68 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("p2_auto_run_awaiting", "AWAITING_APPROVAL" in page.inner_text("#s8-status"),
                       page.inner_text("#s8-status")[:160])
                 check("p2_auto_run_3_rounds", page.locator("#s8-history tr").count() == 3)
-                # STOP 켜기 → 승인 거부·내보내기 차단
-                page.click("#btn-stop")
-                page.wait_for_timeout(200)
-                check("stop_badge_on", "STOP 켜짐" in page.inner_text("#badge-stop"), page.inner_text("#badge-stop"))
+                # STOP 전에 승인자 이름을 입력해 둔다(이후 입력 잠금 확인용)
                 page.fill("#s8-approver", "사용자(가상)")
-                page.click("#s8-approve")
-                page.wait_for_timeout(200)
-                check("stop_blocks_approval", "HALTED_STOP" in page.inner_text("#s8-status"),
+                stored_before_stop = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                # STOP 켜기 → 입력·편집 잠금 + localStorage 쓰기 0 + 승인·내보내기 차단
+                page.click("#btn-stop")
+                page.wait_for_timeout(300)
+                check("stop_badge_on", "STOP 켜짐" in page.inner_text("#badge-stop"), page.inner_text("#badge-stop"))
+                check("stop_save_badge_blocked", "저장 차단(STOP)" in page.inner_text("#badge-save"), page.inner_text("#badge-save"))
+                check("stop_marks_main_locked", page.get_attribute("#main", "data-stop-locked") == "true")
+                check("stop_locks_inputs", page.locator("#s1-topic").is_disabled() and page.locator("#s8-approver").is_disabled()
+                      and page.locator("#s8-changes").is_disabled())
+                check("stop_locks_action_buttons", page.locator("#s8-approve").is_disabled() and page.locator("#s8-auto-run").is_disabled()
+                      and page.locator("#s8-apply-fix").is_disabled() and page.locator("#s9-download-record-json").is_disabled())
+                check("stop_locks_header_mutation", page.locator("#btn-new").is_disabled() and page.locator("#btn-example-p1").is_disabled()
+                      and page.locator("#btn-import").is_disabled() and page.locator("#btn-export-json").is_disabled())
+                check("stop_keeps_toggle_and_stepper", page.locator("#btn-stop").is_enabled() and page.locator("#stepper button").first.is_enabled())
+                stored_after_stop = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                check("stop_no_localstorage_write", stored_after_stop == stored_before_stop,
+                      f"before={len(stored_before_stop)} after={len(stored_after_stop)}")
+                # STOP 중 잠금을 푼 뒤 위조 input 이벤트를 강제로 보내도 상태·저장 변경 0 (방어 심층)
+                forced = page.evaluate("""() => {
+                  const el = document.getElementById('s1-topic');
+                  el.disabled = false;
+                  const prev = window.StudioApp.getProject().step1.topic;
+                  el.value = 'STOP-bypass-attempt';
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  return { prev: prev, topic: window.StudioApp.getProject().step1.topic,
+                           stored: localStorage.getItem('studio-mvp-01:v1') || '' };
+                }""")
+                check("stop_forced_input_blocked", "STOP-bypass-attempt" not in forced["topic"] and forced["topic"] == forced["prev"]
+                      and forced["stored"] == stored_before_stop,
+                      f"topic={forced['topic'][:30]} storedSame={forced['stored'] == stored_before_stop}")
+                # 단계 이동(재렌더) 후에도 잠금 유지
+                page.locator("#stepper button").nth(0).click()
+                page.wait_for_timeout(100)
+                check("stop_lock_persists_step_change", page.locator("#s1-topic").is_disabled()
+                      and page.get_attribute("#main", "data-stop-locked") == "true")
+                # STOP 중에는 승인 게이트가 동작하지 않고(버튼 잠금) 최종본 내보내기도 막힌다
+                page.locator("#stepper button").nth(7).click()
+                check("stop_blocks_approval", "승인됨" not in page.inner_text("#s8-approval-info")
+                      and "AWAITING_APPROVAL" in page.inner_text("#s8-status") and page.locator("#s8-approve").is_disabled(),
                       page.inner_text("#s8-status")[:160])
                 page.locator("#stepper button").nth(8).click()
                 check("stop_blocks_export_button", page.locator("#s9-download-record-json").is_disabled())
+                # STOP 중 새로고침: 같은 탭 sessionStorage 래치로 STOP 잠금 유지 + localStorage 무변경
+                page.reload()
+                page.wait_for_selector("#stepper button")
+                check("stop_latch_survives_reload", "STOP 켜짐" in page.inner_text("#badge-stop")
+                      and page.get_attribute("#main", "data-stop-locked") == "true", page.inner_text("#badge-stop"))
+                check("stop_latch_inputs_locked", page.locator("#s1-topic").is_disabled())
+                check("stop_latch_no_localstorage_write",
+                      page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''") == stored_before_stop)
                 page.click("#btn-stop")
-                page.wait_for_timeout(200)
+                page.wait_for_timeout(300)
                 check("stop_off_restores", "STOP 꺼짐" in page.inner_text("#badge-stop"))
+                check("stop_off_unlocks_inputs", page.locator("#s1-topic").is_enabled() and page.locator("#btn-new").is_enabled())
+                # STOP 해제 후 정상 승인 게이트 동작(이름을 다시 적고 승인)
+                page.locator("#stepper button").nth(7).click()
+                page.fill("#s8-approver", "사용자(가상)")
+                page.click("#s8-approve")
+                page.wait_for_timeout(200)
+                check("stop_off_approval_works", "승인됨" in page.inner_text("#s8-approval-info"), page.inner_text("#s8-approval-info"))
 
                 # ---------- N. P3 회귀: 불러오기 → 자동 완주 → 승인 ----------
                 page.click("#btn-example-p3")
@@ -520,6 +589,172 @@ def run(out_dir: Path) -> dict[str, Any]:
                       "기본 내장 샘플" in page.inner_text("#slot-skill-source")
                       and page.locator("#slot-skill-list li").count() == 6
                       and "onerror" not in page.inner_text("#slot-skill-list"))
+
+                # ---------- Q. L-03/L-04 중첩 타입 손상 거부·롤백 + 복구 ----------
+                page.click("#btn-new")
+                page.click("#btn-example-p1")
+                page.wait_for_timeout(200)
+                page.fill("#s1-topic", "L-04 롤백 기준 주제")
+                page.wait_for_timeout(300)
+                page.locator("#stepper button").nth(7).click()
+                page.click("#s8-auto-run")
+                page.wait_for_timeout(500)
+                base_project = page.evaluate("() => window.StudioApp.getProject()")
+                stored_before_bad = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                page.locator("#stepper button").nth(0).click()
+                errors_before_q = len(page_errors)
+
+                def _write_tamper(fname, mutate):
+                    p = json.loads(json.dumps(base_project))
+                    mutate(p)
+                    fp = out_dir / fname
+                    fp.write_text(json.dumps(p, ensure_ascii=False), encoding="utf-8")
+                    return fp
+
+                tamper_specs = [
+                    ("nested-evidence-object", lambda p: p["step1"].__setitem__("evidence", {})),
+                    ("nested-loop-empty", lambda p: p["step8"].__setitem__("loop", {})),
+                    ("nested-criteria-null", lambda p: p["step3"].__setitem__("criteria", [None])),
+                    ("nested-review-defects-object", lambda p: p["step7"]["reviews"][0].__setitem__("defects", {})),
+                    ("nested-ideas-string", lambda p: p["step3"].__setitem__("ideas", "x")),
+                    ("nested-artifact-string", lambda p: p["step6"].__setitem__("artifact", "x")),
+                    ("nested-version-artifacts-array", lambda p: p["step8"].__setitem__("versionArtifacts", [])),
+                ]
+                state_kept = True
+                for cname, fn in tamper_specs:
+                    fp = _write_tamper(cname + ".json", fn)
+                    page.set_input_files("#file-import", str(fp))
+                    page.wait_for_timeout(250)
+                    banner = page.inner_text("#banner")
+                    ok_rej = ("JSON 불러오기 실패" in banner) and ("형식이 잘못되었습니다" in banner)
+                    check("tamper_rejected_" + cname, ok_rej, banner[:160])
+                    if page.input_value("#s1-topic") != "L-04 롤백 기준 주제":
+                        state_kept = False
+                    if page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''") != stored_before_bad:
+                        state_kept = False
+                check("tamper_rejected_keeps_state_and_storage", state_kept)
+                check("tamper_rejected_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
+
+                # 복구 가능한 손상(잘못된 result, null versionArtifacts)은 안전 기본값으로 정규화해 계속 동작
+                repair_fp = _write_tamper(
+                    "nested-repairable.json",
+                    lambda p: (p["step3"].__setitem__("result", {"bad": True}), p["step8"].__setitem__("versionArtifacts", None)),
+                )
+                page.set_input_files("#file-import", str(repair_fp))
+                page.wait_for_timeout(400)
+                repaired = page.evaluate(
+                    "() => { const p = window.StudioApp.getProject(); return { topic: p.step1.topic, result: p.step3.result, va: Object.keys(p.step8.versionArtifacts || {}).length }; }"
+                )
+                check("tamper_repairable_normalized",
+                      repaired["topic"] == "L-04 롤백 기준 주제" and repaired["result"] is None and repaired["va"] == 0
+                      and "JSON 불러오기 실패" not in page.inner_text("#banner"), str(repaired)[:160])
+                check("tamper_repairable_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
+
+                # 손상된 localStorage 초안 → 페이지가 죽지 않고 빈 프로젝트 + 배너로 복구(fail-closed)
+                corrupt_p = json.loads(json.dumps(base_project))
+                corrupt_p["step1"]["evidence"] = {}
+                corrupt_p["step8"]["versionArtifacts"] = None
+                page.evaluate("(v) => localStorage.setItem('studio-mvp-01:v1', v)", json.dumps(corrupt_p, ensure_ascii=False))
+                page.reload()
+                page.wait_for_selector("#stepper button")
+                check("corrupt_storage_no_crash", page.locator("#stepper button").count() == 9 and page.input_value("#s1-topic") == "",
+                      page.input_value("#s1-topic")[:40])
+                check("corrupt_storage_banner", "저장된 초안을 읽을 수 없어" in page.inner_text("#banner"), page.inner_text("#banner")[:160])
+                check("corrupt_storage_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
+
+                # ---------- T. L-05 조작된 step8.loop 승인 게이트·정책 우회 차단 ----------
+                page.click("#btn-new")
+                page.wait_for_timeout(100)
+                forged_appr = json.loads(json.dumps(base_project))
+                forged_appr["step8"]["loop"]["status"] = "APPROVED"
+                forged_appr["step8"]["loop"]["approval"] = {"approved": True, "approver": "forged", "note": "", "decidedAt": "2026-01-01T00:00:00.000Z"}
+                forged_appr["step8"]["loop"]["recheckRequired"] = False
+                f_appr = out_dir / "forged-approved.json"
+                f_appr.write_text(json.dumps(forged_appr, ensure_ascii=False), encoding="utf-8")
+                page.set_input_files("#file-import", str(f_appr))
+                page.wait_for_timeout(400)
+                check("forged_approved_reset_badge",
+                      "승인 대기" in page.inner_text("#badge-status") and "APPROVED" not in page.inner_text("#badge-status"),
+                      page.inner_text("#badge-status"))
+                check("forged_approved_recheck_banner", "되돌렸습니다" in page.inner_text("#banner"), page.inner_text("#banner")[:160])
+                forged_state = page.evaluate(
+                    "() => { const l = window.StudioApp.getProject().step8.loop; return { status: l.status, approval: l.approval, recheck: l.recheckRequired, final: l.finalVersion, rounds: l.rounds.length }; }"
+                )
+                check("forged_approved_state_reset",
+                      forged_state["status"] == "AWAITING_APPROVAL" and forged_state["approval"] is None
+                      and forged_state["recheck"] is True and forged_state["final"] == 3 and forged_state["rounds"] == 3,
+                      str(forged_state))
+                page.locator("#stepper button").nth(7).click()
+                check("forged_approved_final_disabled", page.locator("#s8-download-final").is_disabled())
+                check("forged_approved_recheck_notice", "되돌렸습니다" in page.inner_text("#s8-status"), page.inner_text("#s8-status")[:160])
+                page.fill("#s8-approver", "재확인 승인자(가상)")
+                page.click("#s8-approve")
+                page.wait_for_timeout(200)
+                check("forged_approved_reapprove_enables_final",
+                      "APPROVED" in page.inner_text("#badge-status") and page.locator("#s8-download-final").is_enabled(),
+                      page.inner_text("#badge-status"))
+
+                loop_policy_cases = [
+                    ("maxRounds-9", lambda l: l["policy"].__setitem__("maxRounds", 9)),
+                    ("maxFixes-99", lambda l: l["policy"].__setitem__("maxFixesPerRound", 99)),
+                    ("budget-100", lambda l: l["policy"].__setitem__("budgetLimitKrw", 100)),
+                    ("round-cost-1", lambda l: l["rounds"][0].__setitem__("costKrw", 1)),
+                    ("finalVersion-99", lambda l: l.__setitem__("finalVersion", 99)),
+                    ("status-HACKED", lambda l: l.__setitem__("status", "HACKED")),
+                    ("roundsRun-9", lambda l: l.__setitem__("roundsRun", 9)),
+                ]
+                page.locator("#stepper button").nth(0).click()
+                for cname, fn in loop_policy_cases:
+                    p = json.loads(json.dumps(base_project))
+                    fn(p["step8"]["loop"])
+                    fp = out_dir / f"forged-loop-{cname}.json"
+                    fp.write_text(json.dumps(p, ensure_ascii=False), encoding="utf-8")
+                    page.set_input_files("#file-import", str(fp))
+                    page.wait_for_timeout(250)
+                    banner = page.inner_text("#banner")
+                    check("forged_loop_rejected_" + cname, "JSON 불러오기 실패" in banner and "step8.loop" in banner, banner[:180])
+                check("forged_loop_reject_keeps_state",
+                      page.evaluate("() => window.StudioApp.getProject().step8.loop.status") == "APPROVED"
+                      and "L-04 롤백 기준 주제" in page.input_value("#s1-topic"))
+                check("forged_loop_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
+
+                # ---------- U. L-08 민감값 필터 브라우저 회귀 ----------
+                page.click("#btn-new")
+                page.wait_for_timeout(100)
+                stored_after_new = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                at_sign = "@"
+                email_domain = "example" + ".com"
+                sensitive_cases = [
+                    ("phone_dash", "-".join(["0" + "10", "1234", "5678"])),
+                    ("phone_intl", "+82 10-" + "1234-" + "5678"),
+                    ("phone_paren", "(" + "0" + "10" + ") " + "1234-" + "5678"),
+                    ("phone_fullwidth", "\uff10\uff11\uff10-\uff11\uff12\uff13\uff14-\uff15\uff16\uff17\uff18"),
+                    ("rrn_newline", "900101\n" + "1234567"),
+                    ("email_korean", "\ud64d\uae38\ub3d9" + at_sign + email_domain),
+                    ("aws_key", "AKIA" + "IOSFODNN7EXAMPLE"),
+                    ("korean_password", "\ube44\ubc00\ubc88\ud638: " + "1234"),
+                    ("password_short", "password = " + "abc"),
+                ]
+                all_blocked = True
+                for cname, payload in sensitive_cases:
+                    page.fill("#s1-observation", payload)
+                    page.wait_for_timeout(450)
+                    blocked = "저장 차단(민감값)" in page.inner_text("#badge-save") and "민감" in page.inner_text("#banner")
+                    stored = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                    if not blocked or stored != stored_after_new:
+                        all_blocked = False
+                    check("sensitive_blocks_" + cname, blocked and stored == stored_after_new, page.inner_text("#badge-save"))
+                check("sensitive_all_variants_blocked", all_blocked)
+                sha40 = "".join(["73b6e94f", "fb25af92", "25b15810", "7ae442ad", "cc8cf43d"])
+                sha40b = "".join(["0bddb7a9", "f55e4425", "c2518962", "1ac659d1", "3d9bf833"])
+                page.fill("#s1-observation", "커밋 " + sha40 + " 와 " + sha40b + " 참고")
+                page.wait_for_timeout(450)
+                check("sensitive_git_sha_not_flagged", "저장됨" in page.inner_text("#badge-save"), page.inner_text("#badge-save"))
+                stored_sha = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
+                check("sensitive_git_sha_saved", sha40 in stored_sha and sha40b in stored_sha)
+                page.fill("#s1-observation", "")
+                page.wait_for_timeout(400)
+                check("sensitive_cleared_resumes_save", "저장됨" in page.inner_text("#badge-save"), page.inner_text("#badge-save"))
 
                 # ---------- O. CSP connect-src 차단 확인 ----------
                 fetch_result = page.evaluate("""async () => {

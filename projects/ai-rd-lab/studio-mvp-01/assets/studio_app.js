@@ -12,6 +12,7 @@
   var SCEN = (window.STUDIO_SCENARIOS && window.STUDIO_SCENARIOS.scenarios) || {};
   var SI = window.StudioIntegrations || null;
   var STORAGE_KEY = 'studio-mvp-01:v1';
+  var STOP_LATCH_KEY = 'studio-mvp-01:stop-latch';
   var slot = {
     bundle: null,
     bundleSource: '기본 내장 샘플',
@@ -102,8 +103,28 @@
     b.textContent = text;
     b.className = 'badge' + (cls ? ' ' + cls : '');
   }
+  // STOP 래치 — 프로젝트 데이터(localStorage)가 아니라 같은 탭의 sessionStorage에만 둔다.
+  // STOP 활성 중에는 localStorage 쓰기가 0건이며, 새로고침해도 같은 탭에서는 STOP 잠금이 유지된다.
+  function readStopLatch() {
+    try { return window.sessionStorage.getItem(STOP_LATCH_KEY) === '1'; } catch (e) { return false; }
+  }
+  function writeStopLatch(on) {
+    try {
+      if (on) { window.sessionStorage.setItem(STOP_LATCH_KEY, '1'); }
+      else { window.sessionStorage.removeItem(STOP_LATCH_KEY); }
+    } catch (e) { /* noop */ }
+  }
+  function clearPendingSave() {
+    if (ui.saveTimer) { clearTimeout(ui.saveTimer); ui.saveTimer = null; }
+  }
   function saveNow() {
     if (!project) { return false; }
+    clearPendingSave();
+    if (project.stop === true) {
+      // S-01: STOP 활성 중에는 localStorage 쓰기를 0건으로 차단한다(fail-closed).
+      saveBadge('저장 차단(STOP)', 'err');
+      return false;
+    }
     project.updatedAt = new Date().toISOString();
     var scan = C.scanSensitive(project);
     if (!scan.ok) {
@@ -127,11 +148,17 @@
     return true;
   }
   function scheduleSave() {
-    if (ui.saveTimer) { clearTimeout(ui.saveTimer); }
-    ui.saveTimer = setTimeout(function () { saveNow(); }, 250);
+    if (project && project.stop === true) {
+      clearPendingSave();
+      saveBadge('저장 차단(STOP)', 'err');
+      return;
+    }
+    clearPendingSave();
+    ui.saveTimer = setTimeout(function () { ui.saveTimer = null; saveNow(); }, 250);
   }
   function touch() {
     if (!project) { return; }
+    if (project.stop === true) { renderStepper(); return; }
     project.updatedAt = new Date().toISOString();
     renderStepper();
     scheduleSave();
@@ -144,6 +171,7 @@
     var el = byId(id);
     if (!el) { return; }
     el.addEventListener('input', function () {
+      if (project && project.stop === true) { syncFields(); return; }
       setter(clampText(el.value, maxLen));
       touch();
     });
@@ -170,7 +198,7 @@
       status.textContent = '승인 완료(APPROVED)';
       status.className = 'badge ok';
     } else if (loop.status === C.STATUS.AWAITING_APPROVAL) {
-      status.textContent = '승인 대기(초안)';
+      status.textContent = loop.recheckRequired ? '승인 대기(재확인 필요)' : '승인 대기(초안)';
       status.className = 'badge warn';
     } else if (loop.status === C.STATUS.RUNNING) {
       status.textContent = '반복 개선 중';
@@ -224,6 +252,7 @@
   }
 
   function renderAll() {
+    releaseStopLock();
     renderHeader();
     renderStepper();
     renderStep1();
@@ -235,6 +264,44 @@
     renderStep7();
     renderStep8();
     renderStep9();
+    applyStopLock();
+  }
+
+  // S-01: STOP 활성 시 단계 패널의 입력·버튼과 프로젝트를 바꾸는 헤더 버튼을 잠근다.
+  // STOP 해제 버튼(#btn-stop)과 단계 이동(stepper)은 잠그지 않는다.
+  var STOP_LOCK_ATTR = 'data-stop-lock';
+  function stopLockNodes() {
+    return document.querySelectorAll('main .panel input, main .panel textarea, main .panel select, main .panel button, #btn-new, #btn-example-p1, #btn-example-p2, #btn-example-p3, #btn-import, #file-import, #btn-export-json');
+  }
+  function releaseStopLock() {
+    var nodes = stopLockNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!el.hasAttribute(STOP_LOCK_ATTR)) { continue; }
+      if (el.getAttribute(STOP_LOCK_ATTR) === '1') { el.disabled = false; }
+      el.removeAttribute(STOP_LOCK_ATTR);
+    }
+    var mainEl = byId('main');
+    if (mainEl) { mainEl.setAttribute('data-stop-locked', 'false'); }
+  }
+  function applyStopLock() {
+    var locked = !!(project && project.stop === true);
+    var mainEl = byId('main');
+    if (!locked) {
+      if (mainEl) { mainEl.setAttribute('data-stop-locked', 'false'); }
+      return;
+    }
+    var nodes = stopLockNodes();
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!el.disabled) {
+        el.disabled = true;
+        el.setAttribute(STOP_LOCK_ATTR, '1');
+      } else if (!el.hasAttribute(STOP_LOCK_ATTR)) {
+        el.setAttribute(STOP_LOCK_ATTR, '0');
+      }
+    }
+    if (mainEl) { mainEl.setAttribute('data-stop-locked', 'true'); }
   }
 
   function stepErrors(no) {
@@ -452,6 +519,7 @@
   function calcIdeas() {
     ui.lastCalcError = '';
     try {
+      if (project.stop === true) { throw new C.StudioError('STOP_ACTIVE', 'STOP이 켜져 있어 가중 평가를 계산할 수 없습니다.'); }
       var res = C.evaluateIdeas(project.step3.criteria, project.step3.ideas);
       project.step3.result = res;
       if (!project.step3.chosenIdeaId) { project.step3.chosenIdeaId = 'i' + (res.winnerIndex + 1); }
@@ -638,6 +706,7 @@
   function generateCustomPrototype() {
     err('s6c-errors', '');
     try {
+      if (project.stop === true) { throw new C.StudioError('STOP_ACTIVE', 'STOP이 켜져 있어 시제품을 생성할 수 없습니다.'); }
       project.step6.custom.title = clampText(byId('s6c-title').value, 200);
       project.step6.custom.intro = clampText(byId('s6c-intro').value, 500);
       project.step6.custom.submitLabel = clampText(byId('s6c-submit-label').value, 60);
@@ -722,7 +791,7 @@
     L.push('## 승인 규칙');
     L.push('- 검토자는 승인하지 않습니다. PASS 판정이어도 상태는 항상 "승인 대기(AWAITING_APPROVAL)"입니다.');
     L.push('- 최종본 열람·내보내기는 승인자 이름이 있는 명시적 승인(APPROVED) 후에만 가능합니다.');
-    L.push('- STOP이 켜져 있으면 승인·수정·내보내기는 모두 거부됩니다(fail-closed).');
+    L.push('- STOP이 켜져 있으면 승인·수정·내보내기는 모두 거부됩니다(fail-closed). STOP 중에는 입력·편집이 잠기고 저장은 0건입니다.');
     L.push('- 비용은 항상 0원이며, 0원을 넘는 비용 시도는 차단됩니다.');
     L.push('');
     return L.join('\n') + '\n';
@@ -834,6 +903,7 @@
 
   function virtualRun() {
     err('s7-errors', '');
+    if (project.stop === true) { err('s7-errors', 'STOP이 켜져 있어 가상 검토자를 실행할 수 없습니다.'); return; }
     var problem = getProblem(project.step6.problemId);
     if (!problem) { err('s7-errors', '가상 검토자는 합성 문제 3종에서만 동작합니다. 검토 결과를 직접 입력하세요.'); return; }
     var key = project.step6.artifactKey || '';
@@ -864,6 +934,7 @@
   function submitReview() {
     err('s7-errors', '');
     try {
+      if (project.stop === true) { throw new C.StudioError('STOP_ACTIVE', 'STOP이 켜져 있어 검토 결과를 등록할 수 없습니다.'); }
       var reviewer = clampText(byId('s7-reviewer').value, 100).trim();
       if (!reviewer) { throw new C.StudioError('REVIEWER_REQUIRED', '검토자(역할·이름)를 입력해 주세요.'); }
       var defectsClean = [];
@@ -965,6 +1036,9 @@
       }
       statusBox.appendChild(grid);
       if (loop.status === C.STATUS.AWAITING_APPROVAL) {
+        if (loop.recheckRequired) {
+          statusBox.appendChild(mk('p', 'warn-text', '불러온 승인은 신뢰하지 않아 승인 대기로 되돌렸습니다(L-05) — 승인자 이름을 다시 적어 승인 게이트를 재확인해야 최종본을 열 수 있습니다.'));
+        }
         statusBox.appendChild(mk('p', 'warn-text', '승인 대기 — 승인 전에는 최종본 열람·내보내기가 허용되지 않습니다(초안 전용).'));
       } else if (loop.status === C.STATUS.APPROVED) {
         statusBox.appendChild(mk('p', 'pass', '승인 완료 — 최종본(v' + loop.finalVersion + ')을 내보낼 수 있습니다.'));
@@ -1178,6 +1252,7 @@
       var r = C.decideApproval(loop, {
         approved: flag, approver: approver, note: clampText(byId('s8-note').value, 500), stopActive: project.stop
       });
+      if (loop) { loop.recheckRequired = false; }
       if (r.halted) { toast('STOP이 켜져 있어 승인이 거부되고 HALTED_STOP로 중단되었습니다.'); }
       else { toast(flag ? '승인되었습니다 (승인자: ' + loop.approval.approver + ')' : '거절되었습니다.'); }
       touch();
@@ -1288,6 +1363,7 @@
   // 예제 불러오기 / 새 프로젝트 / 가져오기
   // ------------------------------------------------------------------
   function loadExample(problemId) {
+    if (project && project.stop === true) { setBanner('STOP이 켜져 있어 예제를 불러올 수 없습니다. 먼저 STOP을 해제하세요.', 'error'); return; }
     var problem = getProblem(problemId);
     var sc = SCEN[problemId];
     if (!problem || !sc) { setBanner('예제 데이터를 찾을 수 없습니다: ' + problemId, 'error'); return; }
@@ -1323,6 +1399,7 @@
   }
 
   function newProject() {
+    if (project && project.stop === true) { setBanner('STOP이 켜져 있어 새 프로젝트로 바꿀 수 없습니다. 먼저 STOP을 해제하세요.', 'error'); return; }
     project = C.createEmptyProject();
     ui.defects = [];
     ui.customFields = [{ label: '', type: 'text', required: true, optionsText: '' }];
@@ -1339,8 +1416,19 @@
   }
 
   function importFile(file) {
+    if (project && project.stop === true) {
+      var stoppedMsg = 'STOP이 켜져 있어 JSON 불러오기를 차단했습니다. 먼저 STOP을 해제하세요.';
+      setBanner(stoppedMsg, 'error');
+      err('s9-errors', stoppedMsg);
+      return;
+    }
     var reader = new FileReader();
     reader.onload = function () {
+      var prevProject = project;
+      var prevUi = {
+        defects: ui.defects, customFields: ui.customFields, showErrors: ui.showErrors,
+        s7Error: ui.s7Error, s8Error: ui.s8Error, lastCalcError: ui.lastCalcError, lastHtml: ui.lastHtml
+      };
       try {
         var parsed = JSON.parse(String(reader.result));
         var candidate = (parsed && parsed.project && parsed.project.schema) ? parsed.project : parsed;
@@ -1349,21 +1437,45 @@
         if (!scan.ok) {
           throw new C.StudioError('SENSITIVE_BLOCKED', '민감해 보이는 값이 들어 있어 불러오기를 막았습니다: ' + summarizeFindings(scan.findings));
         }
-        project = normalized;
-        ui.defects = [];
-        ui.customFields = ((project.step6.custom && project.step6.custom.fields) || []).map(function (f) {
-          return { label: f.label || '', type: f.type || 'text', required: !!f.required, optionsText: (f.options || []).join(', ') };
-        });
-        ui.showErrors = {};
-        ui.s7Error = '';
-        ui.s8Error = '';
-        ui.lastHtml = '';
-        syncFields();
-        renderAll();
+        // 트랜잭션(L-04): 렌더까지 성공했을 때만 새 프로젝트로 확정한다.
+        // 중간에 실패하면 메모리 상태·화면을 이전 프로젝트로 되돌리고 localStorage는 건드리지 않는다.
+        try {
+          project = normalized;
+          ui.defects = [];
+          ui.customFields = ((project.step6.custom && project.step6.custom.fields) || []).map(function (f) {
+            return { label: f.label || '', type: f.type || 'text', required: !!f.required, optionsText: (f.options || []).join(', ') };
+          });
+          if (!ui.customFields.length) { ui.customFields = [{ label: '', type: 'text', required: true, optionsText: '' }]; }
+          ui.showErrors = {};
+          ui.s7Error = '';
+          ui.s8Error = '';
+          ui.lastCalcError = '';
+          ui.lastHtml = '';
+          syncFields();
+          renderAll();
+        } catch (renderErr) {
+          project = prevProject;
+          ui.defects = prevUi.defects;
+          ui.customFields = prevUi.customFields;
+          ui.showErrors = prevUi.showErrors;
+          ui.s7Error = prevUi.s7Error;
+          ui.s8Error = prevUi.s8Error;
+          ui.lastCalcError = prevUi.lastCalcError;
+          ui.lastHtml = '';
+          try { syncFields(); renderAll(); } catch (e2) { /* noop */ }
+          throw renderErr;
+        }
         saveNow();
         setStep(1);
         setBanner('');
-        toast('JSON에서 프로젝트를 복구했습니다.');
+        var recheck = !!(project.step8 && project.step8.loop && project.step8.loop.recheckRequired);
+        if (recheck) {
+          var notice = '가져온 프로젝트의 승인 상태는 신뢰하지 않아 승인 대기로 되돌렸습니다 — 8단계에서 승인자 이름을 다시 적어 승인 게이트를 재확인하세요.';
+          setBanner(notice, 'info');
+          toast('JSON에서 프로젝트를 복구했습니다. ' + notice);
+        } else {
+          toast('JSON에서 프로젝트를 복구했습니다.');
+        }
       } catch (e) {
         var m = 'JSON 불러오기 실패 — 기존 내용을 유지합니다. ' + (e && e.message ? e.message : String(e));
         setBanner(m, 'error');
@@ -1377,15 +1489,20 @@
   function toggleStop() {
     project.stop = !project.stop;
     if (project.stop) {
+      clearPendingSave();
       var loop = project.step8.loop;
       if (loop && loop.status === C.STATUS.RUNNING) { C.haltByStop(loop, 'stop_manual'); }
-      setBanner('긴급 중지(STOP) 활성 — 진행 중 작업을 멈추고 승인·수정·저장·내보내기를 차단합니다(fail-closed).', 'error');
+      writeStopLatch(true);
+      setBanner('긴급 중지(STOP) 활성 — 입력·편집을 잠그고 수정·승인·저장(localStorage 쓰기 0건)·내보내기를 차단합니다(fail-closed). "STOP 해제(사용자 확인)"을 누르면 다시 편집·저장됩니다.', 'error');
+      renderAll();
+      saveBadge('저장 차단(STOP)', 'err');
     } else {
+      writeStopLatch(false);
       setBanner('STOP을 해제했습니다(로컬 데모). 연구소 전역 STOP=TRUE 상태는 이 앱이 바꾸지 않습니다.', 'info');
+      touch();
+      renderAll();
+      saveNow();
     }
-    touch();
-    renderAll();
-    saveNow();
   }
 
   // ------------------------------------------------------------------
@@ -1721,9 +1838,13 @@
     // 초기 상태
     var raw = null;
     try { raw = window.localStorage.getItem(STORAGE_KEY); } catch (e) { raw = null; }
+    var initNotice = '';
     if (raw) {
       try {
         project = C.normalizeProject(JSON.parse(raw));
+        if (project.step8 && project.step8.loop && project.step8.loop.recheckRequired) {
+          initNotice = '저장된 초안의 승인 상태는 신뢰하지 않아 승인 대기로 되돌렸습니다 — 8단계에서 승인자 이름을 다시 적어 승인 게이트를 재확인하세요.';
+        }
         ui.customFields = ((project.step6.custom && project.step6.custom.fields) || []).map(function (f) {
           return { label: f.label || '', type: f.type || 'text', required: !!f.required, optionsText: (f.options || []).join(', ') };
         });
@@ -1735,10 +1856,27 @@
     } else {
       project = C.createEmptyProject();
     }
+    if (readStopLatch()) {
+      project.stop = true;
+      var latchedLoop = project.step8 && project.step8.loop;
+      if (latchedLoop && latchedLoop.status === C.STATUS.RUNNING) { C.haltByStop(latchedLoop, 'stop_manual'); }
+      setBanner('STOP이 켜져 있어 입력·편집·저장·내보내기가 잠겨 있습니다. 상단 "STOP 해제(사용자 확인)"을 누르면 다시 편집·저장됩니다.', 'error');
+    } else if (initNotice) {
+      setBanner(initNotice, 'info');
+    }
     ui.customFields = ui.customFields.length ? ui.customFields : [{ label: '', type: 'text', required: true, optionsText: '' }];
-    syncFields();
-    setStep(1);
-    renderAll();
+    try {
+      syncFields();
+      setStep(1);
+      renderAll();
+    } catch (e) {
+      // 마지막 안전망: 초기 렌더가 실패해도 페이지를 죽이지 않고 빈 프로젝트로 복구한다.
+      project = C.createEmptyProject();
+      ui.customFields = [{ label: '', type: 'text', required: true, optionsText: '' }];
+      syncFields();
+      try { renderAll(); } catch (e2) { /* noop */ }
+      setBanner('초기 화면을 그리지 못해 빈 프로젝트로 시작했습니다. (' + (e && e.message ? e.message : '') + ')', 'error');
+    }
     initSlot();
   }
 
