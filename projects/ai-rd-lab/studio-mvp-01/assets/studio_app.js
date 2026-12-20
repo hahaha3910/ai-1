@@ -10,7 +10,15 @@
   var C = window.StudioCore;
   var DATA = window.STUDIO_DATA || { problems: [] };
   var SCEN = (window.STUDIO_SCENARIOS && window.STUDIO_SCENARIOS.scenarios) || {};
+  var SI = window.StudioIntegrations || null;
   var STORAGE_KEY = 'studio-mvp-01:v1';
+  var slot = {
+    bundle: null,
+    bundleSource: '기본 내장 샘플',
+    adapterStates: {},
+    approved: false,
+    lastGateToolId: ''
+  };
 
   var project = null;
   var ui = {
@@ -1381,6 +1389,207 @@
   }
 
   // ------------------------------------------------------------------
+  // 연동 슬롯 (DRAFT · 오프라인 모의) — STUDIO-MVP-03 스킬 카드 6종 / STUDIO-MVP-04 MOCK adapter
+  // 모든 표시는 textContent·DOM API만 사용한다(innerHTML 미사용). 외부 호출 0건.
+  // ------------------------------------------------------------------
+  function slotErr(message) {
+    var el = byId('slot-skill-errors');
+    if (el) { el.textContent = message || ''; }
+  }
+  function slotStatus(message) {
+    var el = byId('slot-skill-status');
+    if (el) { el.textContent = message || ''; }
+  }
+  function renderSlotSkillCards() {
+    var ul = byId('slot-skill-list');
+    if (!ul) { return; }
+    clear(ul);
+    if (!slot.bundle) { return; }
+    var label = SI ? SI.DRAFT_LABEL : 'DRAFT (SYNTHETIC)';
+    var cards = slot.bundle.cards || [];
+    for (var i = 0; i < cards.length; i++) {
+      var c = cards[i];
+      var li = document.createElement('li');
+      li.appendChild(mk('span', 'txt', c.title + ' — ' + label +
+        ' · 대상 단계: ' + (c.steps || []).join(', ') + '단계 · id: ' + c.id));
+      ul.appendChild(li);
+    }
+    var src = byId('slot-skill-source');
+    if (src) {
+      src.textContent = '현재 번들: ' + slot.bundleSource + ' · ' + (slot.bundle.title || '') +
+        ' · ' + label + ' — 운영 승격 불가';
+    }
+  }
+  function resetSlotBundle() {
+    slot.bundle = SI.getDefaultSkillBundle();
+    slot.bundleSource = '기본 내장 샘플';
+    renderSlotSkillCards();
+    slotStatus('기본 내장 샘플 · ' + SI.DRAFT_LABEL + ' — 운영 승격 불가');
+    slotErr('');
+  }
+  function applySlotSkillCard() {
+    slotErr('');
+    try {
+      var stepNo = Number(byId('slot-skill-step').value);
+      var res = SI.applySkillCardToStep(slot.bundle, stepNo);
+      if (!res.ok) {
+        slotErr('스킬 카드 적용 실패(' + res.code + '): ' + (res.errors || []).join(' '));
+        return;
+      }
+      byId('slot-skill-output').textContent = res.handoffText;
+      slotStatus('적용됨: ' + res.card.title + ' · ' + res.label + ' · 운영 승격 불가 · 외부 호출 0건');
+    } catch (e) {
+      slotErr(e && e.message ? e.message : String(e));
+    }
+  }
+  function importSlotSkillFile(file) {
+    slotErr('');
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var text = String(reader.result);
+        var lower = String(file.name || '').toLowerCase();
+        var fmt = (lower.indexOf('.json') >= 0) ? 'json' : ((lower.indexOf('.md') >= 0) ? 'md' : undefined);
+        var parsed = SI.parseSkillCardBundleText(text, fmt);
+        if (!parsed.ok) {
+          slotErr('스킬 카드 번들 가져오기 거부(' + parsed.code + '): ' + (parsed.errors || []).join(' '));
+          return;
+        }
+        slot.bundle = parsed.bundle;
+        slot.bundleSource = '가져온 파일 ' + (file.name || '');
+        renderSlotSkillCards();
+        slotStatus('가져옴 · ' + SI.DRAFT_LABEL + ' — 운영 승격 불가 · 외부 호출 0건');
+      } catch (e) {
+        slotErr('스킬 카드 번들 가져오기 실패: ' + (e && e.message ? e.message : String(e)));
+      }
+    };
+    reader.onerror = function () { slotErr('스킬 카드 파일을 읽지 못했습니다.'); };
+    reader.readAsText(file);
+  }
+  function renderSlotAdapters() {
+    var body = byId('slot-adapter-body');
+    if (!body) { return; }
+    clear(body);
+    var tools = SI.MOCK_TOOLS;
+    for (var i = 0; i < tools.length; i++) {
+      (function (tool) {
+        var tr = document.createElement('tr');
+        var td1 = document.createElement('td');
+        td1.appendChild(mk('strong', null, tool.name));
+        td1.appendChild(mk('div', 'muted', tool.category));
+        if (tool.purpose) { td1.appendChild(mk('div', 'muted', tool.purpose)); }
+        tr.appendChild(td1);
+
+        var td2 = document.createElement('td');
+        var sel = document.createElement('select');
+        sel.setAttribute('aria-label', tool.name + ' 모의 상태 선택');
+        sel.id = 'slot-adapter-state-' + tool.id;
+        for (var s = 0; s < SI.MOCK_ADAPTER_STATE_ORDER.length; s++) {
+          var code = SI.MOCK_ADAPTER_STATE_ORDER[s];
+          var meta = SI.MOCK_ADAPTER_STATES[code];
+          var o = document.createElement('option');
+          o.value = code;
+          o.textContent = code + ' — ' + meta.label;
+          if ((slot.adapterStates[tool.id] || tool.initialState) === code) { o.selected = true; }
+          sel.appendChild(o);
+        }
+        sel.addEventListener('change', function () { slot.adapterStates[tool.id] = sel.value; });
+        td2.appendChild(sel);
+        tr.appendChild(td2);
+
+        var td3 = document.createElement('td');
+        var gateBtn = mk('button', 'btn small', '게이트 확인');
+        gateBtn.type = 'button';
+        gateBtn.id = 'slot-adapter-gate-' + tool.id;
+        gateBtn.addEventListener('click', function () { runSlotGate(tool.id); });
+        var transBtn = mk('button', 'btn ghost small', '전이 시도(STOP)');
+        transBtn.type = 'button';
+        transBtn.id = 'slot-adapter-transition-' + tool.id;
+        transBtn.addEventListener('click', function () { runSlotTransition(tool.id); });
+        td3.appendChild(gateBtn);
+        td3.appendChild(document.createTextNode(' '));
+        td3.appendChild(transBtn);
+        tr.appendChild(td3);
+
+        var td4 = document.createElement('td');
+        td4.textContent = tool.manualFallback || '';
+        tr.appendChild(td4);
+
+        body.appendChild(tr);
+      })(tools[i]);
+    }
+  }
+  function runSlotGate(toolId) {
+    slot.lastGateToolId = toolId;
+    var state = slot.adapterStates[toolId] || 'UNCONNECTED';
+    var res = SI.evaluateAdapterGate(toolId, state, {
+      stop: true, approved: slot.approved, costKrw: 0, budgetLimitKrw: 0
+    });
+    var box = byId('slot-adapter-result');
+    box.textContent = '[' + res.toolName + '] 상태 ' + res.state + ' (' + res.stateLabel + ') → ' +
+      (res.allowed ? '허용' : '차단') + ' · 코드 ' + res.code +
+      ' · 차단 사유: ' + (res.blockedBy.length ? res.blockedBy.join(', ') : '없음') +
+      ' · 외부 호출 ' + res.externalCalls + '건 · 비용 ' + res.costKrw + '원' +
+      ' · ' + res.reason + ' · 수동 대체: ' + res.manualFallback;
+  }
+  function runSlotTransition(toolId) {
+    var toState = slot.adapterStates[toolId] || 'UNCONNECTED';
+    var res = SI.transitionAdapterState(toolId, 'UNCONNECTED', toState, {
+      stop: true, approved: slot.approved, costKrw: 0, budgetLimitKrw: 0
+    });
+    var box = byId('slot-adapter-result');
+    box.textContent = '[전이 시도] ' + res.toolId + ' UNCONNECTED → ' + toState + ' · ' +
+      (res.ok ? '허용' : '차단') + ' · 코드 ' + res.code +
+      ' · STOP=TRUE 고정이므로 상태는 ' + res.state + '로 유지됩니다 · 외부 호출 ' + res.externalCalls + '건';
+  }
+  function initSlot() {
+    if (!byId('integration-slot')) { return; }
+    if (!SI) {
+      slotErr('연동 슬롯 모듈(studio_integrations.js)을 불러오지 못했습니다.');
+      return;
+    }
+    var reg = SI.createAdapterRegistry();
+    slot.adapterStates = reg.states;
+    slot.approved = false;
+    resetSlotBundle();
+    renderSlotAdapters();
+    byId('slot-skill-apply').addEventListener('click', applySlotSkillCard);
+    byId('slot-skill-default').addEventListener('click', function () {
+      resetSlotBundle();
+      byId('slot-skill-output').textContent = '기본 내장 샘플로 되돌렸습니다. 단계를 고르고 "이 단계에 스킬 카드 적용"을 누르세요.';
+    });
+    byId('slot-skill-import-btn').addEventListener('click', function () { byId('slot-skill-file').click(); });
+    byId('slot-skill-file').addEventListener('change', function (ev) {
+      var file = ev.target.files && ev.target.files[0];
+      if (file) { importSlotSkillFile(file); }
+      ev.target.value = '';
+    });
+    byId('slot-skill-export-md').addEventListener('click', function () {
+      if (!guardExport('slot-skill-errors')) { return; }
+      try {
+        var md = SI.exportSkillCardBundleMd(slot.bundle);
+        downloadBlob('studio-mvp-01-skill-cards-draft-' + tsStamp() + '.md', md, 'text/markdown;charset=utf-8');
+        slotStatus('현재 번들 MD를 내보냈습니다. (' + SI.DRAFT_LABEL + ')');
+      } catch (e) {
+        slotErr(e && e.message ? e.message : String(e));
+      }
+    });
+    byId('slot-adapter-approved').addEventListener('change', function (ev) {
+      slot.approved = !!ev.target.checked;
+      var badge = byId('slot-adapter-approval-badge');
+      badge.textContent = slot.approved ? '로컬 모의 승인' : '미승인';
+      badge.className = 'badge ' + (slot.approved ? 'warn' : 'off');
+      if (slot.lastGateToolId) { runSlotGate(slot.lastGateToolId); }
+    });
+    byId('slot-adapter-reset').addEventListener('click', function () {
+      for (var i = 0; i < SI.MOCK_TOOLS.length; i++) { slot.adapterStates[SI.MOCK_TOOLS[i].id] = 'UNCONNECTED'; }
+      renderSlotAdapters();
+      slot.lastGateToolId = '';
+      byId('slot-adapter-result').textContent = '상태를 모두 UNCONNECTED로 되돌렸습니다.';
+    });
+  }
+
+  // ------------------------------------------------------------------
   // 초기화 · 이벤트 배선
   // ------------------------------------------------------------------
   function init() {
@@ -1530,6 +1739,7 @@
     syncFields();
     setStep(1);
     renderAll();
+    initSlot();
   }
 
   window.StudioApp = {

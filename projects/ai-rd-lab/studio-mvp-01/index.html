@@ -275,6 +275,57 @@
   </section>
 </main>
 
+<!-- 연동 슬롯 (DRAFT · 오프라인 모의) — STUDIO-MVP-03 스킬 카드 6종 · STUDIO-MVP-04 MOCK adapter 수용 슬롯 -->
+<section class="wrap" id="integration-slot" aria-labelledby="h-integration">
+  <details class="card integration-panel" id="integration-details">
+    <summary id="h-integration">연동 슬롯 (DRAFT · 오프라인 모의) — 스킬 카드 6종 · 외부 도구 MOCK adapter</summary>
+    <p class="hint">STUDIO-MVP-03(스킬 카드 6종, muse-1)과 STUDIO-MVP-04(외부 도구 MOCK adapter, vooy-1)를 미리 받기 위한 슬롯입니다. 모든 값은 <strong>DRAFT (SYNTHETIC)</strong> 초안이며 운영 승격되지 않습니다. 외부 호출 0건 · 비용 0원 · <strong>STOP=TRUE</strong> 유지.</p>
+
+    <h3>스킬 카드 6종 (수동 인계 슬롯 · DRAFT (SYNTHETIC))</h3>
+    <p class="muted" id="slot-skill-source">기본 내장 샘플 불러오는 중…</p>
+    <ul id="slot-skill-list" class="item-list"></ul>
+    <div class="row wrap">
+      <label class="sr-only" for="slot-skill-step">스킬 카드를 적용할 단계</label>
+      <select id="slot-skill-step" aria-label="스킬 카드를 적용할 단계">
+        <option value="1">1단계 · 주제·관찰 근거</option>
+        <option value="2">2단계 · HMW 문제정의</option>
+        <option value="3">3단계 · 아이디어 3개·가중 평가</option>
+        <option value="4">4단계 · 유사 서비스·반론</option>
+        <option value="5">5단계 · 요구사항·수용기준</option>
+        <option value="6">6단계 · 시제품</option>
+        <option value="7">7단계 · 독립 검토</option>
+        <option value="8">8단계 · 결함 수정</option>
+        <option value="9">9단계 · 내보내기</option>
+      </select>
+      <button type="button" id="slot-skill-apply" class="btn">이 단계에 스킬 카드 적용</button>
+      <button type="button" id="slot-skill-default" class="btn ghost">기본 샘플 복원</button>
+      <button type="button" id="slot-skill-import-btn" class="btn ghost">스킬 카드 JSON/MD 가져오기</button>
+      <input type="file" id="slot-skill-file" accept=".json,.md,application/json,text/markdown" hidden aria-label="스킬 카드 번들 JSON 또는 MD 파일 불러오기">
+      <button type="button" id="slot-skill-export-md" class="btn ghost">현재 번들 MD 다운로드</button>
+    </div>
+    <div id="slot-skill-status" class="muted" role="status" aria-live="polite"></div>
+    <pre id="slot-skill-output" class="summary-preview" aria-live="polite">아직 적용한 스킬 카드가 없습니다.</pre>
+    <div id="slot-skill-errors" class="errors" role="alert"></div>
+
+    <h3>외부 도구 MOCK adapter 상태 계약 (0원 · STOP=TRUE 차단 확인)</h3>
+    <p class="muted">도구 4종(Higgsfield · CapCut · Skydive · FFmpeg)의 모의 상태만 다룹니다. 실제 호출·설치 코드는 0줄이며, STOP=TRUE 또는 미승인·유료 경로는 항상 차단됩니다.</p>
+    <div class="row wrap">
+      <span class="badge err" id="slot-adapter-stop-badge">STOP=TRUE (연구소 전역 · 고정)</span>
+      <span class="badge off" id="slot-adapter-approval-badge">미승인</span>
+      <span class="badge" id="slot-adapter-cost-badge">0원 한도 0원</span>
+      <label class="check-line"><input type="checkbox" id="slot-adapter-approved"> 로컬 모의 승인(체크해도 STOP=TRUE면 차단)</label>
+      <button type="button" id="slot-adapter-reset" class="btn ghost small">상태 초기화(미연결)</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">도구</th><th scope="col">모의 상태</th><th scope="col">게이트 확인</th><th scope="col">수동 대체 안내</th></tr></thead>
+        <tbody id="slot-adapter-body"></tbody>
+      </table>
+    </div>
+    <div id="slot-adapter-result" class="card" role="status" aria-live="polite">게이트 확인을 누르면 차단 사유가 표시됩니다.</div>
+  </details>
+</section>
+
 <footer class="app-footer">
   <div class="wrap">
     <p>AI-LAB Offline Studio · STUDIO-MVP-01 · 격리 PoC · 비용 0원 · <code>STOP=TRUE</code> 연구소 전역 상태는 이 앱이 바꾸지 않습니다.</p>
@@ -285,6 +336,7 @@
 <script src="assets/studio_core.js"></script>
 <script src="assets/studio_data.js"></script>
 <script src="assets/synthetic_scenarios.js"></script>
+<script src="assets/studio_integrations.js"></script>
 <script src="assets/studio_app.js"></script>
 </body>
 </html>

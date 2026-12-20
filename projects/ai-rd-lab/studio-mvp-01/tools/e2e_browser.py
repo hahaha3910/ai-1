@@ -406,6 +406,121 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.wait_for_timeout(200)
                 check("p3_approved", "승인됨" in page.inner_text("#s8-approval-info"))
 
+                # ---------- N2. 연동 슬롯 (DRAFT · 오프라인 모의) ----------
+                page.locator("#integration-details summary").click()
+                page.wait_for_timeout(100)
+                check("slot_panel_opens", page.locator("#integration-details").get_attribute("open") is not None)
+                check("slot_skill_cards_6_draft",
+                      page.locator("#slot-skill-list li").count() == 6 and "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-list"),
+                      f"count={page.locator('#slot-skill-list li').count()}")
+                check("slot_skill_source_draft", "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-source"),
+                      page.inner_text("#slot-skill-source")[:120])
+                page.select_option("#slot-skill-step", "5")
+                page.click("#slot-skill-apply")
+                page.wait_for_timeout(150)
+                slot_out = page.inner_text("#slot-skill-output")
+                check("slot_skill_apply_step5",
+                      "[DRAFT (SYNTHETIC)]" in slot_out and "MVP 요구사항/수용테스트" in slot_out and "▶ 프롬프트" in slot_out,
+                      slot_out[:120])
+                check("slot_skill_status_draft",
+                      "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-status") and "운영 승격 불가" in page.inner_text("#slot-skill-status"),
+                      page.inner_text("#slot-skill-status")[:120])
+                with page.expect_download(timeout=10000) as dl_md_info:
+                    page.click("#slot-skill-export-md")
+                dl_md = dl_md_info.value
+                md_path = out_dir / dl_md.suggested_filename
+                dl_md.save_as(str(md_path))
+                md_text = md_path.read_text(encoding="utf-8")
+                check("slot_export_md_download",
+                      md_path.stat().st_size > 500 and "DRAFT (SYNTHETIC)" in md_text and "## [empathy-problem]" in md_text,
+                      dl_md.suggested_filename)
+                check("slot_adapter_4_tools", page.locator("#slot-adapter-body tr").count() == 4,
+                      f"rows={page.locator('#slot-adapter-body tr').count()}")
+                adapter_txt = page.inner_text("#slot-adapter-body")
+                check("slot_adapter_tools_named",
+                      all(n in adapter_txt for n in ("Higgsfield", "CapCut", "Skydive", "FFmpeg")) and "대체" in adapter_txt,
+                      adapter_txt[:160])
+                page.click("#slot-adapter-gate-higgsfield")
+                page.wait_for_timeout(100)
+                gate1 = page.inner_text("#slot-adapter-result")
+                check("slot_adapter_gate_blocked_stop",
+                      "차단" in gate1 and "STOP_ACTIVE" in gate1 and "외부 호출 0건" in gate1 and "수동 대체" in gate1,
+                      gate1[:160])
+                page.select_option("#slot-adapter-state-higgsfield", "SIMULATED")
+                page.check("#slot-adapter-approved")
+                page.wait_for_timeout(100)
+                gate2 = page.inner_text("#slot-adapter-result")
+                check("slot_adapter_simulated_approved_still_stop_blocked",
+                      "차단" in gate2 and "SIMULATED" in gate2 and "STOP_ACTIVE" in gate2
+                      and "로컬 모의 승인" in page.inner_text("#slot-adapter-approval-badge"),
+                      gate2[:160])
+                page.click("#slot-adapter-transition-higgsfield")
+                page.wait_for_timeout(100)
+                trans_txt = page.inner_text("#slot-adapter-result")
+                check("slot_adapter_transition_stop_blocked",
+                      "차단" in trans_txt and "STOP_ACTIVE" in trans_txt and "전이 시도" in trans_txt,
+                      trans_txt[:160])
+                page.click("#slot-adapter-reset")
+                page.wait_for_timeout(100)
+                check("slot_adapter_reset_unconnected", page.input_value("#slot-adapter-state-higgsfield") == "UNCONNECTED")
+                page.uncheck("#slot-adapter-approved")
+                # XSS 번들 가져오기: 문자열은 텍스트로만 표시되고 실행되지 않는다
+                xss_bundle = page.evaluate("() => window.StudioIntegrations.getDefaultSkillBundle()")
+                xss_bundle["cards"][0]["title"] = '<img src=x onerror="window.__slotXss=1">'
+                xss_bundle["cards"][0]["prompt"] = "<script>window.__slotXss=2</" + "script> " + xss_bundle["cards"][0]["prompt"]
+                xss_path = out_dir / "slot-bundle-xss.json"
+                xss_path.write_text(json.dumps(xss_bundle, ensure_ascii=False), encoding="utf-8")
+                page.set_input_files("#slot-skill-file", str(xss_path))
+                page.wait_for_timeout(300)
+                check("slot_import_xss_no_exec", page.evaluate("() => window.__slotXss") is None,
+                      f"window.__slotXss={page.evaluate('() => window.__slotXss')}")
+                check("slot_import_xss_text_literal", "<img src=x" in page.inner_text("#slot-skill-list"),
+                      page.inner_text("#slot-skill-list")[:100])
+                check("slot_import_xss_no_injected_nodes",
+                      page.locator("#slot-skill-list img, #slot-skill-list script, #slot-skill-output script").count() == 0)
+                check("slot_import_xss_status",
+                      "가져옴" in page.inner_text("#slot-skill-status") and "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-status"))
+                page.select_option("#slot-skill-step", "1")
+                page.click("#slot-skill-apply")
+                page.wait_for_timeout(150)
+                xss_out = page.inner_text("#slot-skill-output")
+                check("slot_apply_xss_text_literal",
+                      "<script>" in xss_out and "[DRAFT (SYNTHETIC)]" in xss_out and "<img src=x" in xss_out,
+                      xss_out[:120])
+                check("slot_apply_xss_no_exec", page.evaluate("() => window.__slotXss") is None)
+                # 깨진 JSON 거부 + 기존 번들 유지(fail-closed)
+                bad_slot = out_dir / "slot-bundle-bad.json"
+                bad_slot.write_text("{ this is not json", encoding="utf-8")
+                page.set_input_files("#slot-skill-file", str(bad_slot))
+                page.wait_for_timeout(300)
+                slot_err_txt = page.inner_text("#slot-skill-errors")
+                check("slot_import_malformed_rejected",
+                      "거부" in slot_err_txt and "INVALID_JSON" in slot_err_txt, slot_err_txt[:120])
+                check("slot_import_malformed_keeps_bundle",
+                      page.locator("#slot-skill-list li").count() == 6 and "onerror" in page.inner_text("#slot-skill-list"))
+                # 운영 승격 시도(OPERATIONAL) 거부
+                op_bundle = page.evaluate("() => window.StudioIntegrations.getDefaultSkillBundle()")
+                op_bundle["status"] = "OPERATIONAL"
+                op_path = out_dir / "slot-bundle-operational.json"
+                op_path.write_text(json.dumps(op_bundle, ensure_ascii=False), encoding="utf-8")
+                page.set_input_files("#slot-skill-file", str(op_path))
+                page.wait_for_timeout(300)
+                check("slot_import_operational_rejected",
+                      "OPERATIONAL_PROMOTION_BLOCKED" in page.inner_text("#slot-skill-errors"),
+                      page.inner_text("#slot-skill-errors")[:120])
+                # 내보낸 MD 재가져오기(왕복) + 기본 샘플 복원
+                page.set_input_files("#slot-skill-file", str(md_path))
+                page.wait_for_timeout(300)
+                check("slot_import_md_roundtrip",
+                      "가져옴" in page.inner_text("#slot-skill-status") and page.locator("#slot-skill-list li").count() == 6,
+                      page.inner_text("#slot-skill-status")[:120])
+                page.click("#slot-skill-default")
+                page.wait_for_timeout(100)
+                check("slot_default_restore",
+                      "기본 내장 샘플" in page.inner_text("#slot-skill-source")
+                      and page.locator("#slot-skill-list li").count() == 6
+                      and "onerror" not in page.inner_text("#slot-skill-list"))
+
                 # ---------- O. CSP connect-src 차단 확인 ----------
                 fetch_result = page.evaluate("""async () => {
                   try { await fetch('https://example.com/leak'); return 'ALLOWED'; }

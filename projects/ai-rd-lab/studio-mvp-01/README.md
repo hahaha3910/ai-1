@@ -53,6 +53,7 @@ projects/ai-rd-lab/studio-mvp-01/
 ├── assets/
 │   ├── styles.css
 │   ├── studio_core.js             # 순수 로직: 이스케이프·민감값·가중평가·루프 엔진·검증·문서 생성
+│   ├── studio_integrations.js     # 연동 슬롯 계약: 스킬 카드 6종 검증/적용 · MOCK adapter 상태(순수 오프라인)
 │   ├── studio_app.js              # DOM 배선(모든 사용자 값은 textContent로만 표시)
 │   ├── studio_data.js             # (생성물) QUALITY-02 가상 문제 3종 × 기능 부분집합 64개의 시제품·평가표
 │   └── synthetic_scenarios.js     # 합성 예제 3종의 1~5단계 가이드 입력(가상)
@@ -60,11 +61,12 @@ projects/ai-rd-lab/studio-mvp-01/
 ├── tools/
 │   ├── build_data.py              # QUALITY-02 composer+RubricEvaluator로 studio_data.js 재생성
 │   ├── parity.py                  # Python quality_loop ↔ JS StudioCore 패리티 픽스처(8 시나리오)
-│   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·3문제 검증
-│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 85항목
+│   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·연동 슬롯 계약·3문제 검증
+│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 118항목
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
+│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 45항목 (STUDIO-MVP-03/04 수용 슬롯)
 │   └── parity_fixtures.json       # (생성물) 입력 시나리오 + Python 기준 결과
 ├── tests/test_studio_mvp.py       # stdlib unittest (정적·무결성·패리티·3문제·문서)
 └── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
@@ -120,6 +122,7 @@ projects/ai-rd-lab/studio-mvp-01/
 | STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, 예산 정책 | E2E STOP→승인 거부·내보내기 차단, 예산 주입 `HALTED_BUDGET`, 패리티 |
 | 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`, 길이 제한, 이스케이프 | E2E: 전화번호 입력 시 저장 차단·미저장, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
 | 통제된 데이터만 | 가상 문제 3종·가상 시나리오, 모든 문서에 가상 표시 | 데이터 무결성 192 부분집합 PASS |
+| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · unittest 19건 · E2E 23항목(총 118) PASS |
 
 ## 8. 검증 실행 명령
 
@@ -133,6 +136,9 @@ python3 -m unittest discover -s projects/ai-rd-lab/studio-mvp-01/tests -p "test_
 
 # 3) (선택) 동적 브라우저 E2E — headless Chromium + Playwright
 LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e2e_browser.py --out <out dir>
+
+# 3-1) (선택) 연동 슬롯 계약만 단독 실행 — Deno
+/workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_integrations.js
 
 # 4) 기존 저장소 보안·단위 테스트 (회귀)
 python3 -m unittest tests.test_security -v
@@ -158,3 +164,41 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 - **브라우저 호환성**: Chromium 계열에서만 동적 검증했습니다. Firefox/Safari/모바일 실기기는 미검증입니다.
 - **localStorage 용량**: 대형 시제품을 여러 프로젝트로 누적하면 브라우저 저장 한도(약 5MB)에 걸릴 수 있습니다. 초과 시 저장 실패 배너가 표시되며 JSON 내보내기를 권장합니다.
 - **오프라인 데이터 파일 크기**: `studio_data.js`는 1.7MB(3문제 × 64 부분집합)이며 브라우저에서 로컬 파일로 읽습니다.
+
+## 10. 연동 슬롯 (DRAFT · 오프라인 모의) — 12/21 통합본 선행 수용
+
+`GPT-LAB-1220-STUDIO-MVP-01`의 다음 단계 `STUDIO-MVP-03`(muse-1, 스킬 카드 6종 JSON/MD 수동 인계)과 `STUDIO-MVP-04`(vooy-1, 외부 도구 MOCK adapter 상태 계약)를 미리 받기 위한 슬롯입니다. 9단계 흐름과 별개로 index.html 하단(`</main>` 뒤)의 접이식 패널 **"연동 슬롯 (DRAFT · 오프라인 모의)"** 에서 동작하며, 기존 단계 UI·E2E 흐름과 프로젝트 JSON/localStorage 스키마(`studio-mvp-01/1`)는 바꾸지 않습니다. 슬롯의 선택·모의 상태는 현재 브라우저 세션 메모리에만 있고 JSON 기록에는 포함하지 않습니다. 외부 호출 0건 · 비용 0원 · `STOP=TRUE` 유지.
+
+### 10.1 스킬 카드 6종 스키마/수동 인계 슬롯 (`assets/studio_integrations.js`)
+
+| 카드 id | 제목 | 대상 단계 |
+|---|---|---|
+| `empathy-problem` | 공감/문제 정의 | 1, 2 |
+| `similar-differentiation` | 유사 서비스 선조사·차별화 | 3, 4 |
+| `mvp-requirements` | MVP 요구사항/수용테스트 | 5 |
+| `ui-ux-accessibility` | UI/UX/접근성 | 6 |
+| `qa-debug` | 기능 검증·디버깅 | 7, 8 |
+| `pitch-storyboard` | 발표/스토리보드 | 9 |
+
+- 번들 스키마: `studio-mvp-01-skill-cards/1` — `{ schema, bundleId, title, author, status, syntheticOnly, cards[6] }`, 각 카드 `{ id, title, steps[], prompt, questions[], checklist[], guardrails[], outputFormat }`
+- 공개 API: `validateSkillCardBundle(bundle)`, `parseSkillCardBundleText(text, 'json'|'md')`, `applySkillCardToStep(bundle, stepNo)`, `exportSkillCardBundleMd(bundle)`, `getDefaultSkillBundle()`
+- **DRAFT (SYNTHETIC) 고정**: 기본 내장 샘플과 가져온 번들 모두 항상 `DRAFT (SYNTHETIC)` 라벨로만 적용되며 `operational:false`를 돌려줍니다. `status`가 `OPERATIONAL/APPROVED/PRODUCTION/LIVE/RELEASED`이거나 `operational:true`·`approvedForOps:true`이면 `OPERATIONAL_PROMOTION_BLOCKED`로 거부합니다(운영 승격 방지).
+- 가져오기 검증(fail-closed): 정확히 6장·6종 id 중복/누락 불가·제목/prompt 길이 제한·단계 1~9 정수·민감값(이메일·전화번호·긴 토큰 등) 감지 시 `SENSITIVE_BLOCKED`·60,000자 초과 `BUNDLE_TOO_LARGE`·깨진 JSON `INVALID_JSON`·카드 섹션 없는 MD `INVALID_MARKDOWN`. 거부 시 기존 번들을 유지합니다.
+- UI: 6종 카드 목록(DRAFT 표시) → 단계 선택 → **이 단계에 스킬 카드 적용** → 인계문 미리보기(`textContent`만 사용) → **현재 번들 MD 다운로드** → JSON/MD 파일 가져오기 · **기본 샘플 복원**.
+
+### 10.2 MOCK adapter 상태 계약 슬롯
+
+- 도구 4종: `Higgsfield`, `CapCut`, `Skydive`, `FFmpeg` — 각각 수동 대체 안내(`manualFallback`) 포함. 실제 호출·설치 코드 0줄.
+- 상태 5종(`MOCK_ADAPTER_STATES`): `UNCONNECTED`, `AUTH_REQUIRED`, `ZERO_COST_BLOCKED`, `SIMULATED`, `APPROVAL_REQUIRED`. 연결 완료(CONNECTED) 상태는 계약에 두지 않습니다.
+- `evaluateAdapterGate(toolId, state, context)` — `context = { stop, approved, costKrw, budgetLimitKrw }`. 기본값은 `stop:true`(STOP=TRUE), `approved:false`, 한도 0원. **차단 사유가 하나라도 있으면 `allowed:false`** 이며 `blockedBy`에 모두 나열합니다.
+  - `UNCONNECTED`·`AUTH_REQUIRED`·`ZERO_COST_BLOCKED`·`APPROVAL_REQUIRED` 상태는 언제나 차단
+  - `SIMULATED`도 `stop:true`이면 `STOP_ACTIVE`, 미승인이면 `APPROVAL_REQUIRED`, `costKrw > 0`이면 `ZERO_COST_BLOCKED`, 음수/비정상 비용은 `INVALID_COST`로 차단
+  - `stop:false` + `approved:true` + 비용 0원 한도 0원일 때만 `allowed:true`(`SIMULATED_OK`, `simulated:true`, `externalCalls:0`)
+- `transitionAdapterState(toolId, from, to, context)` — 허용 전이 표는 `UNCONNECTED→AUTH_REQUIRED|ZERO_COST_BLOCKED|APPROVAL_REQUIRED`, `AUTH_REQUIRED→UNCONNECTED|ZERO_COST_BLOCKED`, `ZERO_COST_BLOCKED→UNCONNECTED|APPROVAL_REQUIRED`, `APPROVAL_REQUIRED→SIMULATED|UNCONNECTED`, `SIMULATED→APPROVAL_REQUIRED|UNCONNECTED`. `stop:true`면 모든 전이가 `STOP_ACTIVE`로 차단되고, `SIMULATED` 진입은 `approved:true`·0원일 때만 허용합니다.
+- UI: 도구별 모의 상태 선택 → **게이트 확인**(차단 사유·수동 대체 안내 표시) · **전이 시도(STOP)**(STOP=TRUE로 차단 확인) · 로컬 모의 승인 체크박스(체크해도 STOP=TRUE면 차단) · 상태 초기화. 패널에는 `STOP=TRUE (연구소 전역 · 고정)`·`0원 한도 0원` 배지가 항상 표시됩니다.
+
+### 10.3 검증
+
+- `tools/studio_check.py`에 `integration_contract` 검사 추가: 정적 검사(`innerHTML` 대입·`eval`·통신 API 0, 필수 토큰/패널 존재) + Deno `js_tests/run_integrations.js` 45항목(스킬 25 · adapter 18 · 공통 2).
+- `tests/test_studio_mvp.py`: `IntegrationSlotStaticTests` 4건(오프라인 경계·패널 위치·textContent 배선·정적 검사) + `IntegrationContractJsTests` 3건(Deno, 스킬 카드 검증/적용·MOCK adapter 전이/실패닫힘·0원/외부 0).
+- `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 총 118항목.

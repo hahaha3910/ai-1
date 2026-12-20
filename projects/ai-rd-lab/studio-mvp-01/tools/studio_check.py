@@ -124,6 +124,7 @@ def static_checks() -> dict[str, Any]:
         ASSETS / "styles.css",
         ASSETS / "studio_core.js",
         ASSETS / "studio_app.js",
+        ASSETS / "studio_integrations.js",
         ASSETS / "synthetic_scenarios.js",
         ASSETS / "studio_data.js",
     ]
@@ -243,6 +244,72 @@ def parity_check() -> dict[str, Any]:
         return {"ok": not diffs, "diffs": diffs[:30], "scenarios": len(fixture["scenarios"]), "names": sorted(actual.keys())}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 3-2. 연동 슬롯 계약 (스킬 카드 6종 수동 인계 · MOCK adapter 상태 계약)
+# ---------------------------------------------------------------------------
+def integration_static_checks() -> dict[str, Any]:
+    findings: list[str] = []
+    for name in ("studio_integrations.js", "studio_app.js"):
+        p = ASSETS / name
+        if not p.is_file():
+            findings.append(f"missing: assets/{name}")
+            continue
+        text = p.read_text(encoding="utf-8")
+        for label, pat in (
+            ("innerHTML assignment", re.compile(r"\.innerHTML\s*=")),
+            ("insertAdjacentHTML", re.compile(r"\.insertAdjacentHTML\s*\(")),
+            ("document.write", re.compile(r"document\.write\s*\(")),
+            ("eval", re.compile(r"(?<![A-Za-z0-9_])eval\s*\(")),
+            ("new Function", re.compile(r"new\s+Function\s*\(")),
+        ):
+            if pat.search(text):
+                findings.append(f"{name}: forbidden {label}")
+    mod = ASSETS / "studio_integrations.js"
+    mod_text = mod.read_text(encoding="utf-8") if mod.is_file() else ""
+    required_tokens = [
+        "DRAFT (SYNTHETIC)", "validateSkillCardBundle", "applySkillCardToStep",
+        "MOCK_ADAPTER_STATES", "evaluateAdapterGate",
+        "UNCONNECTED", "AUTH_REQUIRED", "ZERO_COST_BLOCKED", "SIMULATED", "APPROVAL_REQUIRED",
+        "Higgsfield", "CapCut", "Skydive", "FFmpeg",
+    ]
+    for token in required_tokens:
+        if token not in mod_text:
+            findings.append(f"studio_integrations.js: missing token {token}")
+    html = (PROJECT_ROOT / "index.html").read_text(encoding="utf-8")
+    for token in ('id="integration-slot"', 'id="slot-skill-file"', 'src="assets/studio_integrations.js"'):
+        if token not in html:
+            findings.append(f"index.html: missing {token}")
+    return {"ok": not findings, "findings": findings[:30]}
+
+
+def integration_contract_check() -> dict[str, Any]:
+    static = integration_static_checks()
+    deno = find_deno()
+    if not deno:
+        return {"ok": False, "static": static, "blocked": "deno not found", "passed": 0, "failed": 0, "checks": []}
+    script = PROJECT_ROOT / "js_tests" / "run_integrations.js"
+    proc = subprocess.run([deno, "run", "--no-remote", "--allow-read", str(script)],
+                          capture_output=True, text=True, timeout=120, env={**os.environ, "NO_COLOR": "1"})
+    if not proc.stdout.strip():
+        return {"ok": False, "static": static, "error": proc.stderr[-800:], "passed": 0, "failed": 0, "checks": []}
+    try:
+        summary = json.loads(proc.stdout)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "static": static, "error": f"JSON parse 실패: {exc}", "passed": 0, "failed": 0, "checks": []}
+    failed_checks = [c for c in summary.get("checks", []) if not c.get("ok")]
+    return {
+        "ok": bool(summary.get("ok")) and static["ok"],
+        "static": static,
+        "schema": summary.get("schema"),
+        "syntheticOnly": summary.get("syntheticOnly"),
+        "passed": summary.get("passed", 0),
+        "failed": summary.get("failed", 0),
+        "groups": summary.get("groups", {}),
+        "failed_checks": failed_checks[:10],
+        "checks": summary.get("checks", []),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +478,9 @@ def run_all(out_dir: Path) -> dict[str, Any]:
     parity = parity_check()
     result["loop_parity"] = parity
 
+    integ = integration_contract_check()
+    result["integration_contract"] = integ
+
     three_dir = out_dir / "three_problems"
     if three_dir.exists():
         shutil.rmtree(three_dir)
@@ -431,7 +501,7 @@ def run_all(out_dir: Path) -> dict[str, Any]:
         (out_dir / "synthetic_js_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     checks = [result["static_offline"]["ok"], result["data_integrity"]["ok"], result["loop_parity"]["ok"],
-              bool(result["synthetic_js_run"]["ok"])]
+              result["integration_contract"]["ok"], bool(result["synthetic_js_run"]["ok"])]
     if "outputs_verification" in result:
         checks.append(result["outputs_verification"]["ok"])
         checks.append(result["python_vs_js"]["ok"])
@@ -443,6 +513,8 @@ def run_all(out_dir: Path) -> dict[str, Any]:
         f"- 정적 오프라인 경계: {'PASS' if result['static_offline']['ok'] else 'FAIL'} (외부 URL/통신 API 0, CSP {'OK' if result['static_offline']['csp_ok'] else 'NG'})",
         f"- 합성 데이터 무결성: {'PASS' if result['data_integrity']['ok'] else 'FAIL'} ({result['data_integrity']['checked_subsets']} subsets)",
         f"- 루프 패리티(Python quality_loop ↔ JS StudioCore): {'PASS' if result['loop_parity']['ok'] else 'FAIL'} ({result['loop_parity'].get('scenarios')} 시나리오)",
+        f"- 연동 슬롯 계약(스킬 카드 6종·MOCK adapter): {'PASS' if result['integration_contract']['ok'] else 'FAIL'} "
+        f"({result['integration_contract'].get('passed')}항목 통과·실패 {result['integration_contract'].get('failed')}, 외부 호출 0·STOP 차단)",
         f"- 합성 3종 JS 완주/회귀: {'PASS' if result['synthetic_js_run']['ok'] else 'FAIL'}" + (f" ({result['synthetic_js_run'].get('blocked')})" if result['synthetic_js_run'].get('blocked') else ''),
     ]
     if "outputs_verification" in result:

@@ -36,7 +36,13 @@ class StaticOfflineBoundaryTests(unittest.TestCase):
         res = studio_check.static_checks()
         self.assertEqual(
             res["script_refs"],
-            ["assets/studio_core.js", "assets/studio_data.js", "assets/synthetic_scenarios.js", "assets/studio_app.js"],
+            [
+                "assets/studio_core.js",
+                "assets/studio_data.js",
+                "assets/synthetic_scenarios.js",
+                "assets/studio_integrations.js",
+                "assets/studio_app.js",
+            ],
         )
 
     def test_hidden_file_input_has_aria_label(self):
@@ -137,6 +143,101 @@ class JsEngineParityTests(unittest.TestCase):
                     self.assertIs(doc.get("syntheticOnly"), True, fname)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class IntegrationSlotStaticTests(unittest.TestCase):
+    """연동 슬롯(스킬 카드 6종 · MOCK adapter) 정적 오프라인/XSS 경계."""
+
+    def test_integration_module_is_offline_and_has_contract_exports(self):
+        mod = (PROJECT_ROOT / "assets" / "studio_integrations.js").read_text(encoding="utf-8")
+        self.assertIn("global.StudioIntegrations = api", mod)
+        for forbidden in (
+            "http://", "https://", "fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon",
+            "Deno.Command", "child_process", "require(", "import ",
+        ):
+            self.assertNotIn(forbidden, mod)
+        for label, pat in (
+            ("innerHTML", r"\.innerHTML\s*="),
+            ("insertAdjacentHTML", r"\.insertAdjacentHTML\s*\("),
+            ("document.write", r"document\.write\s*\("),
+            ("eval", r"(?<![A-Za-z0-9_])eval\s*\("),
+            ("new Function", r"new\s+Function\s*\("),
+        ):
+            self.assertIsNone(re.search(pat, mod), label)
+        for token in (
+            "DRAFT (SYNTHETIC)", "validateSkillCardBundle", "applySkillCardToStep",
+            "MOCK_ADAPTER_STATES", "evaluateAdapterGate",
+            "UNCONNECTED", "AUTH_REQUIRED", "ZERO_COST_BLOCKED", "SIMULATED", "APPROVAL_REQUIRED",
+            "Higgsfield", "CapCut", "Skydive", "FFmpeg",
+        ):
+            self.assertIn(token, mod, token)
+        self.assertNotIn("CONNECTED\"", mod, "계약에 연결 완료 상태를 두지 않는다(항상 모의)")
+
+    def test_integration_panel_in_index_is_outside_step_panels(self):
+        html = (PROJECT_ROOT / "index.html").read_text(encoding="utf-8")
+        main_end = html.index("</main>")
+        slot_pos = html.index('id="integration-slot"')
+        self.assertGreater(slot_pos, main_end)
+        self.assertIn('id="slot-skill-file"', html)
+        self.assertIn('aria-label="스킬 카드 번들 JSON 또는 MD 파일 불러오기"', html)
+        self.assertIn('src="assets/studio_integrations.js"', html)
+        self.assertLess(html.index("assets/studio_integrations.js"), html.index("assets/studio_app.js"))
+        self.assertIn("연동 슬롯 (DRAFT · 오프라인 모의)", html)
+
+    def test_studio_app_slot_wiring_uses_dom_text_only(self):
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        for token in ("window.StudioIntegrations", "initSlot", "applySlotSkillCard", "importSlotSkillFile", "runSlotGate"):
+            self.assertIn(token, app)
+        self.assertIsNone(re.search(r"\.innerHTML\s*=", app))
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_])eval\s*\(", app))
+
+    def test_integration_static_checks_pass(self):
+        res = studio_check.integration_static_checks()
+        self.assertTrue(res["ok"], res["findings"])
+
+
+@unittest.skipUnless(studio_check.find_deno(), "deno 없음 — JS 연동 슬롯 계약 테스트 BLOCKED(skip)")
+class IntegrationContractJsTests(unittest.TestCase):
+    """스킬 카드 검증·적용, MOCK adapter 상태 전이/실패닫힘, XSS/민감값 경계 (Deno 실행)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.res = studio_check.integration_contract_check()
+
+    def test_skill_card_bundle_validation_and_apply(self):
+        self.assertTrue(self.res["ok"], self.res.get("failed_checks") or self.res.get("error"))
+        self.assertEqual(self.res["failed"], 0)
+        self.assertGreaterEqual(self.res["groups"]["skill"]["passed"], 20)
+        self.assertEqual(self.res["groups"]["skill"]["failed"], 0)
+        names = {c["name"]: c for c in self.res["checks"]}
+        for required in (
+            "skill_default_bundle_valid", "skill_kinds_exact_six", "skill_steps_cover_1_to_9",
+            "skill_validate_rejects_operational_promotion", "skill_apply_xss_text_literal",
+            "skill_validate_rejects_sensitive_value", "skill_parse_md_roundtrip",
+            "skill_parse_rejects_malformed_json", "skill_parse_rejects_oversized",
+        ):
+            self.assertIn(required, names)
+            self.assertTrue(names[required]["ok"], names[required])
+
+    def test_mock_adapter_state_transition_and_fail_closed(self):
+        self.assertEqual(self.res["groups"]["adapter"]["failed"], 0)
+        self.assertGreaterEqual(self.res["groups"]["adapter"]["passed"], 15)
+        names = {c["name"]: c for c in self.res["checks"]}
+        for required in (
+            "adapter_states_exact_five", "adapter_tools_exact_four", "adapter_registry_default_stop",
+            "adapter_gate_default_context_blocks_all", "adapter_gate_stop_blocks_simulated_even_approved",
+            "adapter_gate_unapproved_simulated_blocked", "adapter_gate_simulated_allowed_only_full_guard",
+            "adapter_gate_cost_blocks_zero_budget", "adapter_transition_stop_blocks_all",
+            "adapter_transition_valid_path_with_approval", "adapter_transition_illegal_blocked",
+        ):
+            self.assertIn(required, names)
+            self.assertTrue(names[required]["ok"], names[required])
+
+    def test_contract_summary_zero_cost_zero_external(self):
+        names = {c["name"]: c for c in self.res["checks"]}
+        self.assertTrue(names["contract_summary_zero_cost_stop"]["ok"])
+        self.assertTrue(names["contract_api_exports"]["ok"])
+        self.assertIs(self.res.get("syntheticOnly"), True)
 
 
 class HandoffAndDocsTests(unittest.TestCase):
