@@ -38,6 +38,7 @@ from lab.pc_assist.observer_poc import (
     ObservationSession,
     SyntheticUIElement,
     SyntheticWindowSnapshot,
+    mask_sensitive_text,
 )
 from lab.pc_assist.synthetic_adapter import ScriptedDesktopAdapter, SyntheticWindowEvent
 
@@ -204,6 +205,9 @@ class CollectorTestBase(unittest.TestCase):
     def _collector(self, adapter, *, session=None, policy=None, sink=None, gate=None, lock_checker=None):
         if session is None:
             session = self._session()
+        if policy is None:
+            # Explicit allowlist: an empty allowlist is fail-closed (PROCESS_NOT_ALLOWED).
+            policy = CollectorPolicy(allowed_processes=("notepad.exe",))
         return ScreenObservationCollector(
             session,
             adapter,
@@ -501,7 +505,7 @@ class CollectorDeliveryTests(CollectorTestBase):
         ]
         adapter = ScriptedDesktopAdapter(frames)
         sink = CaptureSink()
-        policy = CollectorPolicy(debounce_sec=0, max_deliveries_per_session=5)
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=0, max_deliveries_per_session=5)
         collector = self._collector(adapter, session=self._session(ttl_sec=60), policy=policy, sink=sink)
         results = self._run(collector, adapter, [1005.0, 1059.0, 1060.0])
         self.assertEqual(results[0]["status"], "BASELINE")
@@ -556,7 +560,7 @@ class CollectorDeliveryTests(CollectorTestBase):
         frames = [base, event_a, event_a, event_a, event_b, event_b]
         adapter = ScriptedDesktopAdapter(frames)
         sink = CaptureSink()
-        policy = CollectorPolicy(debounce_sec=2.0, max_deliveries_per_session=5)
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=2.0, max_deliveries_per_session=5)
         collector = self._collector(adapter, policy=policy, sink=sink)
         results = self._run(collector, adapter, [1000.0, 1001.0, 1001.5, 1002.0, 1002.2, 1002.3])
 
@@ -577,7 +581,7 @@ class CollectorDeliveryTests(CollectorTestBase):
         )
         adapter = ScriptedDesktopAdapter([base, event_a, event_a])
         sink = CaptureSink()
-        policy = CollectorPolicy(debounce_sec=2.0, max_deliveries_per_session=5)
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=2.0, max_deliveries_per_session=5)
         collector = self._collector(adapter, policy=policy, sink=sink)
         results = self._run(collector, adapter, [1000.0, 1001.0, 1003.5])
         self.assertEqual([r["status"] for r in results], ["BASELINE", "DELIVERED", "DELIVERED"])
@@ -585,7 +589,7 @@ class CollectorDeliveryTests(CollectorTestBase):
 
         adapter2 = ScriptedDesktopAdapter([base, event_a, event_a])
         sink2 = CaptureSink()
-        policy2 = CollectorPolicy(debounce_sec=0, max_deliveries_per_session=5)
+        policy2 = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=0, max_deliveries_per_session=5)
         collector2 = self._collector(adapter2, policy=policy2, sink=sink2)
         results2 = self._run(collector2, adapter2, [1000.0, 1001.0, 1001.1])
         self.assertEqual([r["status"] for r in results2], ["BASELINE", "DELIVERED", "DELIVERED"])
@@ -600,7 +604,7 @@ class CollectorDeliveryTests(CollectorTestBase):
         )
         adapter = ScriptedDesktopAdapter([base, event_a, event_a])
         sink = CaptureSink()
-        policy = CollectorPolicy(debounce_sec=2.0, max_deliveries_per_session=5)
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=2.0, max_deliveries_per_session=5)
         collector = self._collector(adapter, policy=policy, sink=sink)
         results = self._run(collector, adapter, [1000.0, 1001.0, 1000.5])
         self.assertEqual(results[1]["status"], "DELIVERED")
@@ -968,7 +972,7 @@ class CollectorBlockingTests(CollectorTestBase):
         )
         adapter5 = ScriptedDesktopAdapter([base, changed])
         sink5 = CaptureSink()
-        policy = CollectorPolicy(require_live_lock_checker=False)
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), require_live_lock_checker=False)
         collector5 = self._collector(
             adapter5,
             session=self._session(lock_checker=None),
@@ -1013,7 +1017,7 @@ class CollectorBlockingTests(CollectorTestBase):
         adapter = ScriptedDesktopAdapter([self._event(elements=many_elements)])
         collector = self._collector(
             adapter,
-            policy=CollectorPolicy(max_elements=1),
+            policy=CollectorPolicy(allowed_processes=("notepad.exe",), max_elements=1),
             sink=CaptureSink(),
         )
         result = collector.collect_once(now_ts=1001.0)
@@ -1023,7 +1027,7 @@ class CollectorBlockingTests(CollectorTestBase):
         adapter2 = ScriptedDesktopAdapter([self._event(ocr_lines=("첫 줄", "둘째 줄"))])
         collector2 = self._collector(
             adapter2,
-            policy=CollectorPolicy(max_ocr_lines=1),
+            policy=CollectorPolicy(allowed_processes=("notepad.exe",), max_ocr_lines=1),
             sink=CaptureSink(),
         )
         result2 = collector2.collect_once(now_ts=1001.0)
@@ -1259,6 +1263,7 @@ class CollectorHelperTests(CollectorTestBase):
 
         policy = CollectorPolicy(allowed_processes=["C:\\Windows\\NOTEPAD.EXE", "notepad.exe"])
         self.assertEqual(policy.allowed_processes, frozenset({"notepad.exe"}))
+        self.assertEqual(CollectorPolicy().allowed_processes, frozenset())
 
     def test_collector_constructor_validation(self):
         adapter = ScriptedDesktopAdapter([self._event()])
@@ -1331,6 +1336,109 @@ class CollectorHelperTests(CollectorTestBase):
         self.assertIsInstance(session, ObservationSession)
         self.assertEqual(session.session_id, "sess-config")
         self.assertIs(session.stop_active, True)
+
+
+class CollectorHardeningRegressionTests(CollectorTestBase):
+    """PKL3-RP-057 P2 regressions: F-01 percent-encoded masking, F-02 empty allowlist."""
+
+    @staticmethod
+    def _pct_all(text: str) -> str:
+        return "".join("%%%02X" % byte for byte in text.encode("utf-8"))
+
+    def _pct_times(self, text: str, layers: int) -> str:
+        encoded = text
+        for _ in range(layers):
+            encoded = self._pct_all(encoded)
+        return encoded
+
+    def test_empty_allowed_processes_always_process_not_allowed(self):
+        for policy in (
+            CollectorPolicy(),
+            CollectorPolicy(allowed_processes=()),
+            CollectorPolicy(allowed_processes=frozenset()),
+            CollectorPolicy(allowed_processes=[]),
+        ):
+            self.assertEqual(policy.allowed_processes, frozenset())
+            for process_name in ("notepad.exe", "chrome.exe"):
+                adapter = ScriptedDesktopAdapter([self._event(process_name=process_name)])
+                sink = CaptureSink()
+                collector = self._collector(adapter, policy=policy, sink=sink)
+                result = collector.collect_once(now_ts=1001.0)
+                self.assertEqual(
+                    (result["status"], result["reason"]), ("BLOCKED", "PROCESS_NOT_ALLOWED")
+                )
+                self.assertIs(collector.session.revoked, True)
+                self.assertEqual(collector.session.revocation_reason, "PROCESS_NOT_ALLOWED")
+                self.assertEqual(adapter.capture_calls, 0)
+                self.assertEqual(sink.calls, 0)
+                again = collector.collect_once(now_ts=1002.0)
+                self.assertEqual(again["status"], "BLOCKED")
+                self.assertIs(again.get("halted"), True)
+
+    def test_percent_encoded_pii_masked_for_1_to_3_layers(self):
+        secrets = (
+            (SAMPLE_PHONE, SAMPLE_PHONE[:8], "[REDACTED:PHONE]"),
+            (SAMPLE_EMAIL, "tester", "[REDACTED:EMAIL]"),
+            (SAMPLE_RRN, SAMPLE_RRN[:6], "[REDACTED:RRN]"),
+        )
+        for secret, token, marker in secrets:
+            for layers in (1, 2, 3):
+                encoded = self._pct_times(secret, layers)
+                masked = sanitize_observation_text("값 " + encoded + " 끝")
+                self.assertNotIn(token, masked)
+                self.assertNotIn(encoded, masked)
+                self.assertIn(marker, masked)
+                # observer_poc.mask_sensitive_text is rebound in memory when collector imports.
+                self.assertNotIn(token, mask_sensitive_text("값 " + encoded + " 끝"))
+
+    def test_percent_encoded_pii_removed_from_delivered_payload(self):
+        encoded_phone = self._pct_times(SAMPLE_PHONE, 2)
+        encoded_email = self._pct_times(SAMPLE_EMAIL, 3)
+        encoded_rrn = self._pct_times(SAMPLE_RRN, 1)
+        base = self._event(pixel_hash="pixel-0")
+        changed = self._event(
+            elements=(
+                SyntheticUIElement("e1", "내용", "Edit", "메일 " + encoded_email),
+                SyntheticUIElement("e2", "메모", "Edit", "주민 " + encoded_rrn),
+            ),
+            ocr_lines=("코드 " + encoded_phone,),
+            pixel_hash="pixel-1",
+        )
+        adapter = ScriptedDesktopAdapter([base, changed])
+        sink = CaptureSink()
+        collector = self._collector(adapter, sink=sink)
+        results = self._run(collector, adapter, [1000.0, 1005.0])
+        self.assertEqual(results[1]["status"], "DELIVERED")
+        blob = sink.payloads[0].decode("utf-8", errors="replace")
+        one_layer_phone = self._pct_times(SAMPLE_PHONE, 1)
+        for forbidden in (
+            encoded_phone,
+            encoded_email,
+            encoded_rrn,
+            one_layer_phone,
+            "010-1234",
+            "tester",
+            "900101",
+        ):
+            self.assertNotIn(forbidden, blob)
+        self.assertIn("[REDACTED:PHONE]", blob)
+        self.assertIn("[REDACTED:EMAIL]", blob)
+        self.assertIn("[REDACTED:RRN]", blob)
+
+    def test_percent_decoding_is_bounded_and_preserves_benign_text(self):
+        benign = "진행률 100%25 완료"
+        self.assertEqual(sanitize_observation_text(benign), benign)
+        deep = self._pct_times(SAMPLE_PHONE, 8)
+        masked_deep = sanitize_observation_text("값 " + deep + " 끝")
+        self.assertNotIn("010", masked_deep)
+        self.assertNotIn("5678", masked_deep)
+        self.assertIsInstance(sanitize_observation_text("%25" * 4000), str)
+        self.assertIsInstance(sanitize_observation_text("가" * 50000, max_chars=300), str)
+        self.assertEqual(sanitize_observation_text("100% ZZ %2"), "100% ZZ %2")
+        fullwidth_percent = self._pct_times(SAMPLE_PHONE, 1).replace("%", "\uff05")
+        masked_fullwidth = sanitize_observation_text("값 " + fullwidth_percent + " 끝")
+        self.assertNotIn("010", masked_fullwidth)
+        self.assertIn("[REDACTED:PHONE]", masked_fullwidth)
 
 
 if __name__ == "__main__":

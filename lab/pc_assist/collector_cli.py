@@ -255,6 +255,8 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
             "max_ocr_lines": DEFAULT_MAX_OCR_LINES,
             "require_live_lock_checker": policy.require_live_lock_checker,
             "allow_live_adapter": policy.allow_live_adapter,
+            "allowed_processes": sorted(policy.allowed_processes),
+            "allowed_processes_empty_fail_closed": True,
             "default_ttl_sec": 300,
             "blocked_window_keywords_count": len(BLOCKED_WINDOW_KEYWORDS),
         },
@@ -371,7 +373,9 @@ def _run_scenario(work_dir: str, now_base: float) -> dict[str, Any]:
     collector1 = ScreenObservationCollector(
         session1,
         adapter1,
-        policy=CollectorPolicy(debounce_sec=DEFAULT_DEBOUNCE_SEC),
+        policy=CollectorPolicy(
+            allowed_processes=(DRY_RUN_PROCESS_NAME,), debounce_sec=DEFAULT_DEBOUNCE_SEC
+        ),
         sink=sink1,
         lock_checker=lambda: False,
     )
@@ -419,7 +423,12 @@ def _run_scenario(work_dir: str, now_base: float) -> dict[str, Any]:
         created_at=now_base,
         work_dir=work_dir,
     )
-    collector2 = ScreenObservationCollector(session2, adapter2, lock_checker=lambda: False)
+    collector2 = ScreenObservationCollector(
+        session2,
+        adapter2,
+        policy=CollectorPolicy(allowed_processes=(SENSITIVE_PROCESS_NAME,)),
+        lock_checker=lambda: False,
+    )
     r2 = collector2.collect_once(now_ts=now_base)
     note_status(r2)
     if session2.revoked:
@@ -462,7 +471,9 @@ def _run_scenario(work_dir: str, now_base: float) -> dict[str, Any]:
     collector3 = ScreenObservationCollector(
         session3,
         adapter3,
-        policy=CollectorPolicy(debounce_sec=DEFAULT_DEBOUNCE_SEC),
+        policy=CollectorPolicy(
+            allowed_processes=(DRY_RUN_PROCESS_NAME,), debounce_sec=DEFAULT_DEBOUNCE_SEC
+        ),
         lock_checker=lambda: False,
     )
     r3a = collector3.collect_once(now_ts=now_base)

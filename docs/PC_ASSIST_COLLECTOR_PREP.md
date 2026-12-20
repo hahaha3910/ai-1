@@ -15,7 +15,7 @@
 | `lab/pc_assist/collector.py` | 순수 Python 핵심 로직: `CollectorPolicy`, `CollectorRunConfig`(재시작 `after_restart` 항상 STOP=TRUE·동의 없음), `ScreenObservationCollector`, `masked_event_fingerprint`, `sanitize_observation_text`, `is_sensitive_descriptor`, `DiscardingLocalSink`. |
 | `lab/pc_assist/collector_cli.py` | 진단 CLI: `--status --json`(어댑터 가용성·STOP 기본 잠금·환경/의존성·원문 비보관 정책), `--dry-run-synthetic --json`(내장 합성 시나리오 통계). 실캡처 인자 조합은 `STOP_ACTIVE`로 거부. |
 | `lab/pc_assist/command_center_bridge.py` | `COMMAND_CENTER` 전달 포맷터(순수 함수): `build_command_center_event`, `validate_command_center_event`, `serialize_command_center_event`, `serialize_command_center_ndjson`, `mask_window_label`, `contains_sensitive_pattern`, `CommandCenterGuardError`. |
-| `tests/test_pc_assist_collector.py` | 단위·통합 테스트 45건. 전부 합성 입력·임시 폴더만 사용. |
+| `tests/test_pc_assist_collector.py` | 단위·통합 테스트 49건. 전부 합성 입력·임시 폴더만 사용. |
 | `tests/test_pc_assist_collector_cli.py` | CLI·포맷터 테스트 30건(서브프로세스 CLI 실행, STOP 강제, 관제 포맷터 원문 비유출, 민감값 차단, 정적 API 가드). |
 
 기존 `lab/pc_assist/observer_poc.py`(`main@0bddb7a`, sha256 `051d29a8…`)는 **수정하지 않았다**. 수집기는 `observer_poc`의 `ObservationSession`, `EgressGate`, `observe_and_prepare_egress`, `deliver_egress_payload`, 마스킹·민감 창 목록만 재사용한다.
@@ -73,7 +73,7 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
   - `stop`: `stop_active: true`, `default_locked: true`, `release_supported: false`, `host_stop_signal_active`(`PC_ASSIST_STOP` 환경변수·`<work_dir>/STOP` 파일 신호), `stop_file_present`, `work_dir`, `policy: "STOP_DEFAULT_LOCKED_NO_RELEASE_PATH"`.
   - `adapter`: `name: "windows-uia-ocr-stub"`, `is_live: false`, `availability: {status: "STOP_ACTIVE", reason: "STOP_ACTIVE"}`, `probe_if_stop_released`(STOP 해제 가정 시 의존성 탐침만 — `importlib.util.find_spec`, import·캡처 0), `live_capture_enabled: false`, `os_capture_calls: 0`.
   - `environment`: `platform`, `is_windows`, `python_version`, `dependencies`(`pywinauto`·`uiautomation`·`winocr` 존재 여부 bool, import 없음), `all_dependencies_present`.
-  - `policy`: `raw_text_retained: false`, `raw_text_policy: "NO_RAW_TEXT_RETENTION"`, `image_bytes_policy: "ZERO_BYTE_NO_IMAGE"`, `external_send: false`, `network: false`, `cost_krw: 0`, `max_deliveries_per_session: 1`, `debounce_sec: 2.0`, `require_live_lock_checker: true`, `allow_live_adapter: false`, `default_ttl_sec: 300`.
+  - `policy`: `raw_text_retained: false`, `raw_text_policy: "NO_RAW_TEXT_RETENTION"`, `image_bytes_policy: "ZERO_BYTE_NO_IMAGE"`, `external_send: false`, `network: false`, `cost_krw: 0`, `max_deliveries_per_session: 1`, `debounce_sec: 2.0`, `require_live_lock_checker: true`, `allow_live_adapter: false`, `allowed_processes: []`, `allowed_processes_empty_fail_closed: true`, `default_ttl_sec: 300`.
   - `guards`: `live_capture_paths`·`os_capture_calls`·`network_calls`·`external_sends`·`file_writes` 모두 `0`.
 - **`--dry-run-synthetic --json`** — 내장 `ScriptedDesktopAdapter` 시나리오를 실행하고 요약 통계 출력:
   - 단계 순서: `normal_capture`(기준선 → 1건 전달, 합성 전화번호 마스킹) → `sensitive_window_blocked`(`비밀번호관리자` 창 `SENSITIVE_WINDOW_BLOCKED`·세션 철회) → `debounce`(2초 내 동일 지문 `DEBOUNCED`/`DUPLICATE_EVENT`) → `stop_blocked`(`CollectorRunConfig.fresh_locked` → `STOP_ACTIVE`, 창 열거·캡처 호출 0) → `restart_fail_closed`(`after_restart()`가 STOP=TRUE·동의 없음 → `STOP_ACTIVE`, 창 열거·캡처 호출 0).
@@ -118,13 +118,13 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 | --- | --- |
 | `STOP=TRUE` fail-closed | `ObservationSession.stop_active` 기본 `True`, `CollectorRunConfig` 기본 `True`, `WindowsUiaOcrAdapter(stop_active=True)` 기본, 수집 전/캡처 후/게이트/전달 재확인 |
 | 민감 창·다른 창 차단 | `is_sensitive_descriptor` + `observer_poc` 목록, `list_windows`에서 바인딩 창 1개만 처리·캡처 |
-| 원문/비밀 마스킹 | `observer_poc.mask_sensitive_text`/`sanitize_element_value` 재사용 + `sanitize_observation_text`, 지문도 마스킹 후 계산 |
+| 원문/비밀 마스킹 | `observer_poc.mask_sensitive_text`/`sanitize_element_value` 재사용 + `sanitize_observation_text`, 최대 4겹 bounded 퍼센트 디코딩 후 마스킹(`PKL3-RP-057` F-01), 지문도 마스킹 후 계산 |
 | 중복 전달 방지 | 마스킹 지문 디바운스 + 세션당 `max_deliveries_per_session=1` + `egress_seal` 1회 소비 |
 | 철회·잠금·TTL | 관찰 시 TTL 300초·`now >= created+ttl` 경계 차단, 게이트/전달 재확인, 블록 시 세션 즉시 `revoke()` |
 | 재시작 fail-closed | `CollectorRunConfig.after_restart()`가 항상 `stop_active=True`·`consent_granted=False`·`indicator_visible=False` 반환. 블록된 세션은 새 수집기에서도 재사용 불가 |
 | 원본 비보관·임시 정리 | 합성 이벤트·수집기 모듈에 파일 쓰기·네트워크·OS 캡처 API 0(정적 테스트), 이미지 바이트 필드 없음 |
 | 실시간 잠금 필수(C-04/C-10) | `lock_checker` 미제공 시 `LOCK_CHECKER_REQUIRED` |
-| 프로세스 허용목록(C-05) | `CollectorPolicy.allowed_processes`(대소문자·경로 정규화) |
+| 프로세스 허용목록(C-05) | `CollectorPolicy.allowed_processes`(대소문자·경로 정규화). 빈 허용목록은 fail-closed(`PROCESS_NOT_ALLOWED` + 즉시 `revoke`, `PKL3-RP-057` F-02) |
 | 창 종료 감지(C-06) | `exists is not True`·목록 부재·캡처 `WINDOW_NOT_FOUND` → `WINDOW_CLOSED`, 즉시 `revoke` |
 | 사각형 전체 화면 캡처 금지(C-02) | 어댑터는 대상 창 스냅샷만 반환하도록 설계. 실제 Win 캡처 코드는 이 단계에 없음 |
 | 진단 CLI·관제 로그 비유출 | CLI `--status`/`--dry-run-synthetic`의 모든 인자 조합에서 실캡처 0·`STOP_ACTIVE` 유지. 관제 이벤트는 닫힌 키 허용목록·ASCII 전용·불투명 라벨·동적 `forbidden_tokens` 가드로 원문/비밀/PII 1바이트도 미포함 |
@@ -145,8 +145,8 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 ```bash
 cd <repo>
 python3 -m unittest tests.test_pc_assist_collector_cli -v   # 30 tests OK
-python3 -m unittest tests.test_pc_assist_collector -v       # 45 tests OK
-python3 -m unittest discover -s tests -p "test_*.py"       # 전체 720 tests OK
+python3 -m unittest tests.test_pc_assist_collector -v       # 49 tests OK
+python3 -m unittest discover -s tests -p "test_*.py"       # 전체 724 tests OK
 python3 -m unittest tests.test_security -v                 # 2 tests OK (비밀 스캔 0)
 python3 -m lab.pc_assist.collector_cli --status --json
 python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json

@@ -131,7 +131,11 @@ class CliTestBase(unittest.TestCase):
         )
         sink = DiscardingLocalSink()
         collector = ScreenObservationCollector(
-            session, adapter, policy=CollectorPolicy(debounce_sec=2.0), sink=sink, lock_checker=lambda: False
+            session,
+            adapter,
+            policy=CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=2.0),
+            sink=sink,
+            lock_checker=lambda: False,
         )
         first = collector.collect_once(now_ts=1000.0)
         adapter.advance()
@@ -180,6 +184,8 @@ class CollectorCliStatusTests(CliTestBase):
         self.assertEqual(policy["max_deliveries_per_session"], 1)
         self.assertIs(policy["allow_live_adapter"], False)
         self.assertIs(policy["require_live_lock_checker"], True)
+        self.assertEqual(policy["allowed_processes"], [])
+        self.assertIs(policy["allowed_processes_empty_fail_closed"], True)
 
         self.assertEqual(
             payload["guards"],

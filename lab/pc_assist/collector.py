@@ -32,6 +32,7 @@ from lab.pc_assist.collector_adapters import (
     STATUS_WINDOW_NOT_FOUND,
     WindowDescriptor,
 )
+from lab.pc_assist import observer_poc as _observer_poc
 from lab.pc_assist.observer_poc import (
     BLOCKED_WINDOW_KEYWORDS,
     EgressGate,
@@ -58,11 +59,117 @@ def _normalize_process_name(name: str) -> str:
     return base.strip().lower()
 
 
+_MAX_PERCENT_DECODE_LAYERS = 4
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+# Keep a handle on the original observer_poc.mask_sensitive_text (stored on the module so
+# a reload of collector still resolves the untouched function, never the wrapper itself).
+_RAW_MASK_SENSITIVE_TEXT = getattr(_observer_poc, "_collector_raw_mask_sensitive_text", None)
+if not callable(_RAW_MASK_SENSITIVE_TEXT):
+    _RAW_MASK_SENSITIVE_TEXT = mask_sensitive_text
+    _observer_poc._collector_raw_mask_sensitive_text = _RAW_MASK_SENSITIVE_TEXT
+
+
+def _percent_decode_once(text: str) -> str:
+    """Decode one UTF-8 percent-encoding layer (equivalent to urllib.parse.unquote).
+
+    ``urllib`` import is forbidden in this module by the static no-URL/no-network guard
+    (R-I-03 / test_module_source_has_no_os_network_or_file_apis), so the same UTF-8
+    percent decoding is implemented with a byte buffer and ``errors="replace"``.
+    Invalid or truncated escapes are left as-is and never raise.
+    """
+    if not isinstance(text, str) or "%" not in text:
+        return text if isinstance(text, str) else ""
+    out = bytearray()
+    index = 0
+    length = len(text)
+    changed = False
+    while index < length:
+        ch = text[index]
+        if ch == "%" and index + 2 < length:
+            hi = text[index + 1]
+            lo = text[index + 2]
+            if hi in _HEX_CHARS and lo in _HEX_CHARS:
+                out.append(int(hi + lo, 16))
+                index += 3
+                changed = True
+                continue
+        out.extend(ch.encode("utf-8", errors="replace"))
+        index += 1
+    if not changed:
+        return text
+    return out.decode("utf-8", errors="replace")
+
+
+def _mask_sensitive_text_percent_safe(text: Any) -> str:
+    """Apply observer_poc masking after bounded percent-decoding (PKL3-RP-057 F-01).
+
+    * decodes at most 4 nested percent-encoding layers, stopping early once stable
+    * masks every layer; when any layer reveals PII/secrets, the deepest layer's masked
+      text is returned so original/intermediate encodings and decoded PII cannot remain
+    * when no layer reveals PII/secrets, the original masked text is returned unchanged
+      (benign percent text such as "진행률 100%25 완료" keeps its original spelling)
+    * if the text is still percent-decodable after 4 rounds (>4 layers), residual escape
+      sequences are redacted fail-closed so deeper nesting cannot smuggle PII
+    """
+    if not isinstance(text, str):
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+    if not text:
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+
+    # Normalize first so NFKC-folded percent signs (％６８ → %68) and embedded
+    # zero-width/control characters cannot hide an escape sequence from decoding.
+    normalized_base = _normalize_for_masking(text)
+    if "%" not in normalized_base:
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+
+    layers: list[str] = []
+    current = normalized_base
+    for _ in range(_MAX_PERCENT_DECODE_LAYERS):
+        decoded = _percent_decode_once(current)
+        if decoded == current:
+            break
+        decoded_normalized = _normalize_for_masking(decoded)
+        if decoded_normalized == current:
+            break
+        layers.append(decoded_normalized)
+        current = decoded_normalized
+
+    masked_candidates: list[str] = []
+    redaction_seen = False
+    for candidate in (normalized_base, *layers):
+        masked = _RAW_MASK_SENSITIVE_TEXT(candidate)
+        if masked != candidate:
+            redaction_seen = True
+        masked_candidates.append(masked)
+
+    result = masked_candidates[-1] if redaction_seen else masked_candidates[0]
+    if _percent_decode_once(current) != current:
+        result = _PERCENT_ESCAPE_RE.sub("[REDACTED:ENCODED]", result)
+    return result
+
+
+def _install_percent_safe_mask() -> None:
+    """Rebind observer_poc.mask_sensitive_text in memory; observer_poc.py bytes stay untouched.
+
+    Every observer_poc masking path (compare_synthetic_snapshots, sanitize_element_value,
+    gate display fields) resolves ``mask_sensitive_text`` from the module at call time, so
+    one rebinding makes the whole delivery pipeline percent-decoding aware.
+    """
+    if getattr(_observer_poc, "_collector_percent_safe_mask", None) is _mask_sensitive_text_percent_safe:
+        return
+    _observer_poc.mask_sensitive_text = _mask_sensitive_text_percent_safe
+    _observer_poc._collector_percent_safe_mask = _mask_sensitive_text_percent_safe
+
+
+_install_percent_safe_mask()
+
+
 def sanitize_observation_text(text: Any, *, max_chars: int = 300) -> str:
     """Mask PII/secrets, normalize control/format characters and truncate."""
     if not isinstance(text, str) or not text or not isinstance(max_chars, int) or max_chars <= 0:
         return ""
-    masked = mask_sensitive_text(text)
+    masked = _mask_sensitive_text_percent_safe(text)
     if len(masked) <= max_chars:
         return masked
     if max_chars <= 3:
@@ -450,9 +557,10 @@ class ScreenObservationCollector:
             return "WINDOW_STATE_CHANGED"
         if is_sensitive_descriptor(descriptor):
             return "SENSITIVE_WINDOW_BLOCKED"
-        if self._policy.allowed_processes:
-            if _normalize_process_name(descriptor.process_name) not in self._policy.allowed_processes:
-                return "PROCESS_NOT_ALLOWED"
+        # Fail closed (PKL3-RP-057 F-02): an empty allowlist denies every process.
+        allowed_processes = self._policy.allowed_processes
+        if not allowed_processes or _normalize_process_name(descriptor.process_name) not in allowed_processes:
+            return "PROCESS_NOT_ALLOWED"
         if descriptor.is_minimized is not False:
             return "WINDOW_MINIMIZED"
         if descriptor.is_focused is not True:
