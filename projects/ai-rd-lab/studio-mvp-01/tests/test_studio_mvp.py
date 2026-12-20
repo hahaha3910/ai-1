@@ -424,6 +424,14 @@ class RehearsalRegressionTests(unittest.TestCase):
         # 저장 산출물은 바꾸지 않는다: srcdoc 대입은 단일 지점
         self.assertEqual(app.count(".srcdoc ="), 1)
 
+    def test_hmw_build_uses_korean_subject_particle(self):
+        """12/21 리허설 회귀: '재학생가'처럼 받침 있는 who 뒤에 '가'가 붙지 않도록 '이/가'를 고른다."""
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        self.assertIn("function koreanSubjectParticle(word)", app)
+        self.assertIn("koreanSubjectParticle(who) + ' '", app)
+        self.assertIn("% 28", app)
+        self.assertNotIn("who + '가 '", app)
+
 
 class HandoffAndDocsTests(unittest.TestCase):
     def test_handoff_template_has_required_sections(self):

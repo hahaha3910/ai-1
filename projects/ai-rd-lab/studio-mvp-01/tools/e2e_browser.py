@@ -99,6 +99,14 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("stepper_done_count", page.locator("#stepper button.done").count() >= 5,
                       f"done={page.locator('#stepper button.done').count()}")
 
+                # 2단계 HMW 문장 만들기: 받침 있는 who에는 '이' (12/21 리허설 회귀 1항목)
+                page.locator("#stepper button").nth(1).click()
+                page.wait_for_selector("#panel-step2", state="visible")
+                page.click("#s2-build")
+                page.wait_for_timeout(100)
+                hmw_built = page.input_value("#s2-statement")
+                check("hmw_build_korean_particle", "재학생이 " in hmw_built and "재학생가 " not in hmw_built, hmw_built[:90])
+
                 # 3단계: 가중 평가 계산
                 page.locator("#stepper button").nth(2).click()
                 check("step3_prefilled_titles", page.input_value("#s3-idea-title-i1").startswith("한 화면"),

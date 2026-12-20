@@ -1771,13 +1771,20 @@
       if (ev.key === 'Enter') { ev.preventDefault(); byId('s1-evidence-add').click(); }
     });
 
-    // 2단계
+    // 2단계: 한국어 주격 조사 — 받침이 있으면 '이', 없으면 '가' ( native: who가 → 재학생이 )
+    function koreanSubjectParticle(word) {
+      var s = String(word || '').replace(/\s+$/, '');
+      if (!s) { return '가'; }
+      var code = s.charCodeAt(s.length - 1);
+      if (code >= 0xAC00 && code <= 0xD7A3) { return ((code - 0xAC00) % 28) ? '이' : '가'; }
+      return '가';
+    }
     byId('s2-build').addEventListener('click', function () {
       var who = clampText(byId('s2-who').value, 200).trim();
       var need = clampText(byId('s2-need').value, 200).trim();
       var insight = clampText(byId('s2-insight').value, 200).trim();
       if (!who || !need || !insight) { err('s2-errors', 'who / need / insight 세 칸을 모두 채워 주세요.'); return; }
-      var stmt = 'How might we — ' + who + '가 ' + need + ' 할 수 있도록, 우리는 ' + insight + ' 할 수 있을까?';
+      var stmt = 'How might we — ' + who + koreanSubjectParticle(who) + ' ' + need + ' 할 수 있도록, 우리는 ' + insight + ' 할 수 있을까?';
       project.step2.statement = clampText(stmt, 1000);
       byId('s2-statement').value = project.step2.statement;
       err('s2-errors', '');
