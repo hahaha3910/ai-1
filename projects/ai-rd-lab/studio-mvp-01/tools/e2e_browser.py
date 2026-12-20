@@ -693,6 +693,176 @@ def run(out_dir: Path) -> dict[str, Any]:
                       and page.locator("#slot-skill-list li").count() == 6
                       and "onerror" not in page.inner_text("#slot-skill-list"))
 
+                # ---------- N3. muse-1 스킬 카드 6종 스키마 호환 픽스처 — 수동 로드·표시·STOP 잠금 ----------
+                fixture_src = PROJECT_ROOT / "js_tests" / "fixtures" / "muse1_skill_cards_draft_sample.json"
+                fixture_txt = fixture_src.read_text(encoding="utf-8")
+                fixture_path = out_dir / "slot-muse1-skill-cards-draft.json"
+                fixture_path.write_text(fixture_txt, encoding="utf-8")
+                page.set_input_files("#slot-skill-file", str(fixture_path))
+                page.wait_for_timeout(300)
+                fixture_status = page.inner_text("#slot-skill-status")
+                fixture_source = page.inner_text("#slot-skill-source")
+                fixture_list = page.inner_text("#slot-skill-list")
+                check("slot_fixture_muse1_load_ok",
+                      "가져옴" in fixture_status and "DRAFT (SYNTHETIC)" in fixture_status
+                      and "운영 승격 불가" in fixture_status
+                      and "slot-muse1-skill-cards-draft.json" in fixture_source
+                      and "공감/문제 정의" in fixture_list and "MVP 요구사항/수용테스트" in fixture_list
+                      and "발표/스토리보드" in fixture_list and "스킬 카드 6종" in fixture_source,
+                      fixture_status[:120] + " | " + fixture_list[:120])
+                check("slot_fixture_muse1_list_6_items_draft",
+                      page.locator("#slot-skill-list li").count() == 6
+                      and fixture_list.count("DRAFT (SYNTHETIC)") == 6
+                      and all(k in fixture_list for k in (
+                          "empathy-problem", "similar-differentiation", "mvp-requirements",
+                          "ui-ux-accessibility", "qa-debug", "pitch-storyboard")),
+                      f"count={page.locator('#slot-skill-list li').count()}")
+                page.select_option("#slot-skill-step", "6")
+                page.click("#slot-skill-apply")
+                page.wait_for_timeout(150)
+                fx_out6 = page.inner_text("#slot-skill-output")
+                check("slot_fixture_muse1_apply_step6",
+                      "[DRAFT (SYNTHETIC)] UI/UX/접근성" in fx_out6 and "▶ 프롬프트" in fx_out6
+                      and "색만으로 정보를 구분하지 않고" in fx_out6
+                      and "운영 승격 금지 · 외부 호출 0건 · 비용 0원 · STOP=TRUE" in fx_out6,
+                      fx_out6[:140])
+                page.select_option("#slot-skill-step", "9")
+                page.click("#slot-skill-apply")
+                page.wait_for_timeout(150)
+                fx_out9 = page.inner_text("#slot-skill-output")
+                check("slot_fixture_muse1_apply_step9",
+                      "[DRAFT (SYNTHETIC)] 발표/스토리보드" in fx_out9 and "3분 구성" in fx_out9,
+                      fx_out9[:140])
+                check("slot_fixture_muse1_status_draft",
+                      "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-status")
+                      and "운영 승격 불가" in page.inner_text("#slot-skill-status")
+                      and page.evaluate("() => window.__slotXss") is None)
+                fx_project_json = json.dumps(page.evaluate("() => window.StudioApp.getProject()"), ensure_ascii=False)
+                check("slot_fixture_muse1_not_in_project_json",
+                      "empathy-problem" not in fx_project_json and "muse1" not in fx_project_json)
+                fx_op = json.loads(fixture_txt)
+                fx_op["operational"] = True
+                fx_op_path = out_dir / "slot-muse1-operational.json"
+                fx_op_path.write_text(json.dumps(fx_op, ensure_ascii=False), encoding="utf-8")
+                page.set_input_files("#slot-skill-file", str(fx_op_path))
+                page.wait_for_timeout(300)
+                check("slot_fixture_muse1_operational_rejected",
+                      "OPERATIONAL_PROMOTION_BLOCKED" in page.inner_text("#slot-skill-errors")
+                      and page.locator("#slot-skill-list li").count() == 6
+                      and "ui-ux-accessibility" in page.inner_text("#slot-skill-list"),
+                      page.inner_text("#slot-skill-errors")[:140])
+                # STOP=TRUE 잠금: 슬롯 컨트롤(파일 입력 포함) 잠금 + 강제 이벤트에도 가져오기·적용 거부
+                page.click("#btn-stop")
+                page.wait_for_timeout(300)
+                check("slot_fixture_stop_locks_all_controls",
+                      page.locator("#slot-skill-file").is_disabled()
+                      and page.locator("#slot-skill-import-btn").is_disabled()
+                      and page.locator("#slot-skill-step").is_disabled()
+                      and page.locator("#slot-skill-apply").is_disabled()
+                      and page.locator("#slot-skill-export-md").is_disabled()
+                      and page.locator("#slot-skill-default").is_disabled())
+                check("slot_fixture_stop_keeps_list_readable",
+                      page.locator("#slot-skill-list li").count() == 6
+                      and "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-list"))
+                stop_import_msg = page.evaluate("""(fixtureText) => {
+                  const inp = document.getElementById('slot-skill-file');
+                  inp.disabled = false;
+                  const dt = new DataTransfer();
+                  dt.items.add(new File([fixtureText], 'forced-during-stop.json', { type: 'application/json' }));
+                  inp.files = dt.files;
+                  inp.dispatchEvent(new Event('change', { bubbles: true }));
+                  return document.getElementById('slot-skill-errors').textContent || '';
+                }""", fixture_txt)
+                page.wait_for_timeout(200)
+                check("slot_fixture_stop_forced_import_blocked",
+                      "STOP" in stop_import_msg and "가져오기가 차단됩니다" in stop_import_msg
+                      and "slot-muse1-skill-cards-draft.json" in page.inner_text("#slot-skill-source"),
+                      stop_import_msg[:140])
+                stop_apply_msg = page.evaluate("""() => {
+                  const apply = document.getElementById('slot-skill-apply');
+                  apply.disabled = false;
+                  apply.click();
+                  return document.getElementById('slot-skill-errors').textContent || '';
+                }""")
+                check("slot_fixture_stop_forced_apply_blocked",
+                      "STOP" in stop_apply_msg and "적용이 차단됩니다" in stop_apply_msg,
+                      stop_apply_msg[:140])
+                page.click("#btn-stop")
+                page.wait_for_timeout(300)
+                check("slot_fixture_stop_off_unlocks",
+                      page.locator("#slot-skill-file").is_enabled() and page.locator("#slot-skill-apply").is_enabled()
+                      and page.locator("#slot-skill-step").is_enabled() and page.locator("#slot-skill-export-md").is_enabled())
+                page.set_input_files("#slot-skill-file", str(fixture_path))
+                page.wait_for_timeout(300)
+                page.select_option("#slot-skill-step", "5")
+                page.click("#slot-skill-apply")
+                page.wait_for_timeout(150)
+                check("slot_fixture_muse1_reload_after_unlock",
+                      "slot-muse1-skill-cards-draft.json" in page.inner_text("#slot-skill-source")
+                      and "[DRAFT (SYNTHETIC)] MVP 요구사항/수용테스트" in page.inner_text("#slot-skill-output")
+                      and "선택한 아이디어를 가장 작은 시제품" in page.inner_text("#slot-skill-output"),
+                      page.inner_text("#slot-skill-source")[:120])
+                page.click("#slot-skill-default")
+                page.wait_for_timeout(100)
+                check("slot_fixture_restore_default_after",
+                      "기본 내장 샘플" in page.inner_text("#slot-skill-source")
+                      and page.locator("#slot-skill-list li").count() == 6)
+
+                # ---------- N4. P3-D(RP-055) previewSrcdoc 가드 삽입 위치 엣지 ----------
+                guard_tok2 = 't.getAttribute("href")||""'
+
+                def _preview_srcdoc_for(html_text: str) -> str:
+                    page.evaluate("""(html) => {
+                      const p = window.StudioApp.getProject();
+                      p.step6.problemId = '';
+                      p.step6.artifact = { key: 'custom', html: html, md: '# edge' };
+                    }""", html_text)
+                    page.locator("#stepper button").nth(5).click()
+                    page.wait_for_timeout(150)
+                    return page.evaluate("() => document.querySelector('#s6-preview').srcdoc || ''")
+
+                edge_script = '<!DOCTYPE html><html><body><p>script edge</p><script>var s="</body>"; window.__edge=1;</script></body></html>'
+                sd_script = _preview_srcdoc_for(edge_script)
+                g_script = sd_script.find(guard_tok2)
+                check("preview_guard_skips_script_literal_body",
+                      sd_script.count(guard_tok2) == 1
+                      and sd_script.find("</script>") >= 0
+                      and g_script > sd_script.find("</script>")
+                      and g_script < sd_script.rfind("</body>")
+                      and 'var s="</body>"; window.__edge=1;' in sd_script,
+                      f"guardAt={g_script} scriptEnd={sd_script.find('</script>')} bodyEnd={sd_script.rfind('</body>')}")
+                check("preview_guard_artifact_unchanged",
+                      page.evaluate("() => window.StudioApp.getProject().step6.artifact.html") == edge_script
+                      and guard_tok2 not in page.evaluate("() => window.StudioApp.getProject().step6.artifact.html"))
+                edge_upper = '<!DOCTYPE html><html><body><p>upper edge</p></BODY></html>'
+                sd_upper = _preview_srcdoc_for(edge_upper)
+                g_upper = sd_upper.find(guard_tok2)
+                check("preview_guard_handles_uppercase_body",
+                      sd_upper.count(guard_tok2) == 1 and 0 <= g_upper < sd_upper.find("</BODY>")
+                      and sd_upper.endswith("</BODY></html>"),
+                      f"guardAt={g_upper} upperAt={sd_upper.find('</BODY>')}")
+                edge_comment = '<!DOCTYPE html><html><body><!-- </body> --><p>c</p></body></html>'
+                sd_comment = _preview_srcdoc_for(edge_comment)
+                g_comment = sd_comment.find(guard_tok2)
+                check("preview_guard_ignores_comment_body",
+                      sd_comment.count(guard_tok2) == 1 and sd_comment.count("<!-- </body> -->") == 1
+                      and g_comment > sd_comment.find("-->") and g_comment < sd_comment.rfind("</body>"),
+                      f"guardAt={g_comment} commentEnd={sd_comment.find('-->')} bodyEnd={sd_comment.rfind('</body>')}")
+                edge_multi = '<html><body>one</body><body>two</body></html>'
+                sd_multi = _preview_srcdoc_for(edge_multi)
+                g_multi = sd_multi.find(guard_tok2)
+                check("preview_guard_uses_last_real_body",
+                      sd_multi.count(guard_tok2) == 1 and g_multi > sd_multi.find("one</body>")
+                      and g_multi < sd_multi.rfind("</body>"),
+                      f"guardAt={g_multi} firstBody={sd_multi.find('one</body>')} lastBody={sd_multi.rfind('</body>')}")
+                edge_nobody = '<div>no body here</div>'
+                sd_nobody = _preview_srcdoc_for(edge_nobody)
+                check("preview_guard_appends_when_no_body",
+                      sd_nobody.startswith(edge_nobody) and sd_nobody.count(guard_tok2) == 1
+                      and sd_nobody.find(guard_tok2) > len(edge_nobody) - 20
+                      and sd_nobody.rstrip().endswith("ipt>"),
+                      sd_nobody[:80])
+
                 # ---------- Q. L-03/L-04 중첩 타입 손상 거부·롤백 + 복구 ----------
                 page.click("#btn-new")
                 page.click("#btn-example-p1")

@@ -157,6 +157,122 @@ check('skill_export_rejects_invalid_bundle', (() => {
 })());
 
 // ---------------------------------------------------------------------
+// 1-2. muse-1 스킬 카드 스키마(studio-mvp-01-skill-cards/1) 6종 호환 픽스처
+//   MUSE1-MSG-055의 6종 id·DRAFT/operational:false·확장 메타데이터(최소 입력·실패 예·수용기준·버전/출처/라이선스/의존성/충돌)를
+//   담은 합성 샘플. 파서/검증기/단계별 적용이 그대로 수용하고 운영 승격·민감값은 거부하는지 확인한다.
+// ---------------------------------------------------------------------
+const FIXTURE_URL = new URL('./fixtures/muse1_skill_cards_draft_sample.json', import.meta.url);
+const FIXTURE_TEXT = await Deno.readTextFile(FIXTURE_URL);
+const fixtureRaw = JSON.parse(FIXTURE_TEXT);
+const fixtureParsed = SI.parseSkillCardBundleText(FIXTURE_TEXT, 'json');
+const fixtureValidated = SI.validateSkillCardBundle(fixtureRaw);
+
+check('skill_fixture_raw_schema_and_meta', (() => {
+  if (fixtureRaw.schema !== 'studio-mvp-01-skill-cards/1') { return false; }
+  if (fixtureRaw.status !== 'DRAFT' || fixtureRaw.operational !== false || fixtureRaw.syntheticOnly !== true) { return false; }
+  if (!Array.isArray(fixtureRaw.cards) || fixtureRaw.cards.length !== 6) { return false; }
+  if (fixtureRaw.cards.map((c) => c.id).join(',') !== REQUIRED_KINDS.join(',')) { return false; }
+  const steps = new Set();
+  for (const c of fixtureRaw.cards) {
+    for (const k of ['minInput', 'prompt', 'outputFormat', 'version', 'source', 'license']) {
+      if (typeof c[k] !== 'string' || !c[k].trim()) { return false; }
+    }
+    for (const k of ['failureExamples', 'acceptanceCriteria', 'dependencies', 'conflicts']) {
+      if (!Array.isArray(c[k])) { return false; }
+    }
+    if (c.operational !== false || c.effectVerified !== false) { return false; }
+    for (const st of c.steps) { steps.add(st); }
+  }
+  return [1, 2, 3, 4, 5, 6, 7, 8, 9].every((n) => steps.has(n));
+})(), 'fixture raw schema/meta');
+
+check('skill_fixture_parse_and_validate_ok',
+  fixtureParsed.ok === true && fixtureParsed.format === 'json' && fixtureParsed.label === DRAFT &&
+  fixtureValidated.ok === true && fixtureValidated.cardCount === 6 && fixtureValidated.operational === false &&
+  fixtureValidated.draftOnly === true && fixtureParsed.bundle.cards.map((c) => c.id).join(',') === REQUIRED_KINDS.join(',') &&
+  fixtureValidated.warnings.length === 0,
+  JSON.stringify({ parseOk: fixtureParsed.ok, code: fixtureParsed.code, errors: (fixtureParsed.errors || []).slice(0, 3), warnings: fixtureValidated.warnings.slice(0, 3) }));
+
+check('skill_fixture_cards_whitelisted_preserved', (() => {
+  const allowed = ['checklist', 'guardrails', 'id', 'kindTitle', 'outputFormat', 'prompt', 'questions', 'sourceLabel', 'steps', 'title'];
+  for (let i = 0; i < 6; i++) {
+    const src = fixtureRaw.cards[i];
+    const out = fixtureValidated.bundle.cards[i];
+    if (Object.keys(out).sort().join(',') !== allowed.join(',')) { return false; }
+    if (out.prompt !== src.prompt || out.title !== src.title || out.outputFormat !== src.outputFormat) { return false; }
+    if (out.steps.join(',') !== src.steps.join(',')) { return false; }
+    if (out.questions.join('|') !== src.questions.join('|')) { return false; }
+    if (out.checklist.join('|') !== src.checklist.join('|')) { return false; }
+    if (out.guardrails.join('|') !== src.guardrails.join('|')) { return false; }
+    if (out.sourceLabel !== DRAFT) { return false; }
+  }
+  return true;
+})());
+
+check('skill_fixture_applies_all_steps_1_to_9', (() => {
+  const expected = {
+    1: 'empathy-problem', 2: 'empathy-problem', 3: 'similar-differentiation', 4: 'similar-differentiation',
+    5: 'mvp-requirements', 6: 'ui-ux-accessibility', 7: 'qa-debug', 8: 'qa-debug', 9: 'pitch-storyboard'
+  };
+  const before = JSON.stringify(fixtureParsed.bundle);
+  for (let step = 1; step <= 9; step++) {
+    const r = SI.applySkillCardToStep(fixtureParsed.bundle, step);
+    if (!r.ok || r.label !== DRAFT || r.operational !== false || r.draftOnly !== true || r.cards.length !== 1) { return false; }
+    if (!r.card || r.card.id !== expected[step]) { return false; }
+    if (r.handoffText.indexOf('[' + DRAFT + ']') !== 0) { return false; }
+    if (r.handoffText.indexOf('▶ 프롬프트') < 0 || r.handoffText.indexOf(r.card.prompt) < 0) { return false; }
+    if (r.handoffText.indexOf('※ 이 카드는 ' + DRAFT + ' 초안입니다. 운영 승격 금지 · 외부 호출 0건 · 비용 0원 · STOP=TRUE.') < 0) { return false; }
+  }
+  return JSON.stringify(fixtureParsed.bundle) === before;
+})(), 'apply 1..9 map and immutability');
+
+check('skill_fixture_md_roundtrip', (() => {
+  const md = SI.exportSkillCardBundleMd(fixtureParsed.bundle);
+  const mdBack = SI.parseSkillCardBundleText(md, 'md');
+  if (!mdBack.ok || mdBack.format !== 'md' || mdBack.bundle.cards.length !== 6) { return false; }
+  if (md.indexOf(DRAFT) < 0 || md.indexOf('## [empathy-problem]') < 0) { return false; }
+  for (let i = 0; i < 6; i++) {
+    if (mdBack.bundle.cards[i].id !== fixtureParsed.bundle.cards[i].id) { return false; }
+    if (mdBack.bundle.cards[i].prompt !== fixtureParsed.bundle.cards[i].prompt) { return false; }
+    if (mdBack.bundle.cards[i].steps.join(',') !== fixtureParsed.bundle.cards[i].steps.join(',')) { return false; }
+  }
+  const applyBack = SI.applySkillCardToStep(mdBack.bundle, 5);
+  return applyBack.ok && applyBack.label === DRAFT && applyBack.operational === false && applyBack.card.id === 'mvp-requirements';
+})());
+
+check('skill_fixture_promotion_blocked', (() => {
+  const op1 = clone(fixtureRaw); op1.operational = true;
+  const op2 = clone(fixtureRaw); op2.status = 'OPERATIONAL';
+  const op3 = clone(fixtureRaw); op3.approvedForOps = true;
+  const op4 = clone(fixtureRaw); op4.production = true;
+  const op5 = clone(fixtureRaw); op5.status = 'APPROVED';
+  const r1 = SI.validateSkillCardBundle(op1); const r2 = SI.validateSkillCardBundle(op2);
+  const r3 = SI.validateSkillCardBundle(op3); const r4 = SI.validateSkillCardBundle(op4); const r5 = SI.validateSkillCardBundle(op5);
+  const p2 = SI.parseSkillCardBundleText(JSON.stringify(op2), 'json');
+  return !r1.ok && r1.code === 'OPERATIONAL_PROMOTION_BLOCKED' && !r2.ok && r2.code === 'OPERATIONAL_PROMOTION_BLOCKED' &&
+    !r3.ok && !r4.ok && !r5.ok && r5.code === 'OPERATIONAL_PROMOTION_BLOCKED' &&
+    !p2.ok && p2.code === 'OPERATIONAL_PROMOTION_BLOCKED' && p2.bundle === null;
+})());
+
+check('skill_fixture_sensitive_blocked', (() => {
+  const fakeEmail = ['fixture', 'example'].join('@') + '.' + 'com';
+  const fakePhone = ['0' + '10', '9876', '5432'].join('-');
+  const b1 = clone(fixtureRaw); b1.cards[4].prompt += ' 문의 ' + fakeEmail;
+  const b2 = clone(fixtureRaw); b2.cards[5].failureExamples.push(fakePhone);
+  const r1 = SI.validateSkillCardBundle(b1); const r2 = SI.validateSkillCardBundle(b2);
+  const p1 = SI.parseSkillCardBundleText(JSON.stringify(b1), 'json');
+  return !r1.ok && r1.code === 'SENSITIVE_BLOCKED' && !r2.ok && r2.code === 'SENSITIVE_BLOCKED' &&
+    !p1.ok && p1.code === 'SENSITIVE_BLOCKED' && p1.bundle === null;
+})());
+
+check('skill_fixture_rejects_missing_duplicate_unknown_kind', (() => {
+  const missing = clone(fixtureRaw); missing.cards = missing.cards.slice(0, 5);
+  const dup = clone(fixtureRaw); dup.cards[1].id = dup.cards[0].id;
+  const unknown = clone(fixtureRaw); unknown.cards[0].id = 'toString';
+  return !SI.validateSkillCardBundle(missing).ok && !SI.validateSkillCardBundle(dup).ok && !SI.validateSkillCardBundle(unknown).ok;
+})());
+
+// ---------------------------------------------------------------------
 // 2. MOCK adapter 상태 계약 (STUDIO-MVP-04 슬롯)
 // ---------------------------------------------------------------------
 check('adapter_states_exact_five',

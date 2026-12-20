@@ -632,9 +632,61 @@
   var PREVIEW_ANCHOR_GUARD = '<scr' + 'ipt>(function(){document.addEventListener("click",function(e){var t=e.target;' +
     'while(t&&t!==document){if(t.tagName==="A"){var h=t.getAttribute("href")||"";if(h.charAt(0)==="#"){e.preventDefault();}break;}t=t.parentNode;}' +
     '},true);})();</scr' + 'ipt>';
+  // P3-D(RP-055): 미리보기 가드 삽입 위치는 "주석·script/style 등 raw-text 바깥의 마지막 실제 </body>"
+  // (대소문자 무시). 수제/외부 artifact의 script 안 리터럴 "</body>"에 가드가 끼어들어 원본 스크립트를
+  // 깨뜨리지 않게 한다. 실제 </body>가 없으면 끝에 append(가드 스크립트는 body 끝에서 실행된다).
+  function findPreviewGuardIndex(html) {
+    var n = html.length;
+    var i = 0;
+    var last = -1;
+    function tagEnd(from) {
+      var q = '';
+      for (var j = from; j < n; j++) {
+        var ch = html.charAt(j);
+        if (q) { if (ch === q) { q = ''; } continue; }
+        if (ch === '"' || ch === "'") { q = ch; continue; }
+        if (ch === '>') { return j; }
+      }
+      return -1;
+    }
+    while (i < n) {
+      var lt = html.indexOf('<', i);
+      if (lt < 0) { break; }
+      if (html.substr(lt, 4) === '<!--') {
+        var ce = html.indexOf('-->', lt + 4);
+        if (ce < 0) { break; }
+        i = ce + 3; continue;
+      }
+      if (html.charAt(lt + 1) === '/') {
+                if (/^<\/body\s*>/i.test(html.slice(lt, lt + 16))) { last = lt; }
+        var ge = tagEnd(lt + 2);
+        if (ge < 0) { break; }
+        i = ge + 1; continue;
+      }
+      if (html.charAt(lt + 1) === '!' || html.charAt(lt + 1) === '?') {
+        var pe = tagEnd(lt + 2);
+        if (pe < 0) { break; }
+        i = pe + 1; continue;
+      }
+      var nm = /^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(html.slice(lt, lt + 40));
+      if (!nm) { i = lt + 1; continue; }
+      var tag = nm[1].toLowerCase();
+      var gt = tagEnd(lt + nm[0].length);
+      if (gt < 0) { break; }
+      if (tag === 'script' || tag === 'style' || tag === 'textarea' || tag === 'title' || tag === 'noscript') {
+                var closeRe = new RegExp('</' + tag + '\\s*>', 'ig');
+        closeRe.lastIndex = gt + 1;
+        var cm = closeRe.exec(html);
+        if (!cm) { break; }
+        i = cm.index + cm[0].length; continue;
+      }
+      i = gt + 1;
+    }
+    return last;
+  }
   function previewSrcdoc(html) {
     if (typeof html !== 'string' || !html) { return html; }
-    var at = html.indexOf('</body>');
+    var at = findPreviewGuardIndex(html);
     return at >= 0 ? (html.slice(0, at) + PREVIEW_ANCHOR_GUARD + html.slice(at)) : (html + PREVIEW_ANCHOR_GUARD);
   }
 
@@ -1567,6 +1619,10 @@
   }
   function applySlotSkillCard() {
     slotErr('');
+    if (project && project.stop === true) {
+      slotErr('STOP이 켜져 있어 스킬 카드 적용이 차단됩니다. 먼저 STOP을 해제하세요.');
+      return;
+    }
     try {
       var stepNo = Number(byId('slot-skill-step').value);
       var res = SI.applySkillCardToStep(slot.bundle, stepNo);
@@ -1582,6 +1638,10 @@
   }
   function importSlotSkillFile(file) {
     slotErr('');
+    if (project && project.stop === true) {
+      slotErr('STOP이 켜져 있어 스킬 카드 번들 가져오기가 차단됩니다. 먼저 STOP을 해제하세요.');
+      return;
+    }
     if (!file) { return; }
     if (typeof file.size === 'number' && file.size > MAX_IMPORT_FILE_BYTES) {
       slotErr('스킬 카드 번들 파일이 너무 큽니다(최대 1MB).');

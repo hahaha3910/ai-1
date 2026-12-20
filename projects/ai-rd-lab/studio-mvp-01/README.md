@@ -62,12 +62,13 @@ projects/ai-rd-lab/studio-mvp-01/
 │   ├── build_data.py              # QUALITY-02 composer+RubricEvaluator로 studio_data.js 재생성
 │   ├── parity.py                  # Python quality_loop ↔ JS StudioCore 패리티 픽스처(8 시나리오)
 │   ├── studio_check.py            # 정적 오프라인·데이터 무결성·패리티·연동 슬롯 계약·P2 4건·3문제 검증
-│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 214항목
+│   └── e2e_browser.py             # (선택) Playwright Chromium 동적 E2E 234항목
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
-│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 45항목 (STUDIO-MVP-03/04 수용 슬롯)
-│   ├── run_p2_security.js         # Deno: P2 4건 회귀 + P3 보강 35항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책·L-06/L-09 상한)
+│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 53항목 (45 + muse-1 6종 호환 픽스처 8) · fixtures/ 픽스처
+│   ├── run_p2_security.js         # Deno: P2 4건 회귀 + P3 보강 39항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책·L-06/L-09 상한·RP-055 잔여)
+│   ├── fixtures/muse1_skill_cards_draft_sample.json  # muse-1 스킬 카드 6종 스키마 호환 합성 픽스처(DRAFT·operational:false)
 │   └── parity_fixtures.json       # (생성물) 입력 시나리오 + Python 기준 결과
 ├── tests/test_studio_mvp.py       # stdlib unittest (정적·무결성·패리티·3문제·문서)
 └── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
@@ -123,7 +124,7 @@ projects/ai-rd-lab/studio-mvp-01/
 | STOP/승인/비용 fail-closed | `haltByStop`, `decideApproval`, `requireApproved`, `saveNow/scheduleSave` STOP 차단, `applyStopLock`, `sanitizeImportedLoop`, 예산 정책 | E2E STOP→입력 잠금·저장 0건·승인/내보내기 차단·새로고침 래치, 조작 loop 승인/정책 거부, 예산 주입 `HALTED_BUDGET`, 패리티 |
 | 민감값 유출 방지/경계 입력/XSS | `findSensitive`/`scanSensitive`(NFKC 정규화·전각/제로폭/줄바꿈·한국어 라벨·git SHA 예외), `normalizeProject` 중첩 타입 검증, 길이 제한, 이스케이프 | E2E: 전화번호·전각·한국어 라벨 입력 시 저장 차단·미저장, git SHA는 저장됨, 손상 JSON 거부·롤백, `<script>`/`<img onerror>`/`<svg onload>` 미실행·텍스트 표시 |
 | 통제된 데이터만 | 가상 문제 3종·가상 시나리오, 모든 문서에 가상 표시 | 데이터 무결성 192 부분집합 PASS |
-| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 45항목 PASS · P2 4건+P3 보강 35항목 PASS · unittest 33건 · E2E 214항목 PASS |
+| 연동 슬롯 선행 계약 | `assets/studio_integrations.js` + `index.html` 접이식 패널 + `studio_app.js` 배선 | 연동 계약 53항목 PASS · P2 4건+P3 보강 39항목 PASS · unittest 37건 · E2E 234항목 PASS |
 
 ## 8. 검증 실행 명령
 
@@ -187,6 +188,8 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 - **DRAFT (SYNTHETIC) 고정**: 기본 내장 샘플과 가져온 번들 모두 항상 `DRAFT (SYNTHETIC)` 라벨로만 적용되며 `operational:false`를 돌려줍니다. `status`가 `OPERATIONAL/APPROVED/PRODUCTION/LIVE/RELEASED`이거나 `operational:true`·`approvedForOps:true`이면 `OPERATIONAL_PROMOTION_BLOCKED`로 거부합니다(운영 승격 방지).
 - 가져오기 검증(fail-closed): 정확히 6장·6종 id 중복/누락 불가·제목/prompt 길이 제한·단계 1~9 정수·민감값(이메일·전화번호·긴 토큰 등) 감지 시 `SENSITIVE_BLOCKED`·60,000자 초과 `BUNDLE_TOO_LARGE`·깨진 JSON `INVALID_JSON`·카드 섹션 없는 MD `INVALID_MARKDOWN`. 거부 시 기존 번들을 유지합니다.
 - UI: 6종 카드 목록(DRAFT 표시) → 단계 선택 → **이 단계에 스킬 카드 적용** → 인계문 미리보기(`textContent`만 사용) → **현재 번들 MD 다운로드** → JSON/MD 파일 가져오기 · **기본 샘플 복원**.
+- 호환 픽스처: `js_tests/fixtures/muse1_skill_cards_draft_sample.json` — muse-1 `MUSE1-MSG-055` 형식(6종 id·`status:DRAFT`·`operational:false`·`effectVerified:false`, 확장 메타: `minInput`·`failureExamples`·`acceptanceCriteria`·`version`·`source`·`license`·`dependencies`·`conflicts`)의 합성 6종 샘플. 검증기는 계약 필드만 화이트리스트로 보존하고 확장 메타는 무해하게 무시합니다.
+- STOP 가드: `importSlotSkillFile()`·`applySlotSkillCard()`는 `project.stop === true`이면 즉시 거부(컨트롤 비활성 + 함수 가드 이중 방어).
 
 ### 10.2 MOCK adapter 상태 계약 슬롯
 
@@ -206,3 +209,10 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 - `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 그 밖에 P2 4건(S-01 STOP 잠금·저장 0건·래치, L-03/L-04 손상 JSON 거부·롤백·복구, L-05 조작 loop 승인 리셋·정책 거부, L-08 민감값 변형 차단·git SHA 비차단) 회귀 63항목 + P3 보강 17항목(STOP 시 연동 슬롯 컨트롤 잠금·`<summary>` 열람 유지·해제 시 복원, 1MB 초과 파일·깊은 중첩 fail-closed, 비가시 문자·구분자·0505·Amex 4-4-4-3·소문자 키·`api key` 공백·한국어 조사 차단) + 12/21 리허설 회귀 16항목(4단계 유사 서비스/반론 표 11 + p3 시제품 CTA 앵커 미리보기 4 + HMW 조사 1) — 총 214항목.
 - P3 보강(PKL3-RP-054 잔여·피클 2 참고 메모): `js_tests/run_p2_security.js` 25→35항목(비가시 문자·구분자·0505·Amex 4-4-4-3·대소문자 무관 키·`api key` 공백·한국어 조사, prototype 키 안전 맵, 정책 라운드 초과·`RUNNING`+`PASS`·롤백 최종버전·결함 100개 초과·깊이 상한), 합성 음성 리터럴은 정적 스캐너 오탐을 피하도록 `J(...)` 조각 결합으로 조립. `tests/test_studio_mvp.py` 27→30건.
 - **12/21 연수 리허설 회귀 수정 3건** (025e778 → cd0cb14 → fb53909): ① 4단계 `renderStep4()`가 예상 반론 행을 유사 서비스 표(`#s4-similar-body`, `tb`)에 잘못 붙이고 반론 표(`#s4-obj-body`, `ob`)를 비워 두던 렌더 버그를 수정(`ob.appendChild(tr)`). ② 합성 문제 ③(파도빵) 시제품의 같은 문서 앵커(`href="#cta"`)를 sandbox srcdoc 미리보기에서 누르면 프레임이 부모 `index.html#cta`로 내비게이션되어 앱이 안쪽에 다시 열리던 문제를 `previewSrcdoc()` 가드 주입으로 수정(저장 산출물 `artifact.html`은 불변, 미리보기 srcdoc 사본에만 앵커 기본동작 차단 스크립트 추가). `tools/e2e_browser.py`에 4단계 표 11항목 + p3 CTA 미리보기 4항목 추가(198→214항목),  ③ 2단계 'HMW 문장 만들기'가 받침 있는 who 뒤에 항상 '가'를 붙여 '재학생가 …'가 되던 조사 오류를 `koreanSubjectParticle()`(받침 있으면 '이', 없으면 '가')로 수정. `tests/test_studio_mvp.py`에 `RehearsalRegressionTests` 3건 추가(30→33건).
+
+- **RP-055 잔여 P3 선행 보강 (12/21 16:00 통합 라운드 대비)**:
+  - **P3-D `previewSrcdoc`**: 가드 삽입 위치를 `findPreviewGuardIndex()`로 바꿔 주석·`script/style/textarea/title/noscript` 바깥의 **마지막 실제 `</body>`**(대소문자 무시) 앞에 넣는다. script 안 리터럴 `</body>`로 원본 스크립트가 깨지거나 대문자 `</BODY>`를 놓치던 엣지 해소(실제 `</body>`가 없으면 끝에 append, 저장 산출물 `artifact.html` 불변). E2E 6항목.
+  - **L-06 잔여**: `evaluateIdeas` 점수 조회를 own-property(`Object.prototype.hasOwnProperty.call`)로 한정하고, `normalizeProject`의 점수 맵을 `Object.create(null)`로 만든다 — 기준 id가 `toString`/`constructor`여도 프로토타입 값(`String.prototype.toString` 등)을 점수로 읽지 않는다.
+  - **L-05 R4~R7**: `outcome=PASS`는 평가 통과(passed)·결함 0·회귀 0인 최종 라운드만 가리킬 수 있다 · `RUNNING`/`HALTED_STOP`/`HALTED_BUDGET`에 승인 객체가 오면 거부 · 불러온 `AWAITING_APPROVAL`의 `recheckRequired:true`를 보존.
+  - **스킬 카드 6종 호환 픽스처**: `js_tests/fixtures/muse1_skill_cards_draft_sample.json`으로 파싱·검증·1~9단계 적용·MD 왕복·운영 승격/민감값/누락·중복/미지 id 거부·화이트리스트 보존·번들 불변 확인(`run_integrations.js` 45→53항목). UI는 E2E N3 14항목으로 수동 파일 로드·6종 목록 표시·단계 적용·운영 승격 거부·`STOP=TRUE` 전 컨트롤 잠금(강제 import/apply 이벤트까지 `STOP` 가드로 거부)·해제 후 재로드 확인. 슬롯 수동 가져오기·적용 함수에 STOP fail-closed 가드 추가.
+  - **재검증**: `studio_check.py` PASS(연동 53 · P2/P3 39 · 패리티 8 · 합성 3종) · studio unittest **37/37** · QUALITY-02 35/35 · 저장소 645/645 · `tests.test_security` 2/2 · E2E **234/234** · 피클 3 정합화 65항목 하네스 **65/65**.

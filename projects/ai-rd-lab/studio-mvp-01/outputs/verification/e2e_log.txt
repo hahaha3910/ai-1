@@ -1,4 +1,4 @@
-E2E PASS — 214 passed / 0 failed / requests=28
+E2E PASS — 234 passed / 0 failed / requests=28
 PASS load_stepper_9
 PASS load_title
 PASS a11y_file_input_aria_label
@@ -147,6 +147,26 @@ PASS slot_import_malformed_keeps_bundle
 PASS slot_import_operational_rejected
 PASS slot_import_md_roundtrip
 PASS slot_default_restore
+PASS slot_fixture_muse1_load_ok
+PASS slot_fixture_muse1_list_6_items_draft
+PASS slot_fixture_muse1_apply_step6
+PASS slot_fixture_muse1_apply_step9
+PASS slot_fixture_muse1_status_draft
+PASS slot_fixture_muse1_not_in_project_json
+PASS slot_fixture_muse1_operational_rejected
+PASS slot_fixture_stop_locks_all_controls
+PASS slot_fixture_stop_keeps_list_readable
+PASS slot_fixture_stop_forced_import_blocked
+PASS slot_fixture_stop_forced_apply_blocked
+PASS slot_fixture_stop_off_unlocks
+PASS slot_fixture_muse1_reload_after_unlock
+PASS slot_fixture_restore_default_after
+PASS preview_guard_skips_script_literal_body
+PASS preview_guard_artifact_unchanged
+PASS preview_guard_handles_uppercase_body
+PASS preview_guard_ignores_comment_body
+PASS preview_guard_uses_last_real_body
+PASS preview_guard_appends_when_no_body
 PASS tamper_rejected_nested-evidence-object
 PASS tamper_rejected_nested-loop-empty
 PASS tamper_rejected_nested-criteria-null

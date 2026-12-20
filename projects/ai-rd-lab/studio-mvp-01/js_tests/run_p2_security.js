@@ -482,6 +482,111 @@ check('scan_sensitive_depth_limit_fail_closed', (() => {
 })());
 
 // ---------------------------------------------------------------------
+// P3 잔여(RP-055) — L-06 own-property 점수 조회 · L-05 R4~R7 교차 일치
+// ---------------------------------------------------------------------
+check('loop_pass_outcome_requires_effective_pass_round', (() => {
+  // 조작: outcome PASS인데 최종 라운드가 평가 실패(passed=false·결함 있음)
+  const p = makeValidProject();
+  p.step8.loop.status = C.STATUS.APPROVED;
+  p.step8.loop.outcome = C.OUTCOME.PASS;
+  p.step8.loop.finalVersion = 1;
+  p.step8.loop.rounds[0].evaluation = { score: 40, passed: false, defects: [{ criterionId: 'c1', summary: '가상 결함', severity: 'major', hint: '' }], notes: '' };
+  p.step8.loop.rounds[0].regressions = [];
+  const rejectedPassedFalse = expectInvalid(() => C.normalizeProject(p));
+  // 조작: passed=true인데 결함 목록이 남아 있음
+  const p2 = makeValidProject();
+  p2.step8.loop.outcome = C.OUTCOME.PASS;
+  p2.step8.loop.rounds[0].evaluation = { score: 90, passed: true, defects: [{ criterionId: 'c1', summary: '가상 결함', severity: 'minor', hint: '' }], notes: '' };
+  const rejectedDefects = expectInvalid(() => C.normalizeProject(p2));
+  // 조작: passed=true·결함 0인데 회귀 기록이 있음
+  const p3 = makeValidProject();
+  p3.step8.loop.outcome = C.OUTCOME.PASS;
+  p3.step8.loop.rounds[0].regressions = ['c1'];
+  const rejectedRegression = expectInvalid(() => C.normalizeProject(p3));
+  // 정상: 실제 통과 라운드(통과 2라운드 프로젝트)는 그대로 수용
+  const okControl = C.normalizeProject(makeTwoRoundProject()).step8.loop.outcome === C.OUTCOME.PASS;
+  // 정상: MAX_ROUNDS 종료는 최종 라운드가 실패여도 수용(승인 게이트 대기)
+  const maxP = makeRunningProject();
+  maxP.step8.loop.status = C.STATUS.AWAITING_APPROVAL;
+  maxP.step8.loop.outcome = C.OUTCOME.MAX_ROUNDS;
+  maxP.step8.loop.finalVersion = 1;
+  maxP.step8.loop.bestVersion = 1;
+  const maxControl = C.normalizeProject(maxP).step8.loop.outcome === C.OUTCOME.MAX_ROUNDS;
+  return rejectedPassedFalse && rejectedDefects && rejectedRegression && okControl && maxControl;
+})());
+
+check('loop_halted_or_running_approval_object_rejected', (() => {
+  const p = makeRunningProject();
+  p.step8.loop.status = C.STATUS.HALTED_STOP;
+  p.step8.loop.outcome = C.OUTCOME.STOP;
+  p.step8.loop.finalVersion = null;
+  p.step8.loop.haltReason = 'stop_manual';
+  p.step8.loop.approval = { approved: true, approver: 'forged', note: '', decidedAt: '2026-01-01T00:00:00.000Z' };
+  const haltedRejected = expectInvalid(() => C.normalizeProject(p));
+  const p2 = makeRunningProject();
+  p2.step8.loop.approval = { approved: true, approver: 'forged', note: '', decidedAt: '2026-01-01T00:00:00.000Z' };
+  const runningRejected = expectInvalid(() => C.normalizeProject(p2));
+  // 정상: 승인 기록 없는 HALTED_STOP는 수용
+  const p3 = makeRunningProject();
+  p3.step8.loop.status = C.STATUS.HALTED_STOP;
+  p3.step8.loop.outcome = C.OUTCOME.STOP;
+  p3.step8.loop.finalVersion = null;
+  p3.step8.loop.haltReason = 'stop_manual';
+  const n3 = C.normalizeProject(p3).step8.loop;
+  return haltedRejected && runningRejected && n3.status === C.STATUS.HALTED_STOP && n3.approval === null;
+})());
+
+check('loop_awaiting_recheck_required_preserved', (() => {
+  const p = makeValidProject();
+  p.step8.loop.status = C.STATUS.AWAITING_APPROVAL;
+  p.step8.loop.recheckRequired = true;
+  const n = C.normalizeProject(p).step8.loop;
+  const preserved = n.status === C.STATUS.AWAITING_APPROVAL && n.recheckRequired === true && n.approval === null;
+  const p2 = makeValidProject();
+  const n2 = C.normalizeProject(p2).step8.loop;
+  C.decideApproval(n, { approved: true, approver: '재확인 승인자(가상)' });
+  return preserved && n2.recheckRequired === false && n.status === C.STATUS.APPROVED;
+})());
+
+check('normalize_evaluate_ideas_own_score_keys_only', (() => {
+  // 기준 id가 프로토타입 키(toString/constructor)여도 own 점수는 정상 평가된다.
+  const crit = [{ id: 'toString', name: '기준 A', weight: 2 }, { id: 'constructor', name: '기준 B', weight: 1 }];
+  const own = [
+    { id: 'i1', title: '아이디어 1', desc: '', scores: { toString: 5, constructor: 4 } },
+    { id: 'i2', title: '아이디어 2', desc: '', scores: { toString: 4, constructor: 3 } },
+    { id: 'i3', title: '아이디어 3', desc: '', scores: { toString: 3, constructor: 2 } }
+  ];
+  const okRes = C.evaluateIdeas(crit, own);
+  // 프로토타입에만 숫자가 있는 scores는 읽지 않는다(Object.prototype.toString 함수/상속값 미사용 → INVALID_SCORES)
+  const inherited = Object.create({ toString: 5, constructor: 4 });
+  let inheritedBlocked = false;
+  try {
+    C.evaluateIdeas(crit, [
+      { id: 'i1', title: '아이디어 1', desc: '', scores: inherited },
+      { id: 'i2', title: '아이디어 2', desc: '', scores: inherited },
+      { id: 'i3', title: '아이디어 3', desc: '', scores: inherited }
+    ]);
+  } catch (e) { inheritedBlocked = e && e.code === 'INVALID_SCORES'; }
+  // 키가 전혀 없는 scores도 String.prototype.toString을 점수로 오인하지 않는다
+  let missingBlocked = false;
+  try {
+    C.evaluateIdeas([{ id: 'toString', name: '기준', weight: 1 }], [
+      { id: 'i1', title: '아이디어 1', desc: '', scores: {} },
+      { id: 'i2', title: '아이디어 2', desc: '', scores: {} },
+      { id: 'i3', title: '아이디어 3', desc: '', scores: {} }
+    ]);
+  } catch (e) { missingBlocked = e && e.code === 'INVALID_SCORES'; }
+  // 정규화된 점수 맵은 null-prototype(Object.create(null))으로 프로토타입 오염을 차단한다
+  const p = makeValidProject();
+  p.step3.criteria = crit;
+  p.step3.ideas = own;
+  const n = C.normalizeProject(p);
+  const nullProto = Object.getPrototypeOf(n.step3.ideas[0].scores) === null && n.step3.ideas[0].scores.toString === 5;
+  const step3Valid = C.validateStep(n, 3);
+  return okRes.ok === true && okRes.rows[0].rawScore === 14 && inheritedBlocked && missingBlocked && nullProto && step3Valid.ok === true;
+})());
+
+// ---------------------------------------------------------------------
 const failed = checks.filter((c) => !c.ok);
 const groupOf = (name) => name.startsWith('filter_') ? 'filter' : (name.startsWith('shape_') || name.startsWith('normalize_') ? 'normalize' : 'loop');
 const groups = {};

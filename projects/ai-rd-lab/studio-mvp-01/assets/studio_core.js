@@ -252,12 +252,13 @@
       if (!title) {
         throw new StudioError('IDEAS_REQUIRED', '아이디어 ' + (i + 1) + '의 제목이 비어 있습니다.');
       }
-      var scores = idea.scores || {};
+      var scores = (idea.scores && typeof idea.scores === 'object') ? idea.scores : {};
       var raw = 0;
       var breakdown = [];
       for (var k = 0; k < criteria.length; k++) {
         var crit = criteria[k];
-        var sv = scores[crit.id];
+        // L-06 잔여(RP-055): 프로토타입 체인(Object.prototype.toString 등)이 아니라 반드시 own 속성만 읽는다.
+        var sv = Object.prototype.hasOwnProperty.call(scores, crit.id) ? scores[crit.id] : undefined;
         if (typeof sv === 'string' && sv.trim() !== '') { sv = Number(sv); }
         if (typeof sv !== 'number' || !isFinite(sv) || Math.floor(sv) !== sv || sv < 1 || sv > 5) {
           throw new StudioError('INVALID_SCORES',
@@ -1086,6 +1087,19 @@
     if (rounds.length > 0 && input.status === STATUS.RUNNING && rounds.length >= policy.maxRounds) {
       shapeError('step8.loop.status', '최대 라운드에 도달한 기록은 RUNNING일 수 없습니다.');
     }
+    // P3(RP-055 P3-B): outcome PASS는 실제 통과 라운드(평가자 passed·결함 0·회귀 0)만 가리킬 수 있다.
+    if (input.outcome === OUTCOME.PASS) {
+      if (finalVersion === null) { shapeError('step8.loop.finalVersion', 'PASS 종료 사유에는 최종 버전이 있어야 합니다.'); }
+      var passRound = rounds[finalVersion - 1];
+      if (!passRound || passRound.evaluation.passed !== true ||
+          passRound.evaluation.defects.length !== 0 || passRound.regressions.length !== 0) {
+        shapeError('step8.loop.outcome', 'PASS 종료 사유는 평가 통과(passed)·결함 0·회귀 0인 최종 라운드와 함께여야 합니다.');
+      }
+    }
+    // P3(RP-055 P3-B): 진행 중·중단 상태에는 승인 기록이 있을 수 없다(승인은 AWAITING_APPROVAL에서만).
+    if (input.status === STATUS.RUNNING || input.status === STATUS.HALTED_STOP || input.status === STATUS.HALTED_BUDGET) {
+      if (!isMissing(input.approval)) { shapeError('step8.loop.approval', input.status + ' 상태에는 승인 기록이 있을 수 없습니다.'); }
+    }
 
     var approvalOut = null;
     if (!isMissing(input.approval)) {
@@ -1129,6 +1143,8 @@
       loop.recheckRequired = true;
     } else if (loop.status === STATUS.AWAITING_APPROVAL) {
       if (loop.approval) { loop.approval = null; }
+      // P3(RP-055 P3-B): 외부/재불러오기 JSON의 recheckRequired:true(재확인 필요 표시)를 보존한다.
+      loop.recheckRequired = input.recheckRequired === true;
     } else if (loop.status === STATUS.REJECTED) {
       if (!loop.approval || loop.approval.approved !== false) { shapeError('step8.loop.approval', '거절 상태에는 거절 기록이 있어야 합니다.'); }
     } else if (loop.approval) {
@@ -1197,7 +1213,7 @@
     var ideas = [];
     for (var ii = 0; ii < 3; ii++) {
       var srcIdea = src.step3.ideas[ii] || {};
-      var scores = {};
+      var scores = Object.create(null);
       if (isPlainObject(srcIdea.scores)) {
         var skeys = Object.keys(srcIdea.scores);
         for (var si = 0; si < skeys.length; si++) {

@@ -215,6 +215,10 @@ class IntegrationContractJsTests(unittest.TestCase):
             "skill_validate_rejects_operational_promotion", "skill_apply_xss_text_literal",
             "skill_validate_rejects_sensitive_value", "skill_parse_md_roundtrip",
             "skill_parse_rejects_malformed_json", "skill_parse_rejects_oversized",
+            "skill_fixture_raw_schema_and_meta", "skill_fixture_parse_and_validate_ok",
+            "skill_fixture_cards_whitelisted_preserved", "skill_fixture_applies_all_steps_1_to_9",
+            "skill_fixture_md_roundtrip", "skill_fixture_promotion_blocked", "skill_fixture_sensitive_blocked",
+            "skill_fixture_rejects_missing_duplicate_unknown_kind",
         ):
             self.assertIn(required, names)
             self.assertTrue(names[required]["ok"], names[required])
@@ -394,6 +398,8 @@ class P2SecurityJsTests(unittest.TestCase):
             "loop_final_version_rolled_back_rejected", "evaluation_defects_over_limit_rejected",
             "scan_sensitive_depth_limit_fail_closed", "normalize_criteria_prototype_names_distinct",
             "normalize_evaluation_prototype_criterion_ids_kept", "integration_bundle_prototype_card_id_rejected",
+            "loop_pass_outcome_requires_effective_pass_round", "loop_halted_or_running_approval_object_rejected",
+            "loop_awaiting_recheck_required_preserved", "normalize_evaluate_ideas_own_score_keys_only",
         ):
             self.assertIn(required, names)
             self.assertTrue(names[required]["ok"], names[required])
@@ -431,6 +437,82 @@ class RehearsalRegressionTests(unittest.TestCase):
         self.assertIn("koreanSubjectParticle(who) + ' '", app)
         self.assertIn("% 28", app)
         self.assertNotIn("who + '가 '", app)
+
+
+
+class P3ResidualAndFixtureTests(unittest.TestCase):
+    """RP-055 잔여 P3 보강(P3-D preview 가드 위치·L-06·L-05 R4~R7)과 muse-1 스킬 카드 6종 호환 픽스처 — 정적 계약."""
+
+    def test_preview_guard_scanner_targets_last_real_body_case_insensitive(self):
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        self.assertIn("function findPreviewGuardIndex(html)", app)
+        self.assertIn("var at = findPreviewGuardIndex(html);", app)
+        # 첫 </body> 고정 indexOf를 쓰지 않는다
+        self.assertNotIn("var at = html.indexOf('</body>');", app)
+        self.assertIn("</body>", app)  # 주석/문서화 문자열
+        scanner = app[app.index("function findPreviewGuardIndex(html)"): app.index("function previewSrcdoc(html)")]
+        self.assertIn("last = lt", scanner)                       # 마지막 실제 </body>
+        self.assertIn("/i.test(html.slice(lt, lt + 16))", scanner)  # 대소문자 무시
+        for tag in ("script", "style", "textarea", "title", "noscript"):
+            self.assertIn("'" + tag + "'", scanner)
+        self.assertIn("'<!--'", scanner)
+        self.assertIn("var closeRe = new RegExp('</' + tag + '", scanner)
+        self.assertIn(", 'ig');", scanner)
+        self.assertIn("closeRe.lastIndex = gt + 1;", scanner)
+        self.assertIn("i = cm.index + cm[0].length; continue;", scanner)
+        self.assertIn("last = -1", scanner)
+        # 저장 산출물 불변: srcdoc 대입은 여전히 단일 지점
+        self.assertEqual(app.count(".srcdoc ="), 1)
+
+    def test_core_l06_l05_residual_guards_present(self):
+        core = (PROJECT_ROOT / "assets" / "studio_core.js").read_text(encoding="utf-8")
+        for token in (
+            "Object.prototype.hasOwnProperty.call(scores, crit.id) ? scores[crit.id] : undefined",
+            "var scores = Object.create(null);",
+            "passRound.evaluation.passed !== true",
+            "passRound.regressions.length !== 0",
+            "상태에는 승인 기록이 있을 수 없습니다.",
+            "loop.recheckRequired = input.recheckRequired === true;",
+        ):
+            self.assertIn(token, core, token)
+        self.assertGreaterEqual(core.count("Object.create(null)"), 4)
+
+    def test_slot_manual_load_and_apply_have_stop_guards(self):
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        for token in (
+            "STOP이 켜져 있어 스킬 카드 적용이 차단됩니다",
+            "STOP이 켜져 있어 스킬 카드 번들 가져오기가 차단됩니다",
+        ):
+            self.assertIn(token, app, token)
+        # STOP 잠금 선택자는 여전히 슬롯 입력·버튼·선택을 모두 포함한다
+        self.assertIn("#integration-slot input, #integration-slot textarea, #integration-slot select, #integration-slot button", app)
+
+    def test_muse1_skill_cards_fixture_schema(self):
+        fx = PROJECT_ROOT / "js_tests" / "fixtures" / "muse1_skill_cards_draft_sample.json"
+        self.assertTrue(fx.is_file(), fx)
+        doc = json.loads(fx.read_text(encoding="utf-8"))
+        self.assertEqual(doc.get("schema"), "studio-mvp-01-skill-cards/1")
+        self.assertEqual(doc.get("status"), "DRAFT")
+        self.assertIs(doc.get("operational"), False)
+        self.assertIs(doc.get("syntheticOnly"), True)
+        self.assertEqual(doc.get("effectVerified"), False)
+        kinds = ["empathy-problem", "similar-differentiation", "mvp-requirements", "ui-ux-accessibility", "qa-debug", "pitch-storyboard"]
+        self.assertEqual([c["id"] for c in doc["cards"]], kinds)
+        covered = set()
+        for c in doc["cards"]:
+            self.assertIs(c.get("operational"), False)
+            self.assertIs(c.get("effectVerified"), False)
+            for key in ("minInput", "prompt", "outputFormat", "version", "source", "license"):
+                self.assertIsInstance(c.get(key), str)
+                self.assertTrue(c[key].strip(), f"{c['id']}.{key}")
+            for key in ("failureExamples", "acceptanceCriteria", "dependencies", "conflicts"):
+                self.assertIsInstance(c.get(key), list, f"{c['id']}.{key}")
+            self.assertTrue(c["questions"] and c["checklist"] and c["guardrails"], c["id"])
+            covered.update(c["steps"])
+        self.assertEqual(covered, set(range(1, 10)))
+        text = fx.read_text(encoding="utf-8")
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
 
 
 class HandoffAndDocsTests(unittest.TestCase):
