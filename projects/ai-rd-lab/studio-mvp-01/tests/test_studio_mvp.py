@@ -399,6 +399,22 @@ class P2SecurityJsTests(unittest.TestCase):
             self.assertTrue(names[required]["ok"], names[required])
 
 
+class RehearsalRegressionTests(unittest.TestCase):
+    """연수 리허설(12/21)에서 발견된 4단계 반론 표 렌더 회귀 가드."""
+
+    def test_step4_objections_render_into_objection_table(self):
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        start = app.index("  function renderStep4() {")
+        end = app.index("  // ------------------------------------------------------------------\n  // 5단계", start)
+        body = app[start:end]
+        sim_part, obj_part = body.split("var ob = byId('s4-obj-body'); clear(ob);", 1)
+        self.assertIn("tb.appendChild(tr);", sim_part, "유사 서비스 행은 #s4-similar-body(tb)에 붙여야 한다")
+        self.assertNotIn("tb.appendChild(tr);", obj_part, "반론 행은 #s4-similar-body(tb)가 아니라 #s4-obj-body(ob)에 붙여야 한다")
+        self.assertIn("ob.appendChild(tr);", obj_part, "반론 행은 #s4-obj-body(ob)에 붙여야 한다")
+        self.assertIn("aria-label', '반론 '", obj_part)
+        self.assertEqual(body.count("appendChild(tr);"), 2, body.count("appendChild(tr);"))
+
+
 class HandoffAndDocsTests(unittest.TestCase):
     def test_handoff_template_has_required_sections(self):
         text = (PROJECT_ROOT / "handoff" / "INDEPENDENT_REVIEW_HANDOFF.md").read_text(encoding="utf-8")

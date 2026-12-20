@@ -581,7 +581,7 @@
         var del = mk('button', 'btn ghost small cell-btn', '삭제'); del.type = 'button';
         del.addEventListener('click', function () { project.step4.objections.splice(idx, 1); renderStep4(); touch(); renderStepper(); });
         tdD.appendChild(del); tr.appendChild(tdD);
-        tb.appendChild(tr);
+        ob.appendChild(tr);
       })(j);
     }
     byId('s4-obj-empty').hidden = s4.objections.length > 0;

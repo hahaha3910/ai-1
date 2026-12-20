@@ -124,6 +124,57 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.screenshot(path=str(out_dir / "shot-03-weighted.png"), full_page=True)
                 screenshots.append("shot-03-weighted.png")
 
+                # ---------- F. 4단계 유사 서비스·반론 표 렌더 (12/21 리허설 회귀 11항목) ----------
+                page.locator("#stepper button").nth(3).click()
+                page.wait_for_selector("#panel-step4", state="visible")
+                check("step4_similar_rows_examples", page.locator("#s4-similar-body tr").count() == 2,
+                      f"rows={page.locator('#s4-similar-body tr').count()}")
+                check("step4_objection_rows_examples", page.locator("#s4-obj-body tr").count() == 2,
+                      f"rows={page.locator('#s4-obj-body tr').count()}")
+                aria_sim = page.evaluate("() => Array.from(document.querySelectorAll('#s4-similar-body [aria-label]')).map(e => e.getAttribute('aria-label'))")
+                aria_obj = page.evaluate("() => Array.from(document.querySelectorAll('#s4-obj-body [aria-label]')).map(e => e.getAttribute('aria-label'))")
+                check("step4_tables_not_mixed",
+                      len(aria_sim) >= 6 and all("유사 서비스" in a for a in aria_sim)
+                      and len(aria_obj) >= 4 and all("반론" in a for a in aria_obj),
+                      f"sim={aria_sim[:1]} obj={aria_obj[:1]}")
+                check("step4_similar_empty_hidden", not page.locator("#s4-similar-empty").is_visible())
+                check("step4_objection_empty_hidden", not page.locator("#s4-obj-empty").is_visible())
+                page.click("#s4-similar-add")
+                page.wait_for_timeout(100)
+                sim_row3 = page.locator("#s4-similar-body tr").filter(
+                    has=page.locator("input[aria-label='유사 서비스 3 이름']")
+                )
+                check("step4_similar_add_row",
+                      page.locator("#s4-similar-body tr").count() == 3 and page.locator("#s4-obj-body tr").count() == 2,
+                      f"sim={page.locator('#s4-similar-body tr').count()} obj={page.locator('#s4-obj-body tr').count()}")
+                sim_row3.locator("input").first.fill("회귀 유사 서비스(가상)")
+                sim_row3.locator("textarea").nth(0).fill("제공 기능(가상)")
+                sim_row3.locator("textarea").nth(1).fill("차이점(가상)")
+                page.wait_for_timeout(80)
+                check("step4_similar_edit_saved",
+                      page.evaluate("() => { const s = window.StudioApp.getProject().step4.similar; return s.length === 3 && s[2].name === '회귀 유사 서비스(가상)' && s[2].difference === '차이점(가상)'; }"))
+                sim_row3.locator("button").click()
+                page.wait_for_timeout(100)
+                check("step4_similar_delete_keeps_objections",
+                      page.locator("#s4-similar-body tr").count() == 2 and page.locator("#s4-obj-body tr").count() == 2)
+                page.click("#s4-obj-add")
+                page.wait_for_timeout(100)
+                obj_row3 = page.locator("#s4-obj-body tr").filter(
+                    has=page.locator("textarea[aria-label='반론 3 반론']")
+                )
+                check("step4_objection_add_row",
+                      page.locator("#s4-obj-body tr").count() == 3 and page.locator("#s4-similar-body tr").count() == 2,
+                      f"sim={page.locator('#s4-similar-body tr').count()} obj={page.locator('#s4-obj-body tr').count()}")
+                obj_row3.locator("textarea").nth(0).fill("회귀 반론(가상)")
+                obj_row3.locator("textarea").nth(1).fill("대응(가상)")
+                page.wait_for_timeout(80)
+                check("step4_objection_edit_saved",
+                      page.evaluate("() => { const o = window.StudioApp.getProject().step4.objections; return o.length === 3 && o[2].objection === '회귀 반론(가상)' && o[2].response === '대응(가상)'; }"))
+                obj_row3.locator("button").click()
+                page.wait_for_timeout(100)
+                check("step4_objection_delete_keeps_similar",
+                      page.locator("#s4-obj-body tr").count() == 2 and page.locator("#s4-similar-body tr").count() == 2)
+
                 # 6단계: 시제품 미리보기/폼 실제 작동
                 page.locator("#stepper button").nth(5).click()
                 frame = page.frame_locator("#s6-preview")
