@@ -6,9 +6,9 @@
   "file_bytes": {
     "index.html": 24956,
     "assets/styles.css": 9303,
-    "assets/studio_core.js": 95166,
-    "assets/studio_app.js": 94723,
-    "assets/studio_integrations.js": 38340,
+    "assets/studio_core.js": 97194,
+    "assets/studio_app.js": 95717,
+    "assets/studio_integrations.js": 39090,
     "assets/synthetic_scenarios.js": 15676,
     "assets/studio_data.js": 1738635
   },

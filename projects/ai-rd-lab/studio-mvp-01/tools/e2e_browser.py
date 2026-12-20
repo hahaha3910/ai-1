@@ -414,6 +414,22 @@ def run(out_dir: Path) -> dict[str, Any]:
                       and page.locator("#s8-apply-fix").is_disabled() and page.locator("#s9-download-record-json").is_disabled())
                 check("stop_locks_header_mutation", page.locator("#btn-new").is_disabled() and page.locator("#btn-example-p1").is_disabled()
                       and page.locator("#btn-import").is_disabled() and page.locator("#btn-export-json").is_disabled())
+                # P3(피클 2 메모): 연동 슬롯(#integration-slot) 컨트롤도 STOP 시 잠긴다. 단 접이식 <summary> 열람·읽기는 유지.
+                check("stop_locks_integration_slot_controls",
+                      page.locator("#slot-skill-apply").is_disabled() and page.locator("#slot-skill-step").is_disabled()
+                      and page.locator("#slot-skill-default").is_disabled() and page.locator("#slot-skill-export-md").is_disabled()
+                      and page.locator("#slot-adapter-approved").is_disabled() and page.locator("#slot-adapter-reset").is_disabled()
+                      and page.locator("#slot-adapter-gate-higgsfield").is_disabled()
+                      and page.locator("#slot-adapter-transition-higgsfield").is_disabled())
+                if page.locator("#integration-details").get_attribute("open") is None:
+                    page.locator("#integration-details summary").click()
+                    page.wait_for_timeout(100)
+                check("stop_keeps_integration_summary_readable",
+                      page.locator("#integration-details").get_attribute("open") is not None
+                      and page.locator("#slot-skill-list li").count() == 6
+                      and "DRAFT (SYNTHETIC)" in page.inner_text("#slot-skill-list"))
+                page.locator("#integration-details summary").click()
+                page.wait_for_timeout(100)
                 check("stop_keeps_toggle_and_stepper", page.locator("#btn-stop").is_enabled() and page.locator("#stepper button").first.is_enabled())
                 stored_after_stop = page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''")
                 check("stop_no_localstorage_write", stored_after_stop == stored_before_stop,
@@ -449,12 +465,19 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("stop_latch_survives_reload", "STOP 켜짐" in page.inner_text("#badge-stop")
                       and page.get_attribute("#main", "data-stop-locked") == "true", page.inner_text("#badge-stop"))
                 check("stop_latch_inputs_locked", page.locator("#s1-topic").is_disabled())
+                check("stop_latch_integration_slot_locked",
+                      page.locator("#slot-skill-apply").is_disabled() and page.locator("#slot-skill-step").is_disabled()
+                      and page.locator("#slot-adapter-gate-higgsfield").is_disabled())
                 check("stop_latch_no_localstorage_write",
                       page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''") == stored_before_stop)
                 page.click("#btn-stop")
                 page.wait_for_timeout(300)
                 check("stop_off_restores", "STOP 꺼짐" in page.inner_text("#badge-stop"))
                 check("stop_off_unlocks_inputs", page.locator("#s1-topic").is_enabled() and page.locator("#btn-new").is_enabled())
+                check("stop_off_unlocks_integration_slot_controls",
+                      page.locator("#slot-skill-apply").is_enabled() and page.locator("#slot-skill-step").is_enabled()
+                      and page.locator("#slot-skill-export-md").is_enabled() and page.locator("#slot-adapter-approved").is_enabled()
+                      and page.locator("#slot-adapter-gate-higgsfield").is_enabled())
                 # STOP 해제 후 정상 승인 게이트 동작(이름을 다시 적고 승인)
                 page.locator("#stepper button").nth(7).click()
                 page.fill("#s8-approver", "사용자(가상)")
@@ -635,6 +658,40 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("tamper_rejected_keeps_state_and_storage", state_kept)
                 check("tamper_rejected_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
 
+                # ---------- Q-1. L-09 과대 파일·깊은 중첩 JSON 불러오기 fail-closed ----------
+                big_path = out_dir / "oversized-import.json"
+                big_path.write_text('{"schema":"studio-mvp-01/1","pad":"' + ("A" * (1024 * 1024 + 64)) + '"}', encoding="utf-8")
+                page.set_input_files("#file-import", str(big_path))
+                page.wait_for_timeout(300)
+                big_banner = page.inner_text("#banner")
+                check("oversized_import_rejected", "파일이 너무 큽니다" in big_banner, big_banner[:140])
+                check("oversized_import_keeps_state",
+                      page.input_value("#s1-topic") == "L-04 롤백 기준 주제"
+                      and page.evaluate("() => localStorage.getItem('studio-mvp-01:v1') || ''") == stored_before_bad)
+                deep_path = out_dir / "deep-nested-import.json"
+                base_json = json.dumps(base_project, ensure_ascii=False)
+                deep_payload = base_json[:-1] + ',"x":' + ("[" * 3000) + ("]" * 3000) + '}'
+                deep_path.write_text(deep_payload, encoding="utf-8")
+                page.set_input_files("#file-import", str(deep_path))
+                page.wait_for_timeout(400)
+                # 깊은 중첩 미지 필드는 정규화 시 버려지거나 안전하게 거부되어야 한다(페이지 오류 0).
+                deep_import_ok = (page.input_value("#s1-topic") in ("L-04 롤백 기준 주제", ""))
+                deep_scan = page.evaluate("""() => {
+                  let d = ['가상'];
+                  for (let i = 0; i < 40; i++) { d = [d]; }
+                  const scan = window.StudioCore.scanSensitive(d);
+                  const b = window.StudioIntegrations.getDefaultSkillBundle();
+                  b.extra = d;
+                  const br = window.StudioIntegrations.validateSkillCardBundle(b);
+                  return { ok: scan.ok, types: scan.findings.map((f) => f.type), bundleCode: br.code, bundleOk: br.ok };
+                }""")
+                check("deep_nesting_scan_fail_closed",
+                      deep_scan["ok"] is False and "nesting_depth" in deep_scan["types"]
+                      and deep_scan["bundleOk"] is False and deep_scan["bundleCode"] == "SENSITIVE_BLOCKED", str(deep_scan))
+                check("deep_nested_import_no_crash", deep_import_ok,
+                      page.input_value("#s1-topic")[:40] + " | " + page.inner_text("#banner")[:80])
+                check("oversized_deep_import_no_page_errors", len(page_errors) == errors_before_q, "; ".join(page_errors[-2:]))
+
                 # 복구 가능한 손상(잘못된 result, null versionArtifacts)은 안전 기본값으로 정규화해 계속 동작
                 repair_fp = _write_tamper(
                     "nested-repairable.json",
@@ -734,6 +791,15 @@ def run(out_dir: Path) -> dict[str, Any]:
                     ("aws_key", "AKIA" + "IOSFODNN7EXAMPLE"),
                     ("korean_password", "\ube44\ubc00\ubc88\ud638: " + "1234"),
                     ("password_short", "password = " + "abc"),
+                    # P3(PKL3-RP-054 잔여 우회): 구분자·0505·비가시 문자·Amex 4-4-4-3·소문자 키·api key 공백·한국어 조사
+                    ("phone_comma", ",".join(["0" + "10", "1234", "5678"])),
+                    ("phone_middot", "·".join(["0" + "10", "1234", "5678"])),
+                    ("phone_0505", "-".join(["0505", "1234", "5678"])),
+                    ("phone_invisible", "0" + "\u180e" + "10-" + "1234-" + "5678"),
+                    ("card_amex_4443", "-".join(["3782", "8224", "6310", "005"])),
+                    ("aws_key_lower", "akia" + "iosfodnn7example"),
+                    ("api_key_space", "api " + "key" + " = " + "abc"),
+                    ("korean_password_particle", "\ube44\ubc00\ubc88\ud638\ub294 " + "1234"),
                 ]
                 all_blocked = True
                 for cname, payload in sensitive_cases:

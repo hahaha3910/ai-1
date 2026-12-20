@@ -13,6 +13,8 @@
   var SI = window.StudioIntegrations || null;
   var STORAGE_KEY = 'studio-mvp-01:v1';
   var STOP_LATCH_KEY = 'studio-mvp-01:stop-latch';
+  // L-09 보강: JSON·스킬 카드 번들 불러오기 파일 크기 상한(1MB). 초과 시 읽지 않고 거부한다.
+  var MAX_IMPORT_FILE_BYTES = 1024 * 1024;
   var slot = {
     bundle: null,
     bundleSource: '기본 내장 샘플',
@@ -267,11 +269,11 @@
     applyStopLock();
   }
 
-  // S-01: STOP 활성 시 단계 패널의 입력·버튼과 프로젝트를 바꾸는 헤더 버튼을 잠근다.
-  // STOP 해제 버튼(#btn-stop)과 단계 이동(stepper)은 잠그지 않는다.
+  // S-01: STOP 활성 시 단계 패널의 입력·버튼과 프로젝트를 바꾸는 헤더 버튼, 연동 슬롯(#integration-slot)의
+  // 입력·버튼을 잠근다. STOP 해제 버튼(#btn-stop)·단계 이동(stepper)·접이식 <summary> 열람은 잠그지 않는다.
   var STOP_LOCK_ATTR = 'data-stop-lock';
   function stopLockNodes() {
-    return document.querySelectorAll('main .panel input, main .panel textarea, main .panel select, main .panel button, #btn-new, #btn-example-p1, #btn-example-p2, #btn-example-p3, #btn-import, #file-import, #btn-export-json');
+    return document.querySelectorAll('main .panel input, main .panel textarea, main .panel select, main .panel button, #btn-new, #btn-example-p1, #btn-example-p2, #btn-example-p3, #btn-import, #file-import, #btn-export-json, #integration-slot input, #integration-slot textarea, #integration-slot select, #integration-slot button');
   }
   function releaseStopLock() {
     var nodes = stopLockNodes();
@@ -1422,6 +1424,13 @@
       err('s9-errors', stoppedMsg);
       return;
     }
+    if (!file) { return; }
+    if (typeof file.size === 'number' && file.size > MAX_IMPORT_FILE_BYTES) {
+      var tooBigMsg = 'JSON 파일이 너무 큽니다(최대 1MB). 기존 내용을 유지합니다.';
+      setBanner(tooBigMsg, 'error');
+      err('s9-errors', tooBigMsg);
+      return;
+    }
     var reader = new FileReader();
     reader.onload = function () {
       var prevProject = project;
@@ -1561,6 +1570,11 @@
   }
   function importSlotSkillFile(file) {
     slotErr('');
+    if (!file) { return; }
+    if (typeof file.size === 'number' && file.size > MAX_IMPORT_FILE_BYTES) {
+      slotErr('스킬 카드 번들 파일이 너무 큽니다(최대 1MB).');
+      return;
+    }
     var reader = new FileReader();
     reader.onload = function () {
       try {
@@ -1878,6 +1892,8 @@
       setBanner('초기 화면을 그리지 못해 빈 프로젝트로 시작했습니다. (' + (e && e.message ? e.message : '') + ')', 'error');
     }
     initSlot();
+    // STOP 래치로 복원된 경우 initSlot()이 동적으로 만든 연동 슬롯 버튼까지 다시 잠근다.
+    applyStopLock();
   }
 
   window.StudioApp = {

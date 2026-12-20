@@ -50,8 +50,10 @@
   // L-08 보강: studio_core.js의 normalizeSensitiveText/SENSITIVE_PATTERNS와 같은 규칙을 쓴다.
   // (NFKC 전각→ASCII · 제로폭/포맷 문자 제거 · 대시 통일 · 줄바꿈/공백 압축 · 40자 git SHA 제외)
   // ---------------------------------------------------------------------
-  var SENSITIVE_SCAN_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/g;
+  // L-08 P3 보강: 비가시 문자(U+180E·U+FE0F·U+034F·U+3164·U+2800·변형 선택자·한글 채움문자 등)까지 제거한다.
+  var SENSITIVE_SCAN_FORMAT_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g;
   var SENSITIVE_SCAN_DASH_RE = /[\u2010-\u2015\u2212\uFF0D]/g;
+  var SENSITIVE_SCAN_MAX_DEPTH = 32;
 
   function normalizeSensitiveText(text) {
     var s = String(text === null || text === undefined ? '' : text);
@@ -67,11 +69,11 @@
   var SENSITIVE_PATTERNS = [
     { type: 'email', re: /[A-Za-z0-9._%+\-\uAC00-\uD7A3]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g },
     { type: 'rrn', re: /(?<!\d)\d{6}[- .]?\d{7}(?!\d)/g },
-    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})(?!\d)/g },
-    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4})(?!\d)/g },
-    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/g },
+    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5}|3[47]\d{2}[- ]?\d{4}[- ]?\d{4}[- ]?\d{3})(?!\d)/g },
+    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,3}\)?[- ._/,·]?\d{3,4}[- ._/,·]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,3}\)?[- ._/,·]?\d{3,4}[- ._/,·]?\d{4})(?!\d)/g },
+    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/gi },
     { type: 'long_token', re: /\b[A-Za-z0-9]{32,}\b/g },
-    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}/gi }
+    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[\s_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)(?:는|은|이|가|를|을|도|만)\s*:?\s*[A-Za-z0-9!@#$%^&*._\-]{2,}/gi }
   ];
 
   // 정상적인 40자 git SHA-1·64자 SHA-256(순수 hex)은 long_token 오탐에서 제외한다.
@@ -81,15 +83,18 @@
 
   function containsSensitive(value) {
     var strings = [];
-    (function walk(v) {
+    var depthExceeded = false;
+    (function walk(v, depth) {
+      if (depth > SENSITIVE_SCAN_MAX_DEPTH) { depthExceeded = true; return; }
       if (typeof v === 'string') { if (v.length > 0) { strings.push(v); } return; }
-      if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) { walk(v[i]); } return; }
+      if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) { walk(v[i], depth + 1); } return; }
       if (v && typeof v === 'object') {
         var keys = Object.keys(v);
-        for (var k = 0; k < keys.length; k++) { walk(v[keys[k]]); }
+        for (var k = 0; k < keys.length; k++) { walk(v[keys[k]], depth + 1); }
       }
-    })(value);
-    var found = {};
+    })(value, 0);
+    var found = Object.create(null);
+    if (depthExceeded) { found.nesting_depth = true; }
     for (var s = 0; s < strings.length; s++) {
       var scan = normalizeSensitiveText(strings[s]);
       for (var p = 0; p < SENSITIVE_PATTERNS.length; p++) {
@@ -118,7 +123,7 @@
     { id: 'pitch-storyboard', title: '발표/스토리보드', steps: [9] }
   ];
 
-  var KIND_BY_ID = {};
+  var KIND_BY_ID = Object.create(null);
   (function () {
     for (var i = 0; i < SKILL_CARD_KINDS.length; i++) { KIND_BY_ID[SKILL_CARD_KINDS[i].id] = SKILL_CARD_KINDS[i]; }
   })();
@@ -189,8 +194,8 @@
     if (input.cards.length !== SKILL_CARD_KINDS.length) {
       errors.push('스킬 카드는 정확히 6장이어야 합니다. (현재 ' + input.cards.length + '장)');
     }
-    var seen = {};
-    var stepCoverage = {};
+    var seen = Object.create(null);
+    var stepCoverage = Object.create(null);
     var cards = [];
     for (var i = 0; i < input.cards.length; i++) {
       var card = input.cards[i];
@@ -245,7 +250,7 @@
     if (uncovered.length) { warnings.push('스킬 카드가 연결되지 않은 단계: ' + uncovered.join(', ')); }
     if (errors.length) { return result; }
     // 6종 정본 순서로 정렬해 돌려준다(입력 순서와 무관하게 안정적).
-    var order = {};
+    var order = Object.create(null);
     for (var o = 0; o < SKILL_CARD_KINDS.length; o++) { order[SKILL_CARD_KINDS[o].id] = o; }
     cards.sort(function (a, b) { return order[a.id] - order[b.id]; });
     result.ok = true;

@@ -288,6 +288,74 @@ class P2StaticContractTests(unittest.TestCase):
         ):
             self.assertIn(token, text, token)
 
+    def test_sensitive_normalization_block_synced(self):
+        def block(name: str) -> str:
+            text = (PROJECT_ROOT / "assets" / name).read_text(encoding="utf-8")
+            start = text.index("  // L-08 P3 보강")
+            end = text.index("  // 정상적인 40자 git SHA-1")
+            return text[start:end]
+
+        core = block("studio_core.js")
+        integ = block("studio_integrations.js")
+        self.assertEqual(core, integ, "studio_core.js ↔ studio_integrations.js 민감값 정규화/패턴 블록 불일치")
+        for token in ("SENSITIVE_SCAN_MAX_DEPTH", "\\u034F", "\\u180B-\\u180F", "\\u200B-\\u200F", "\\u2800", "\\u3164", "\\uFE00-\\uFE0F", "\\uFFA0"):
+            self.assertIn(token, core, token)
+
+    def test_p3_prototype_maps_and_bounds_present(self):
+        core = (PROJECT_ROOT / "assets" / "studio_core.js").read_text(encoding="utf-8")
+        integ = (PROJECT_ROOT / "assets" / "studio_integrations.js").read_text(encoding="utf-8")
+        app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+        for token in (
+            "Object.create(null)", "input.rounds.length > policy.maxRounds",
+            "input.status === STATUS.RUNNING && input.outcome === OUTCOME.PASS",
+            "rounds[finalVersion - 1] && rounds[finalVersion - 1].rolledBack",
+            "rec.evaluation.defects.length > IMPORT_LIMITS.defects",
+            "defectsIn.length > IMPORT_LIMITS.defects",
+            "collectStrings(value, path, out, depth)", "nesting_depth",
+        ):
+            self.assertIn(token, core, token)
+        self.assertGreaterEqual(core.count("Object.create(null)"), 3)
+        self.assertGreaterEqual(integ.count("Object.create(null)"), 4)
+        for token in (
+            "#integration-slot input, #integration-slot textarea, #integration-slot select, #integration-slot button",
+            "MAX_IMPORT_FILE_BYTES", "JSON 파일이 너무 큽니다", "스킬 카드 번들 파일이 너무 큽니다",
+        ):
+            self.assertIn(token, app, token)
+        # STOP 잠금 선택자는 접이식 <summary>를 잠그지 않는다(열람 유지)
+        selector = app[app.index("function stopLockNodes()"): app.index("function releaseStopLock()")]
+        self.assertNotIn("summary", selector)
+        self.assertIn("initSlot();", app)
+        self.assertIn("applyStopLock();\n  }", app)
+
+    def test_p2_runner_synthetic_literals_are_split(self):
+        """정적 비밀값/PII 스캐너의 기계 P0 오탐을 피하도록 합성 샘플 리터럴을 분할 조립한다(피클 2 참고 메모)."""
+        runner = (PROJECT_ROOT / "js_tests" / "run_p2_security.js").read_text(encoding="utf-8")
+        self.assertIn("const J = (...parts) => parts.join('')", runner)
+        contiguous = [
+            "900101" + "-" + "1234567",
+            "AKIA" + "IOSFODNN7EXAMPLE",
+            "3782" + "822463" + "10005",
+            "4111" + "-1111" + "-1111" + "-1111",
+            "4111" + "1111" + "1111" + "1111",
+            "password = abc",
+            "sk-" + "abc-def",
+        ]
+        for needle in contiguous:
+            self.assertNotIn(needle, runner, f"분할 조립 필요: {needle[:6]}…")
+        for token in (
+            "filter_detects_invisible_and_separator_variants",
+            "filter_detects_case_insensitive_and_korean_particle",
+            "normalize_criteria_prototype_names_distinct",
+            "normalize_evaluation_prototype_criterion_ids_kept",
+            "integration_bundle_prototype_card_id_rejected",
+            "loop_rounds_exceed_policy_max_rejected",
+            "loop_running_outcome_pass_rejected",
+            "loop_final_version_rolled_back_rejected",
+            "evaluation_defects_over_limit_rejected",
+            "scan_sensitive_depth_limit_fail_closed",
+        ):
+            self.assertIn(token, runner, token)
+
 
 @unittest.skipUnless(studio_check.find_deno(), "deno 없음 — JS 실행 테스트 BLOCKED(skip)")
 class P2SecurityJsTests(unittest.TestCase):
@@ -301,7 +369,7 @@ class P2SecurityJsTests(unittest.TestCase):
         self.assertTrue(self.res["ok"], self.res.get("failed_checks") or self.res.get("error"))
         self.assertEqual(self.res["failed"], 0)
         self.assertEqual(self.res.get("syntheticOnly"), True)
-        self.assertGreaterEqual(self.res["passed"], 25)
+        self.assertGreaterEqual(self.res["passed"], 33)
 
     def test_l08_filter_group(self):
         g = self.res["groups"]["filter"]
@@ -322,6 +390,10 @@ class P2SecurityJsTests(unittest.TestCase):
             "loop_approved_reset_to_awaiting_recheck", "loop_recheck_can_be_reapproved",
             "loop_forged_approval_on_awaiting_cleared", "loop_tampered_policy_and_state_rejected",
             "loop_approved_without_rounds_rejected", "loop_valid_running_and_two_round_preserved",
+            "loop_rounds_exceed_policy_max_rejected", "loop_running_outcome_pass_rejected",
+            "loop_final_version_rolled_back_rejected", "evaluation_defects_over_limit_rejected",
+            "scan_sensitive_depth_limit_fail_closed", "normalize_criteria_prototype_names_distinct",
+            "normalize_evaluation_prototype_criterion_ids_kept", "integration_bundle_prototype_card_id_rejected",
         ):
             self.assertIn(required, names)
             self.assertTrue(names[required]["ok"], names[required])

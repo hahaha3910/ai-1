@@ -1,4 +1,4 @@
-E2E PASS — 181 passed / 0 failed / requests=28
+E2E PASS — 198 passed / 0 failed / requests=28
 PASS load_stepper_9
 PASS load_title
 PASS a11y_file_input_aria_label
@@ -89,6 +89,8 @@ PASS stop_marks_main_locked
 PASS stop_locks_inputs
 PASS stop_locks_action_buttons
 PASS stop_locks_header_mutation
+PASS stop_locks_integration_slot_controls
+PASS stop_keeps_integration_summary_readable
 PASS stop_keeps_toggle_and_stepper
 PASS stop_no_localstorage_write
 PASS stop_forced_input_blocked
@@ -97,9 +99,11 @@ PASS stop_blocks_approval
 PASS stop_blocks_export_button
 PASS stop_latch_survives_reload
 PASS stop_latch_inputs_locked
+PASS stop_latch_integration_slot_locked
 PASS stop_latch_no_localstorage_write
 PASS stop_off_restores
 PASS stop_off_unlocks_inputs
+PASS stop_off_unlocks_integration_slot_controls
 PASS stop_off_approval_works
 PASS p3_auto_run_awaiting
 PASS p3_history_3
@@ -136,6 +140,11 @@ PASS tamper_rejected_nested-artifact-string
 PASS tamper_rejected_nested-version-artifacts-array
 PASS tamper_rejected_keeps_state_and_storage
 PASS tamper_rejected_no_page_errors
+PASS oversized_import_rejected
+PASS oversized_import_keeps_state
+PASS deep_nesting_scan_fail_closed
+PASS deep_nested_import_no_crash
+PASS oversized_deep_import_no_page_errors
 PASS tamper_repairable_normalized
 PASS tamper_repairable_no_page_errors
 PASS corrupt_storage_no_crash
@@ -165,6 +174,14 @@ PASS sensitive_blocks_email_korean
 PASS sensitive_blocks_aws_key
 PASS sensitive_blocks_korean_password
 PASS sensitive_blocks_password_short
+PASS sensitive_blocks_phone_comma
+PASS sensitive_blocks_phone_middot
+PASS sensitive_blocks_phone_0505
+PASS sensitive_blocks_phone_invisible
+PASS sensitive_blocks_card_amex_4443
+PASS sensitive_blocks_aws_key_lower
+PASS sensitive_blocks_api_key_space
+PASS sensitive_blocks_korean_password_particle
 PASS sensitive_all_variants_blocked
 PASS sensitive_git_sha_not_flagged
 PASS sensitive_git_sha_saved

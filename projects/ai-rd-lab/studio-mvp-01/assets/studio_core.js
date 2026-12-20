@@ -119,8 +119,10 @@
   // 줄바꿈/공백 압축을 적용해 흔한 표기 우회(전각 숫자·제로폭 삽입·줄바꿈 분리)를 막는다.
   // studio_integrations.js의 containsSensitive도 같은 규칙을 쓴다(동기화 유지).
   // ---------------------------------------------------------------------
-  var SENSITIVE_SCAN_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/g;
+  // L-08 P3 보강: 비가시 문자(U+180E·U+FE0F·U+034F·U+3164·U+2800·변형 선택자·한글 채움문자 등)까지 제거한다.
+  var SENSITIVE_SCAN_FORMAT_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/g;
   var SENSITIVE_SCAN_DASH_RE = /[\u2010-\u2015\u2212\uFF0D]/g;
+  var SENSITIVE_SCAN_MAX_DEPTH = 32;
 
   function normalizeSensitiveText(text) {
     var s = String(text === null || text === undefined ? '' : text);
@@ -136,11 +138,11 @@
   var SENSITIVE_PATTERNS = [
     { type: 'email', re: /[A-Za-z0-9._%+\-\uAC00-\uD7A3]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g },
     { type: 'rrn', re: /(?<!\d)\d{6}[- .]?\d{7}(?!\d)/g },
-    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})(?!\d)/g },
-    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,2}\)?[- ._/]?\d{3,4}[- ._/]?\d{4})(?!\d)/g },
-    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/g },
+    { type: 'card', re: /(?<!\d)(?:(?:\d{4}[- ]?){3}\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5}|3[47]\d{2}[- ]?\d{4}[- ]?\d{4}[- ]?\d{3})(?!\d)/g },
+    { type: 'phone', re: /(?<!\d)(?:\(?0\d{1,3}\)?[- ._/,·]?\d{3,4}[- ._/,·]?\d{4}|(?:\+82|\b82)[- .]?\(?0?\d{1,3}\)?[- ._/,·]?\d{3,4}[- ._/,·]?\d{4})(?!\d)/g },
+    { type: 'api_key', re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_\-]{3,}|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{2,})/gi },
     { type: 'long_token', re: /\b[A-Za-z0-9]{32,}\b/g },
-    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}/gi }
+    { type: 'secret_kv', re: /(?:password|passwd|pwd|secret|token|api[\s_-]?key)\s*[:=]\s*\S{3,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)\s*[:=]\s*\S{2,}|(?:비밀번호|패스워드|인증번호|비밀\s*번호|API\s*키|액세스\s*키)(?:는|은|이|가|를|을|도|만)\s*:?\s*[A-Za-z0-9!@#$%^&*._\-]{2,}/gi }
   ];
 
   // 정상적인 40자 git SHA-1·64자 SHA-256(순수 hex)은 long_token 오탐에서 제외한다.
@@ -166,17 +168,21 @@
     return out;
   }
 
-  function collectStrings(value, path, out) {
+  // L-09 보강: 깊은 중첩(예: 30,000단계)에서 재귀 스택이 넘치지 않도록 깊이 상한을 둔다.
+  // 상한을 넘기면 조용히 넘기지 않고 실패(fail-closed, type: nesting_depth)로 보고한다.
+  function collectStrings(value, path, out, depth) {
+    var d = typeof depth === 'number' ? depth : 0;
+    if (d > SENSITIVE_SCAN_MAX_DEPTH) { out.depthExceeded = true; return; }
     if (typeof value === 'string') {
       if (value.length > 0) { out.push({ path: path, text: value }); }
     } else if (Array.isArray(value)) {
       for (var i = 0; i < value.length; i++) {
-        collectStrings(value[i], path + '[' + i + ']', out);
+        collectStrings(value[i], path + '[' + i + ']', out, d + 1);
       }
     } else if (value && typeof value === 'object') {
       var keys = Object.keys(value);
       for (var k = 0; k < keys.length; k++) {
-        collectStrings(value[keys[k]], path ? path + '.' + keys[k] : keys[k], out);
+        collectStrings(value[keys[k]], path ? path + '.' + keys[k] : keys[k], out, d + 1);
       }
     }
   }
@@ -185,7 +191,10 @@
   // 반환: { ok, findings: [{ path, type }] } — 원문 값은 담지 않는다.
   function scanSensitive(value) {
     var strings = [];
-    collectStrings(value, '', strings);
+    collectStrings(value, '', strings, 0);
+    if (strings.depthExceeded) {
+      return { ok: false, findings: [{ path: '', type: 'nesting_depth' }] };
+    }
     var findings = [];
     for (var i = 0; i < strings.length; i++) {
       var hits = findSensitive(strings[i].text);
@@ -206,7 +215,7 @@
     if (!Array.isArray(criteria) || criteria.length === 0) {
       throw new StudioError('INVALID_WEIGHTS', '평가 기준이 최소 1개 필요합니다.');
     }
-    var seen = {};
+    var seen = Object.create(null);
     var out = [];
     for (var i = 0; i < criteria.length; i++) {
       var c = criteria[i] || {};
@@ -354,8 +363,11 @@
       throw new StudioError('INVALID_EVALUATION', '점수는 0~100 사이의 숫자여야 합니다.');
     }
     var defectsIn = Array.isArray(input.defects) ? input.defects : [];
+    if (defectsIn.length > IMPORT_LIMITS.defects) {
+      throw new StudioError('INVALID_EVALUATION', '결함 항목이 너무 많습니다(최대 ' + IMPORT_LIMITS.defects + '개).');
+    }
     var defects = [];
-    var seen = {};
+    var seen = Object.create(null);
     for (var i = 0; i < defectsIn.length; i++) {
       var d = normalizeDefect(defectsIn[i] || {});
       if (seen[d.criterionId]) { continue; }
@@ -978,6 +990,9 @@
     if (rec.costKrw !== 0) { shapeError(path + '.costKrw', '비용은 0원만 허용됩니다(0원 고정 정책).'); }
     if (!isPlainObject(rec.evaluation)) { shapeError(path + '.evaluation', '객체여야 합니다.'); }
     if (!isMissing(rec.evaluation.defects) && !Array.isArray(rec.evaluation.defects)) { shapeError(path + '.evaluation.defects', '배열이어야 합니다.'); }
+    if (Array.isArray(rec.evaluation.defects) && rec.evaluation.defects.length > IMPORT_LIMITS.defects) {
+      shapeError(path + '.evaluation.defects', '결함 항목이 너무 많습니다(최대 ' + IMPORT_LIMITS.defects + '개).');
+    }
     var evaluation;
     try { evaluation = normalizeEvaluation(rec.evaluation); }
     catch (e) { throw new StudioError('INVALID_PROJECT', '프로젝트 JSON 형식이 잘못되었습니다: ' + path + '.evaluation — ' + (e && e.message ? e.message : String(e))); }
@@ -1015,12 +1030,14 @@
     }
     if (!Array.isArray(input.rounds)) { shapeError('step8.loop.rounds', '배열이어야 합니다.'); }
     if (input.rounds.length > MAX_ROUNDS) { shapeError('step8.loop.rounds', '라운드 기록은 최대 ' + MAX_ROUNDS + '개입니다.'); }
+    if (input.rounds.length > policy.maxRounds) { shapeError('step8.loop.rounds', '라운드 기록 수가 정책의 최대 라운드(' + policy.maxRounds + ')를 넘습니다.'); }
     var rounds = [];
     for (var i = 0; i < input.rounds.length; i++) { rounds.push(sanitizeImportedRound(input.rounds[i], i)); }
     var statuses = [STATUS.RUNNING, STATUS.AWAITING_APPROVAL, STATUS.APPROVED, STATUS.REJECTED, STATUS.HALTED_STOP, STATUS.HALTED_BUDGET];
     if (statuses.indexOf(input.status) < 0) { shapeError('step8.loop.status', '허용되지 않는 상태입니다: ' + String(input.status).slice(0, 40)); }
     var outcomes = ['', OUTCOME.PASS, OUTCOME.MAX_ROUNDS, OUTCOME.STOP, OUTCOME.BUDGET];
     if (outcomes.indexOf(input.outcome) < 0) { shapeError('step8.loop.outcome', '허용되지 않는 종료 사유입니다.'); }
+    if (input.status === STATUS.RUNNING && input.outcome === OUTCOME.PASS) { shapeError('step8.loop.outcome', 'RUNNING 상태에서는 종료 사유 PASS를 쓸 수 없습니다.'); }
     if (input.roundsRun !== undefined && input.roundsRun !== rounds.length) { shapeError('step8.loop.roundsRun', '라운드 기록 수와 일치하지 않습니다.'); }
     var expectedRevisions = rounds.length > 0 ? rounds.length - 1 : 0;
     if (input.revisionCount !== undefined && input.revisionCount !== expectedRevisions) { shapeError('step8.loop.revisionCount', '라운드 기록과 일치하지 않습니다.'); }
@@ -1042,6 +1059,9 @@
     }
     var bestVersion = versionOrNull(input.bestVersion, 'bestVersion');
     var finalVersion = versionOrNull(input.finalVersion, 'finalVersion');
+    if (finalVersion !== null && rounds[finalVersion - 1] && rounds[finalVersion - 1].rolledBack) {
+      shapeError('step8.loop.finalVersion', '롤백된 버전은 최종 버전이 될 수 없습니다.');
+    }
     if (!isStringArrayOf(input.pendingDefectIds, IMPORT_LIMITS.changes)) { shapeError('step8.loop.pendingDefectIds', '문자열 배열이어야 합니다.'); }
     if (!isStringArrayOf(input.fixedEver, IMPORT_LIMITS.changes)) { shapeError('step8.loop.fixedEver', '문자열 배열이어야 합니다.'); }
     if (!isStringArrayOf(input.baselineDefectIds, IMPORT_LIMITS.changes)) { shapeError('step8.loop.baselineDefectIds', '문자열 배열이어야 합니다.'); }
@@ -1373,7 +1393,7 @@
     if (fieldsIn.length === 0) { throw new StudioError('INVALID_PROTOTYPE', '입력 항목을 하나 이상 추가해 주세요.'); }
     if (fieldsIn.length > 20) { throw new StudioError('INVALID_PROTOTYPE', '입력 항목은 최대 20개까지 가능합니다.'); }
     var fields = [];
-    var seen = {};
+    var seen = Object.create(null);
     for (var i = 0; i < fieldsIn.length; i++) {
       var f = fieldsIn[i] || {};
       var label = sanitizeText(f.label, LIMITS.short);

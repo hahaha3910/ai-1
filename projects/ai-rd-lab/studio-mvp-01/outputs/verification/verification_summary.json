@@ -1,7 +1,7 @@
 {
   "schema": "studio-mvp-01-verification/1",
   "syntheticOnly": true,
-  "generatedAt": "2026-12-20T12:34:48.815161+00:00",
+  "generatedAt": "2026-12-20T13:10:45.039732+00:00",
   "static_offline": {
     "schema": "studio-mvp-01-static-checks/1",
     "syntheticOnly": true,
@@ -10,9 +10,9 @@
     "file_bytes": {
       "index.html": 24956,
       "assets/styles.css": 9303,
-      "assets/studio_core.js": 95166,
-      "assets/studio_app.js": 94723,
-      "assets/studio_integrations.js": 38340,
+      "assets/studio_core.js": 97194,
+      "assets/studio_app.js": 95717,
+      "assets/studio_integrations.js": 39090,
       "assets/synthetic_scenarios.js": 15676,
       "assets/studio_data.js": 1738635
     },
@@ -308,19 +308,19 @@
     "ok": true,
     "schema": "studio-mvp-01-p2-security-check/1",
     "syntheticOnly": true,
-    "passed": 25,
+    "passed": 35,
     "failed": 0,
     "groups": {
       "filter": {
-        "passed": 7,
+        "passed": 9,
         "failed": 0
       },
       "normalize": {
-        "passed": 8,
+        "passed": 10,
         "failed": 0
       },
       "loop": {
-        "passed": 10,
+        "passed": 16,
         "failed": 0
       }
     },
@@ -329,12 +329,17 @@
       {
         "name": "filter_detects_phone_variants",
         "ok": true,
-        "detail": "phone|phone|phone|phone|phone|phone|phone|phone|phone|phone"
+        "detail": "phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone"
       },
       {
         "name": "filter_detects_rrn_card_variants",
         "ok": true,
-        "detail": "rrn|rrn|rrn|card|card|card|card"
+        "detail": "rrn|rrn|rrn|card|card|card|card|card|card"
+      },
+      {
+        "name": "filter_detects_invisible_and_separator_variants",
+        "ok": true,
+        "detail": "invisible=5 card4443=2"
       },
       {
         "name": "filter_detects_email_variants",
@@ -344,7 +349,12 @@
       {
         "name": "filter_detects_token_and_kv_variants",
         "ok": true,
-        "detail": "api_key|api_key|api_key|api_key|api_key+long_token|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv"
+        "detail": "api_key|api_key|api_key|api_key|api_key+long_token|api_key|api_key|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv"
+      },
+      {
+        "name": "filter_detects_case_insensitive_and_korean_particle",
+        "ok": true,
+        "detail": "api_key|secret_kv"
       },
       {
         "name": "filter_allows_git_sha_and_benign_text",
@@ -359,7 +369,7 @@
       {
         "name": "filter_core_integrations_sync",
         "ok": true,
-        "detail": "corpus=45"
+        "detail": "corpus=60"
       },
       {
         "name": "shape_accepts_valid_project",
@@ -448,6 +458,46 @@
       },
       {
         "name": "loop_valid_running_and_two_round_preserved",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_criteria_prototype_names_distinct",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_evaluation_prototype_criterion_ids_kept",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "integration_bundle_prototype_card_id_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_rounds_exceed_policy_max_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_running_outcome_pass_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_final_version_rolled_back_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "evaluation_defects_over_limit_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "scan_sensitive_depth_limit_fail_closed",
         "ok": true,
         "detail": ""
       }

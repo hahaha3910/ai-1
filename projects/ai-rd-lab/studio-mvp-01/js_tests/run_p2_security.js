@@ -4,6 +4,8 @@
  *   정상 40자 git SHA 오탐 제외, studio_core ↔ studio_integrations 동기화
  * - L-03/L-04 프로젝트 JSON 중첩 타입 엄격 검증(거부)·안전 정규화
  * - L-05 step8.loop 승인 게이트/정책 재검증(외부 APPROVED 리셋, 정책 상한·3라운드·0원 고정)
+ * - P3 보강(PKL3-RP-054 잔여): L-08 비가시 문자·구분자·0505·Amex 4-4-4-3·대소문자 무관 키·api key 공백·한국어 조사,
+ *   L-06 prototype 키 충돌 방지(Object.create(null)), L-05/L-09 상한(정책 라운드·RUNNING PASS·롤백 최종버전·defects 상한·깊이 상한)
  * 실행: deno run --no-remote --allow-read js_tests/run_p2_security.js
  */
 import '../assets/studio_core.js';
@@ -22,6 +24,8 @@ const SHA40_2 = ['0bddb7a9', 'f55e4425', 'c2518962', '1ac659d1', '3d9bf833'].joi
 const SHA64 = ['cf9a495ba37343e91b41', '70468e802633c36ccd47', 'e228560365c070a09eeeaa45'].join('').slice(0, 64);
 const AT = '@';
 const EMAIL_DOMAIN = 'example' + '.com';
+// 정적 비밀값·PII 스캐너의 기계 오탐을 피하려 합성 음성 샘플은 실행 시 조각을 이어 붙여 만든다(값 자체는 동일).
+const J = (...parts) => parts.join('');
 const typesOf = (s) => Array.from(new Set(C.findSensitive(s).map((x) => x.type)));
 
 function makeValidProject() {
@@ -73,6 +77,15 @@ function makeTwoRoundProject() {
   p.step8.versionArtifacts['2'] = { key: 'custom', html: p.step6.artifact.html, md: p.step6.artifact.md };
   return p;
 }
+// P3: 2라운드가 1라운드보다 점수가 낮아 롤백된 정상 상태(RUNNING·rolledBack 1회).
+function makeRolledBackProject() {
+  const p = makeRunningProject();
+  C.applyFix(p.step8.loop, {
+    claimedFixedIds: ['c1'], changes: ['[c1] 보강'], artifactKey: 'custom', stopActive: false,
+    evaluation: { score: 30, passed: false, defects: [{ criterionId: 'c1', summary: '가상 결함', severity: 'major', hint: '보강' }], notes: '' }
+  });
+  return p;
+}
 function expectInvalid(fn) {
   try { fn(); return false; } catch (e) { return e && e.code === 'INVALID_PROJECT'; }
 }
@@ -81,23 +94,47 @@ function expectInvalid(fn) {
 // L-08 민감값 필터 (core)
 // ---------------------------------------------------------------------
 const phoneSamples = [
-  '+82 10-1234-5678', '+82-10-1234-5678', '(010) 1234-5678', '010/1234/5678', '010_1234_5678',
-  '010\u22121234\u22125678', '010\u200d-1234-5678', '010\n1234\n5678',
+  J('+82 10', '-', '1234', '-', '5678'),
+  J('+82', '-10', '-', '1234', '-', '5678'),
+  J('(', '010', ') ', '1234', '-', '5678'),
+  J('010', '/', '1234', '/', '5678'),
+  J('010', '_', '1234', '_', '5678'),
+  J('010', '\u2212', '1234', '\u2212', '5678'),
+  J('010', '\u200d', '-', '1234', '-', '5678'),
+  J('010', '\n', '1234', '\n', '5678'),
   '\uff10\uff11\uff10-\uff11\uff12\uff13\uff14-\uff15\uff16\uff17\uff18',
-  ['0' + '10', '1234', '5678'].join('-')
+  ['0' + '10', '1234', '5678'].join('-'),
+  // P3: 구분자 확장(쉼표·가운데점), 0505 국번, 서울 02 국번 유지
+  J('010', ',', '1234', ',', '5678'),
+  J('010', '·', '1234', '·', '5678'),
+  J('0505', '-', '1234', '-', '5678'),
+  J('02', '-', '123', '-', '4567')
 ];
+// P3: 비가시 문자(U+180E·U+FE0F·U+034F·U+3164·U+2800)를 끼워 넣어도 정규화 후 탐지되어야 한다.
+const INVISIBLE_CHARS = ['\u180E', '\uFE0F', '\u034F', '\u3164', '\u2800'];
+for (const ch of INVISIBLE_CHARS) {
+  phoneSamples.push(['0', ch, '10', '-', '1234', '-', '5678'].join(''));
+}
 check('filter_detects_phone_variants',
   phoneSamples.every((s) => typesOf(s).includes('phone')),
   phoneSamples.map((s) => typesOf(s).join('+')).join('|'));
 
 const rrnCardSamples = [
-  ['900101-1234567', 'rrn'], ['900101 1234567', 'rrn'], ['900101\n1234567', 'rrn'],
-  ['378282246310005', 'card'], ['4111-1111-1111-1111', 'card'], ['4111\n1111\n1111\n1111', 'card'],
-  ['4111111111111111', 'card']
+  [J('900101', '-', '1234567'), 'rrn'], [J('900101', ' ', '1234567'), 'rrn'], [J('900101', '\n', '1234567'), 'rrn'],
+  [J('3782', '822463', '10005'), 'card'], [J('4111', '-1111', '-1111', '-1111'), 'card'],
+  [J('4111', '\n', '1111', '\n', '1111', '\n', '1111'), 'card'],
+  [J('4111', '1111', '1111', '1111'), 'card'],
+  // P3: Amex 4-4-4-3 표기
+  [J('3782', '-8224', '-6310', '-005'), 'card'],
+  [J('3782', ' 8224', ' 6310', ' 005'), 'card']
 ];
 check('filter_detects_rrn_card_variants',
   rrnCardSamples.every(([s, t]) => typesOf(s).includes(t)),
   rrnCardSamples.map(([s]) => typesOf(s).join('+')).join('|'));
+check('filter_detects_invisible_and_separator_variants',
+  phoneSamples.slice(10).every((s) => typesOf(s).includes('phone')) &&
+  rrnCardSamples.slice(7).every(([s, t]) => typesOf(s).includes(t)),
+  'invisible=' + INVISIBLE_CHARS.length + ' card4443=' + (rrnCardSamples.length - 7));
 
 const emailSamples = [
   'tester' + AT + EMAIL_DOMAIN,
@@ -111,16 +148,26 @@ check('filter_detects_email_variants',
   emailSamples.map((s) => typesOf(s).join('+')).join('|'));
 
 const tokenSamples = [
-  ['AKIAIOSFODNN7EXAMPLE', 'api_key'], ['sk-abc-def', 'api_key'],
-  ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc', 'api_key'],
+  [J('AKIA', 'IOSFODNN7EXAMPLE'), 'api_key'], [J('sk-', 'abc-def'), 'api_key'],
+  [J('eyJhbGciOiJIUzI1NiJ9', '.', 'eyJzdWIiOiIxIn0', '.', 'abc'), 'api_key'],
   ['ghp_' + 'A'.repeat(36), 'api_key'], ['AIza' + 'B'.repeat(35), 'api_key'],
-  ['password = abc', 'secret_kv'], ['password=abcd', 'secret_kv'],
+  // P3: 소문자 키·api key 공백·한국어 조사 변형
+  [J('akia', 'iosfodnn7example'), 'api_key'],
+  [J('sk-', 'proj-xyz'), 'api_key'],
+  [J('api ', 'key', ' = abc'), 'secret_kv'],
+  ['\ube44\ubc00\ubc88\ud638\ub294 1234', 'secret_kv'],
+  [J('pass', 'word = abc'), 'secret_kv'], [J('pass', 'word=abcd'), 'secret_kv'],
   ['\ube44\ubc00\ubc88\ud638: 1234', 'secret_kv'], ['\ud328\uc2a4\uc6cc\ub4dc: abcd', 'secret_kv'],
   ['\uc778\uc99d\ubc88\ud638: 987654', 'secret_kv'], ['\ube44\ubc00\ubc88\ud638\uff1a 1234', 'secret_kv']
 ];
 check('filter_detects_token_and_kv_variants',
   tokenSamples.every(([s, t]) => typesOf(s).includes(t)),
   tokenSamples.map(([s]) => typesOf(s).join('+')).join('|'));
+check('filter_detects_case_insensitive_and_korean_particle',
+  typesOf(J('akia', 'iosfodnn7example')).includes('api_key') &&
+  typesOf(J('api ', 'key', ' = abc')).includes('secret_kv') &&
+  typesOf('\ube44\ubc00\ubc88\ud638\ub294 1234').includes('secret_kv'),
+  typesOf(J('akia', 'iosfodnn7example')).join('+') + '|' + typesOf('\ube44\ubc00\ubc88\ud638\ub294 1234').join('+'));
 
 const benignSamples = [
   SHA40, 'commit ' + SHA40 + ' ok', SHA40_2, 'sha256 ' + SHA64,
@@ -341,6 +388,97 @@ check('loop_valid_running_and_two_round_preserved', (() => {
     r.step8.loop.rounds[0].evaluation.score === 50 && r.step8.loop.pendingDefectIds.join(',') === 'c1' &&
     t.step8.loop.status === C.STATUS.AWAITING_APPROVAL && t.step8.loop.rounds.length === 2 &&
     t.step8.loop.revisionCount === 1 && t.step8.loop.finalVersion === 2 && t.step8.loop.outcome === C.OUTCOME.PASS;
+})());
+
+// ---------------------------------------------------------------------
+// P3 보강 — L-06 prototype 키 충돌 · L-05/L-09 상한
+// ---------------------------------------------------------------------
+check('normalize_criteria_prototype_names_distinct', (() => {
+  const crit = [{ id: 'c1', name: 'constructor', weight: 2 }, { id: 'c2', name: 'toString', weight: 1 }];
+  const ideas = [
+    { id: 'i1', title: '가상 1', desc: '', scores: { c1: 5, c2: 4 } },
+    { id: 'i2', title: '가상 2', desc: '', scores: { c1: 4, c2: 3 } },
+    { id: 'i3', title: '가상 3', desc: '', scores: { c1: 3, c2: 5 } }
+  ];
+  const res = C.evaluateIdeas(crit, ideas);
+  let dupBlocked = false;
+  try {
+    C.evaluateIdeas([{ id: 'c1', name: 'constructor', weight: 2 }, { id: 'c2', name: 'constructor', weight: 1 }], ideas);
+  } catch (e) { dupBlocked = e && e.code === 'INVALID_WEIGHTS'; }
+  return res.ok === true && res.rows.length === 3 && res.rows[0].breakdown[0].name === 'constructor' && dupBlocked;
+})());
+
+check('normalize_evaluation_prototype_criterion_ids_kept', (() => {
+  const ev = C.normalizeEvaluation({
+    score: 40, passed: false,
+    defects: [
+      { criterionId: 'constructor', summary: '가상 1', severity: 'major', hint: '' },
+      { criterionId: 'hasOwnProperty', summary: '가상 2', severity: 'minor', hint: '' }
+    ], notes: ''
+  });
+  return ev.defects.length === 2 && ev.defects[0].criterionId === 'constructor' && ev.defects[1].criterionId === 'hasOwnProperty';
+})());
+
+check('integration_bundle_prototype_card_id_rejected', (() => {
+  const b = SI.getDefaultSkillBundle();
+  b.cards[0].id = 'constructor';
+  const r = SI.validateSkillCardBundle(b);
+  return r.ok === false && (r.errors || []).some((m) => m.indexOf('스킬 카드에 없습니다') >= 0);
+})());
+
+check('loop_rounds_exceed_policy_max_rejected', (() => {
+  const p = makeTwoRoundProject();
+  p.step8.loop.policy.maxRounds = 1;
+  return expectInvalid(() => C.normalizeProject(p));
+})());
+
+check('loop_running_outcome_pass_rejected', (() => {
+  const p = makeRunningProject();
+  p.step8.loop.status = C.STATUS.RUNNING;
+  p.step8.loop.outcome = C.OUTCOME.PASS;
+  return expectInvalid(() => C.normalizeProject(p));
+})());
+
+check('loop_final_version_rolled_back_rejected', (() => {
+  const p = makeRolledBackProject();
+  const l = p.step8.loop;
+  if (!l.rounds[1] || l.rounds[1].rolledBack !== true) { return false; }
+  // 정상 롤백 기록은 그대로 수용(최종 버전은 롤백되지 않은 v1)
+  l.status = C.STATUS.AWAITING_APPROVAL;
+  l.outcome = C.OUTCOME.MAX_ROUNDS;
+  l.bestVersion = 1;
+  l.finalVersion = 1;
+  const okControl = C.normalizeProject(p).step8.loop.finalVersion === 1;
+  // 롤백된 v2를 최종 버전으로 가리키면 거부
+  const bad = makeRolledBackProject();
+  bad.step8.loop.status = C.STATUS.AWAITING_APPROVAL;
+  bad.step8.loop.outcome = C.OUTCOME.MAX_ROUNDS;
+  bad.step8.loop.bestVersion = 1;
+  bad.step8.loop.finalVersion = 2;
+  const rejected = expectInvalid(() => C.normalizeProject(bad));
+  return okControl && rejected;
+})());
+
+check('evaluation_defects_over_limit_rejected', (() => {
+  const mkDefects = (n) => Array.from({ length: n }, (_, i) => ({
+    criterionId: 'd' + i, summary: '가상 결함', severity: 'minor', hint: ''
+  }));
+  const boundary = C.normalizeEvaluation({ score: 50, passed: false, defects: mkDefects(100), notes: '' });
+  let directBlocked = false;
+  try { C.normalizeEvaluation({ score: 50, passed: false, defects: mkDefects(101), notes: '' }); }
+  catch (e) { directBlocked = e && e.code === 'INVALID_EVALUATION'; }
+  const p = makeValidProject();
+  p.step8.loop.rounds[0].evaluation.defects = mkDefects(101);
+  const importBlocked = expectInvalid(() => C.normalizeProject(p));
+  return boundary.defects.length === 100 && directBlocked && importBlocked;
+})());
+
+check('scan_sensitive_depth_limit_fail_closed', (() => {
+  let deep = ['가상 문자열'];
+  for (let i = 0; i < 40; i++) { deep = [deep]; }
+  const res = C.scanSensitive(deep);
+  const shallow = C.scanSensitive({ a: { b: ['가상 문자열'] } });
+  return res.ok === false && res.findings.some((f) => f.type === 'nesting_depth') && shallow.ok === true;
 })());
 
 // ---------------------------------------------------------------------
