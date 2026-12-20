@@ -16,11 +16,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any, Callable, Iterable, Mapping
 
 from lab.pc_assist.collector_adapters import (
@@ -43,7 +44,6 @@ from lab.pc_assist.observer_poc import (
     _validate_snapshot_types,
     deliver_egress_payload,
     is_stop_active,
-    mask_sensitive_text,
     observe_and_prepare_egress,
     sanitize_element_value,
 )
@@ -59,15 +59,63 @@ def _normalize_process_name(name: str) -> str:
     return base.strip().lower()
 
 
+STOP_ENV_VAR_NAMES: tuple[str, ...] = ("PC_ASSIST_STOP", "STOP")
+_ENV_STOP_RELEASE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def env_stop_state(name: str) -> tuple[bool, bool]:
+    """Return ``(variable_present, signal_active)`` for one STOP env variable (fail-closed).
+
+    Matches ``observer_poc.is_stop_active``'s ``PC_ASSIST_STOP`` rule: any non-empty value
+    except the explicit release values (``0``/``false``/``no``/``off``) is an active STOP
+    signal. The generic ``STOP`` env variable (e.g. ``STOP=TRUE``) follows the same rule
+    (PKL3-RP-058 F-03).
+    """
+    if not isinstance(name, str) or name not in os.environ:
+        return False, False
+    raw = os.environ.get(name, "")
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    return True, bool(value and value not in _ENV_STOP_RELEASE_VALUES)
+
+
+def env_stop_signal_active() -> bool:
+    """Fail-closed env STOP check across ``PC_ASSIST_STOP`` and generic ``STOP``."""
+    for name in STOP_ENV_VAR_NAMES:
+        try:
+            if env_stop_state(name)[1]:
+                return True
+        except Exception:
+            return True
+    return False
+
+
 _MAX_PERCENT_DECODE_LAYERS = 4
 _PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-# Keep a handle on the original observer_poc.mask_sensitive_text (stored on the module so
-# a reload of collector still resolves the untouched function, never the wrapper itself).
-_RAW_MASK_SENSITIVE_TEXT = getattr(_observer_poc, "_collector_raw_mask_sensitive_text", None)
-if not callable(_RAW_MASK_SENSITIVE_TEXT):
-    _RAW_MASK_SENSITIVE_TEXT = mask_sensitive_text
-    _observer_poc._collector_raw_mask_sensitive_text = _RAW_MASK_SENSITIVE_TEXT
+
+
+def _resolve_raw_mask_sensitive_text() -> Callable[[Any], str]:
+    """Resolve the untouched observer_poc.mask_sensitive_text regardless of import order.
+
+    The original handle is stored on the observer_poc module dict (survives reloads of
+    either module) so a reload of collector never picks up the wrapper itself (recursion)
+    and a collector import after bridge import still finds the raw function.
+    """
+    stored = _observer_poc.__dict__.get("_collector_raw_mask_sensitive_text")
+    if callable(stored) and not getattr(stored, "_percent_safe_mask_wrapper", False):
+        return stored
+    candidate = _observer_poc.__dict__.get("mask_sensitive_text")
+    if callable(candidate) and not getattr(candidate, "_percent_safe_mask_wrapper", False):
+        _observer_poc.__dict__["_collector_raw_mask_sensitive_text"] = candidate
+        return candidate
+    raw_attr = getattr(candidate, "_percent_safe_raw_mask", None)
+    if callable(raw_attr):
+        _observer_poc.__dict__["_collector_raw_mask_sensitive_text"] = raw_attr
+        return raw_attr
+    raise RuntimeError("observer_poc.mask_sensitive_text original function unavailable")
+
+
+_RAW_MASK_SENSITIVE_TEXT = _resolve_raw_mask_sensitive_text()
 
 
 def _percent_decode_once(text: str) -> str:
@@ -149,20 +197,92 @@ def _mask_sensitive_text_percent_safe(text: Any) -> str:
     return result
 
 
-def _install_percent_safe_mask() -> None:
+_mask_sensitive_text_percent_safe._percent_safe_mask_wrapper = True  # type: ignore[attr-defined]
+_mask_sensitive_text_percent_safe._percent_safe_raw_mask = _RAW_MASK_SENSITIVE_TEXT  # type: ignore[attr-defined]
+
+
+class _PercentSafeObserverPocModule(ModuleType):
+    """Module class that keeps ``observer_poc.mask_sensitive_text`` percent-safe after reload.
+
+    ``observer_poc.py`` bytes must stay untouched on main, so the percent-safe boundary is
+    an in-memory contract. ``importlib.reload(observer_poc)`` re-executes the module and
+    rebinds ``mask_sensitive_text`` back to the plain function; this hook re-installs the
+    bound wrapper on attribute access so the boundary is not silently lost (PKL3-RP-058
+    F-10). Internal collector paths also call the wrapper directly or rebind via
+    :func:`ensure_percent_safe_mask_binding` and never depend on attribute access alone.
+    """
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "mask_sensitive_text":
+            module_dict = ModuleType.__getattribute__(self, "__dict__")
+            wrapper = module_dict.get("_collector_percent_safe_mask")
+            if callable(wrapper):
+                if module_dict.get("mask_sensitive_text") is not wrapper:
+                    module_dict["mask_sensitive_text"] = wrapper
+                return wrapper
+        return ModuleType.__getattribute__(self, name)
+
+
+def _install_observer_module_hook() -> None:
+    try:
+        if type(_observer_poc) is not _PercentSafeObserverPocModule:
+            _observer_poc.__class__ = _PercentSafeObserverPocModule
+    except Exception:
+        # Leaving the module class untouched is safe: the rebind utility and the direct
+        # wrapper calls still hold the percent-safe boundary.
+        pass
+
+
+def _install_percent_safe_mask() -> bool:
     """Rebind observer_poc.mask_sensitive_text in memory; observer_poc.py bytes stay untouched.
 
     Every observer_poc masking path (compare_synthetic_snapshots, sanitize_element_value,
     gate display fields) resolves ``mask_sensitive_text`` from the module at call time, so
-    one rebinding makes the whole delivery pipeline percent-decoding aware.
+    one rebinding makes the whole delivery pipeline percent-decoding aware. Returns True
+    when the module dict binding had to be (re)installed.
     """
-    if getattr(_observer_poc, "_collector_percent_safe_mask", None) is _mask_sensitive_text_percent_safe:
-        return
-    _observer_poc.mask_sensitive_text = _mask_sensitive_text_percent_safe
-    _observer_poc._collector_percent_safe_mask = _mask_sensitive_text_percent_safe
+    module_dict = _observer_poc.__dict__
+    already_bound = (
+        module_dict.get("mask_sensitive_text") is _mask_sensitive_text_percent_safe
+        and module_dict.get("_collector_percent_safe_mask") is _mask_sensitive_text_percent_safe
+    )
+    if already_bound:
+        return False
+    module_dict["mask_sensitive_text"] = _mask_sensitive_text_percent_safe
+    module_dict["_collector_percent_safe_mask"] = _mask_sensitive_text_percent_safe
+    return True
 
 
-_install_percent_safe_mask()
+def ensure_percent_safe_mask_binding() -> bool:
+    """(Re)install the in-memory percent-safe mask on observer_poc (PKL3-RP-058 F-10).
+
+    Call after ``importlib.reload(observer_poc)`` (or rely on the module hook / collector
+    entry points which call this). ``observer_poc.py`` itself is never modified.
+    """
+    _install_observer_module_hook()
+    return _install_percent_safe_mask()
+
+
+def _stop_signal_active(session: ObservationSession) -> bool:
+    """Fail-closed STOP check: env ``PC_ASSIST_STOP``/``STOP``, session, checker, files."""
+    try:
+        if env_stop_signal_active():
+            return True
+    except Exception:
+        return True
+    try:
+        return bool(
+            is_stop_active(
+                session.stop_active,
+                work_dir=session.work_dir,
+                stop_checker=session.stop_checker,
+            )
+        )
+    except Exception:
+        return True
+
+
+ensure_percent_safe_mask_binding()
 
 
 def sanitize_observation_text(text: Any, *, max_chars: int = 300) -> str:
@@ -194,6 +314,9 @@ def masked_event_fingerprint(snapshot: SyntheticWindowSnapshot) -> str:
     """SHA-256 fingerprint of a snapshot after masking/sanitization (never raw text)."""
     if not isinstance(snapshot, SyntheticWindowSnapshot):
         raise TypeError("snapshot must be a SyntheticWindowSnapshot")
+    # observer_poc helpers called below resolve mask_sensitive_text from the module dict;
+    # re-install the percent-safe binding so a prior observer_poc reload cannot weaken it.
+    ensure_percent_safe_mask_binding()
     parts: list[list[str]] = []
     for element in sorted(
         snapshot.elements,
@@ -611,6 +734,7 @@ class ScreenObservationCollector:
         halted (no automatic resume); a new explicit session is required.
         """
         with self._run_lock:
+            ensure_percent_safe_mask_binding()
             session = self._session
 
             if self._halted_reason is not None:
@@ -628,7 +752,7 @@ class ScreenObservationCollector:
             ok, reason = session.validate(session.selected_window_id, now_ts=now_ts)
             if not ok:
                 return self._block(reason)
-            if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+            if _stop_signal_active(session):
                 return self._block("STOP_ACTIVE")
 
             now_value = time.time() if now_ts is None else now_ts
@@ -699,7 +823,7 @@ class ScreenObservationCollector:
             # 6) Recheck STOP, revocation and live lock right after capture.
             if session.revoked:
                 return self._block("CONSENT_REVOKED")
-            if is_stop_active(session.stop_active, work_dir=session.work_dir, stop_checker=session.stop_checker):
+            if _stop_signal_active(session):
                 return self._block("STOP_ACTIVE")
             if callable(self._lock_checker) and self._call_live_lock_checker() is not False:
                 return self._block("WORKSTATION_LOCKED")
@@ -772,7 +896,11 @@ __all__ = [
     "DEFAULT_MAX_ELEMENTS",
     "DEFAULT_MAX_OCR_LINES",
     "DiscardingLocalSink",
+    "STOP_ENV_VAR_NAMES",
     "ScreenObservationCollector",
+    "ensure_percent_safe_mask_binding",
+    "env_stop_signal_active",
+    "env_stop_state",
     "is_sensitive_descriptor",
     "masked_event_fingerprint",
     "sanitize_observation_text",

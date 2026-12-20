@@ -11,7 +11,9 @@ Safety contract (every argument combination):
   fail-closed ``WindowsUiaOcrAdapter`` stub, whose availability probe only calls
   ``importlib.util.find_spec`` (no import, no window enumeration, no screenshot, no
   OCR). The dry-run uses the in-memory ``ScriptedDesktopAdapter`` (``is_live()`` is
-  always ``False``).
+  always ``False``). ``--work-dir`` selects the directory whose ``STOP`` marker (and
+  temp fallback) is checked for BOTH ``--status`` and ``--dry-run-synthetic``; without
+  it the dry-run uses an ephemeral empty directory that is removed before returning.
 * **STOP=TRUE default lock is never released.** No flag releases STOP or opens a live
   capture path. Any live-capture request flag (``--live``, ``--live-capture``,
   ``--capture``, ``--allow-live``, ``--release-stop``, ``--no-stop``, ...) is refused
@@ -43,6 +45,7 @@ from lab.pc_assist.collector import (
     CollectorRunConfig,
     DiscardingLocalSink,
     ScreenObservationCollector,
+    env_stop_state,
 )
 from lab.pc_assist.collector_adapters import (
     WINDOWS_ADAPTER_DEPENDENCIES,
@@ -166,13 +169,12 @@ def _default_work_dir() -> str:
 
 def _env_stop_state() -> tuple[bool, bool]:
     """Return ``(env_var_set, env_stop_signal_active)`` for PC_ASSIST_STOP."""
-    if "PC_ASSIST_STOP" not in os.environ:
-        return False, False
-    raw = os.environ.get("PC_ASSIST_STOP", "")
-    value = raw.strip().lower() if isinstance(raw, str) else ""
-    if value and value not in {"0", "false", "no", "off"}:
-        return True, True
-    return True, False
+    return env_stop_state("PC_ASSIST_STOP")
+
+
+def _generic_stop_env_state() -> tuple[bool, bool]:
+    """Return ``(env_var_set, env_stop_signal_active)`` for the generic STOP env var."""
+    return env_stop_state("STOP")
 
 
 def _stop_file_present(work_dir: str) -> bool:
@@ -185,8 +187,14 @@ def _stop_file_present(work_dir: str) -> bool:
 
 
 def _host_stop_signal_active(work_dir: str) -> bool:
-    """True when an env/file STOP signal is active for ``work_dir`` (fail-closed)."""
+    """True when an env/file STOP signal is active for ``work_dir`` (fail-closed).
+
+    Env sources: ``PC_ASSIST_STOP`` and generic ``STOP`` (PKL3-RP-058 F-03). File source:
+    ``<work_dir>/STOP`` (any entry) and its OS-temp fallback marker.
+    """
     try:
+        if _env_stop_state()[1] or _generic_stop_env_state()[1]:
+            return True
         return bool(is_stop_active(False, work_dir=work_dir))
     except Exception:
         return True
@@ -205,6 +213,7 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
     dependencies = _dependency_presence()
     effective_work_dir = work_dir.strip() if isinstance(work_dir, str) and work_dir.strip() else _default_work_dir()
     env_set, env_signal = _env_stop_state()
+    stop_env_set, stop_env_signal = _generic_stop_env_state()
     stop_file_present = _stop_file_present(effective_work_dir)
     host_signal = _host_stop_signal_active(effective_work_dir)
     policy = CollectorPolicy()
@@ -221,6 +230,8 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
             "host_stop_signal_active": bool(host_signal),
             "env_pc_assist_stop_set": bool(env_set),
             "env_pc_assist_stop_signal_active": bool(env_signal),
+            "env_stop_set": bool(stop_env_set),
+            "env_stop_signal_active": bool(stop_env_signal),
             "stop_file_present": bool(stop_file_present),
             "work_dir": effective_work_dir,
             "policy": "STOP_DEFAULT_LOCKED_NO_RELEASE_PATH",
@@ -761,8 +772,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if parsed["status"]:
             payload = build_status(work_dir=parsed["work_dir"])
         else:
-            # Dry-run always uses its own ephemeral directory; --work-dir is status-only.
-            payload = run_synthetic_dry_run()
+            # --work-dir (optional) points the STOP-file check at that directory for the
+            # dry-run too (PKL3-RP-058 F-11); without it an ephemeral empty directory is used.
+            payload = run_synthetic_dry_run(work_dir=parsed["work_dir"])
     except Exception as exc:  # fail-closed: never print a traceback that might carry data
         error = _invalid_args("INTERNAL_ERROR")
         error["error_type"] = type(exc).__name__

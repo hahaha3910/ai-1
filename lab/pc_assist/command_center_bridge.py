@@ -23,7 +23,7 @@ Hard privacy guard (static + dynamic):
 * ``window_label_masked`` is an opaque deterministic token (``[WINDOW:<16 hex>]``)
   derived from the window title; not a single character of the raw title is echoed.
 * Public string fields must match strict ASCII patterns and pass the PII/secret
-  pattern scan (``mask_sensitive_text`` round-trip).
+  pattern scan (``mask_sensitive_text``, percent-encoding aware).
 * The serialized output is ASCII-only, single-line (NDJSON safe), size-capped and
   checked against caller-supplied raw tokens (``forbidden_tokens``) so that any byte
   of raw UI text, secret or personal data reaching the log raises
@@ -38,7 +38,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from lab.pc_assist.observer_poc import _normalize_for_masking, mask_sensitive_text
+from lab.pc_assist import observer_poc as _observer_poc
+from lab.pc_assist.observer_poc import _normalize_for_masking
 
 CC_SCHEMA = "command_center.pc_assist.screen_observation.v1"
 CC_KIND = "screen_observation_summary"
@@ -88,16 +89,127 @@ class CommandCenterGuardError(ValueError):
     """Raised when a summary or serialized event could leak raw text/secrets/PII."""
 
 
+# --- percent-encoding aware masking (PKL3-RP-058 F-09 / F-10) ---------------------
+# Self-contained copy of collector's pure-Python percent-safe boundary so this module
+# detects percent-encoded PII even when imported on its own (no collector import, no
+# module-attribute rebinding dependency). ``urllib`` is never imported (static guard).
+_MAX_PERCENT_DECODE_LAYERS = 4
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _resolve_raw_mask_sensitive_text() -> Any:
+    """Resolve the untouched observer_poc.mask_sensitive_text regardless of import order."""
+    stored = _observer_poc.__dict__.get("_collector_raw_mask_sensitive_text")
+    if callable(stored) and not getattr(stored, "_percent_safe_mask_wrapper", False):
+        return stored
+    candidate = _observer_poc.__dict__.get("mask_sensitive_text")
+    if callable(candidate) and not getattr(candidate, "_percent_safe_mask_wrapper", False):
+        _observer_poc.__dict__["_collector_raw_mask_sensitive_text"] = candidate
+        return candidate
+    raw_attr = getattr(candidate, "_percent_safe_raw_mask", None)
+    if callable(raw_attr):
+        _observer_poc.__dict__["_collector_raw_mask_sensitive_text"] = raw_attr
+        return raw_attr
+    raise RuntimeError("observer_poc.mask_sensitive_text original function unavailable")
+
+
+_RAW_MASK_SENSITIVE_TEXT = _resolve_raw_mask_sensitive_text()
+
+
+def _percent_decode_once(text: str) -> str:
+    """Decode one UTF-8 percent-encoding layer (equivalent to urllib.parse.unquote).
+
+    Invalid or truncated escapes are left as-is and never raise.
+    """
+    if not isinstance(text, str) or "%" not in text:
+        return text if isinstance(text, str) else ""
+    out = bytearray()
+    index = 0
+    length = len(text)
+    changed = False
+    while index < length:
+        ch = text[index]
+        if ch == "%" and index + 2 < length:
+            hi = text[index + 1]
+            lo = text[index + 2]
+            if hi in _HEX_CHARS and lo in _HEX_CHARS:
+                out.append(int(hi + lo, 16))
+                index += 3
+                changed = True
+                continue
+        out.extend(ch.encode("utf-8", errors="replace"))
+        index += 1
+    if not changed:
+        return text
+    return out.decode("utf-8", errors="replace")
+
+
+def _mask_sensitive_text_percent_safe(text: Any) -> str:
+    """Apply observer_poc masking after bounded percent-decoding (same as collector).
+
+    * decodes at most 4 nested percent-encoding layers, stopping early once stable
+    * masks every layer; when any layer reveals PII/secrets, the deepest layer's masked
+      text is returned so original/intermediate encodings and decoded PII cannot remain
+    * when no layer reveals PII/secrets, the original masked text is returned unchanged
+    * if the text is still percent-decodable after 4 rounds (>4 layers), residual escape
+      sequences are redacted fail-closed so deeper nesting cannot smuggle PII
+    """
+    if not isinstance(text, str):
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+    if not text:
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+
+    normalized_base = _normalize_for_masking(text)
+    if "%" not in normalized_base:
+        return _RAW_MASK_SENSITIVE_TEXT(text)
+
+    layers: list[str] = []
+    current = normalized_base
+    for _ in range(_MAX_PERCENT_DECODE_LAYERS):
+        decoded = _percent_decode_once(current)
+        if decoded == current:
+            break
+        decoded_normalized = _normalize_for_masking(decoded)
+        if decoded_normalized == current:
+            break
+        layers.append(decoded_normalized)
+        current = decoded_normalized
+
+    masked_candidates: list[str] = []
+    redaction_seen = False
+    for candidate in (normalized_base, *layers):
+        masked = _RAW_MASK_SENSITIVE_TEXT(candidate)
+        if masked != candidate:
+            redaction_seen = True
+        masked_candidates.append(masked)
+
+    result = masked_candidates[-1] if redaction_seen else masked_candidates[0]
+    if _percent_decode_once(current) != current:
+        result = _PERCENT_ESCAPE_RE.sub("[REDACTED:ENCODED]", result)
+    return result
+
+
+_mask_sensitive_text_percent_safe._percent_safe_mask_wrapper = True  # type: ignore[attr-defined]
+_mask_sensitive_text_percent_safe._percent_safe_raw_mask = _RAW_MASK_SENSITIVE_TEXT  # type: ignore[attr-defined]
+#: Module-level masking helper: percent-encoding aware regardless of import order or
+#: an observer_poc reload (kept as an attribute for callers/probes that inspect it).
+mask_sensitive_text = _mask_sensitive_text_percent_safe
+
+
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def contains_sensitive_pattern(text: str) -> bool:
-    """True when ``text`` contains a PII/secret pattern (via observer_poc masking).
+    """True when ``text`` contains a PII/secret pattern (percent-encoding aware).
 
     Also flags non-ASCII/control text so no raw UI language can pass as a public
-    field. This helper is only ever applied to small enum-like public fields, never
-    to validated hash hex fields.
+    field. Uses this module's percent-safe wrapper directly (not a module-attribute
+    rebinding), so the result is identical whether the module is imported alone or
+    after collector, and survives an observer_poc reload (PKL3-RP-058 F-09/F-10).
+    This helper is only ever applied to small enum-like public fields, never to
+    validated hash hex fields.
     """
     if not isinstance(text, str):
         return True
@@ -106,7 +218,7 @@ def contains_sensitive_pattern(text: str) -> bool:
     if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in text):
         return True
     try:
-        masked = mask_sensitive_text(text)
+        masked = _mask_sensitive_text_percent_safe(text)
     except Exception:
         return True
     return masked != text
@@ -409,6 +521,7 @@ __all__ = [
     "EVENT_HINT_RE",
     "build_command_center_event",
     "contains_sensitive_pattern",
+    "mask_sensitive_text",
     "mask_window_label",
     "serialize_command_center_event",
     "serialize_command_center_ndjson",

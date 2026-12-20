@@ -11,17 +11,23 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import MappingProxyType
 
+from lab.pc_assist import collector as collector_module
+from lab.pc_assist import observer_poc as observer_poc_module
 from lab.pc_assist.collector import (
     CollectorPolicy,
     CollectorRunConfig,
     DiscardingLocalSink,
     ScreenObservationCollector,
+    ensure_percent_safe_mask_binding,
+    env_stop_signal_active,
+    env_stop_state,
     is_sensitive_descriptor,
     masked_event_fingerprint,
     sanitize_observation_text,
@@ -165,6 +171,7 @@ class CollectorTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_env = dict(os.environ)
         os.environ.pop("PC_ASSIST_STOP", None)
+        os.environ.pop("STOP", None)
         self._tmpdir = tempfile.mkdtemp(prefix="d-collector-")
         self.addCleanup(shutil.rmtree, self._tmpdir, True)
         self.tmp_path = Path(self._tmpdir)
@@ -1439,6 +1446,177 @@ class CollectorHardeningRegressionTests(CollectorTestBase):
         masked_fullwidth = sanitize_observation_text("값 " + fullwidth_percent + " 끝")
         self.assertNotIn("010", masked_fullwidth)
         self.assertIn("[REDACTED:PHONE]", masked_fullwidth)
+
+
+class CollectorP3HardeningRegressionTests(CollectorTestBase):
+    """PKL3-RP-058 P3 regressions: F-03 env STOP, F-10 percent-safe boundary reload."""
+
+    @staticmethod
+    def _pct_all(text: str) -> str:
+        return "".join("%%%02X" % byte for byte in text.encode("utf-8"))
+
+    def _pct_times(self, text: str, layers: int) -> str:
+        encoded = text
+        for _ in range(layers):
+            encoded = self._pct_all(encoded)
+        return encoded
+
+    def test_env_stop_variable_fail_closed_for_collector(self):
+        empty_dir = self.tmp_path / "env_stop_empty"
+        empty_dir.mkdir()
+        for value in ("TRUE", "true", "1", "yes", "on", "halt"):
+            os.environ["STOP"] = value
+            try:
+                self.assertIs(env_stop_signal_active(), True)
+                self.assertEqual(env_stop_state("STOP"), (True, True))
+                adapter = ScriptedDesktopAdapter([self._event()])
+                sink = CaptureSink()
+                collector = self._collector(
+                    adapter, session=self._session(work_dir=str(empty_dir)), sink=sink
+                )
+                result = collector.collect_once(now_ts=1001.0)
+                self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "STOP_ACTIVE"))
+                self.assertEqual(adapter.list_calls, 0)
+                self.assertEqual(adapter.capture_calls, 0)
+                self.assertEqual(sink.calls, 0)
+                self.assertIs(collector.session.revoked, True)
+            finally:
+                os.environ.pop("STOP", None)
+
+        for value in ("0", "false", "no", "off", " Off "):
+            os.environ["STOP"] = value
+            try:
+                self.assertIs(env_stop_signal_active(), False)
+                self.assertEqual(env_stop_state("STOP"), (True, False))
+                adapter = ScriptedDesktopAdapter([self._event()])
+                collector = self._collector(
+                    adapter, session=self._session(work_dir=str(empty_dir)), sink=CaptureSink()
+                )
+                result = collector.collect_once(now_ts=1001.0)
+                self.assertEqual(result["status"], "BASELINE")
+            finally:
+                os.environ.pop("STOP", None)
+
+        self.assertEqual(env_stop_state("STOP"), (False, False))
+        self.assertIs(env_stop_signal_active(), False)
+
+    def test_env_pc_assist_stop_still_blocks_with_env_stop_absent(self):
+        empty_dir = self.tmp_path / "env_stop_pc"
+        empty_dir.mkdir()
+        os.environ["PC_ASSIST_STOP"] = "TRUE"
+        try:
+            self.assertEqual(env_stop_state("PC_ASSIST_STOP"), (True, True))
+            adapter = ScriptedDesktopAdapter([self._event()])
+            collector = self._collector(
+                adapter, session=self._session(work_dir=str(empty_dir)), sink=CaptureSink()
+            )
+            result = collector.collect_once(now_ts=1001.0)
+            self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "STOP_ACTIVE"))
+            self.assertEqual(adapter.capture_calls, 0)
+        finally:
+            os.environ.pop("PC_ASSIST_STOP", None)
+
+    def test_percent_safe_binding_self_heals_and_utility_restores(self):
+        encoded = self._pct_times(SAMPLE_EMAIL, 2)
+        raw = collector_module._RAW_MASK_SENSITIVE_TEXT
+        wrapper = collector_module._mask_sensitive_text_percent_safe
+        self.assertIs(observer_poc_module.mask_sensitive_text, wrapper)
+        self.assertIs(ensure_percent_safe_mask_binding(), False)
+
+        try:
+            # Simulate an observer_poc rebind loss (what importlib.reload(observer_poc) does
+            # to the module dict) without reloading the shared module object in-process.
+            observer_poc_module.__dict__["mask_sensitive_text"] = raw
+            self.assertIs(observer_poc_module.__dict__["mask_sensitive_text"], raw)
+            # Direct collector calls never depend on the module attribute rebinding.
+            self.assertNotIn("tester", sanitize_observation_text("값 " + encoded + " 끝"))
+            # Attribute access self-heals through the module hook.
+            self.assertIs(observer_poc_module.mask_sensitive_text, wrapper)
+            self.assertIs(observer_poc_module.__dict__["mask_sensitive_text"], wrapper)
+            masked = observer_poc_module.mask_sensitive_text("값 " + encoded + " 끝")
+            self.assertNotIn("tester", masked)
+            self.assertIn("[REDACTED:EMAIL]", masked)
+
+            # The explicit rebind utility also restores a lost binding and reports it.
+            observer_poc_module.__dict__["mask_sensitive_text"] = raw
+            self.assertIs(ensure_percent_safe_mask_binding(), True)
+            self.assertIs(observer_poc_module.__dict__["mask_sensitive_text"], wrapper)
+            self.assertIs(ensure_percent_safe_mask_binding(), False)
+
+            # Fingerprint path calls the rebind utility itself before observer helpers.
+            observer_poc_module.__dict__["mask_sensitive_text"] = raw
+            snapshot = SyntheticWindowSnapshot(
+                window_id="win-note-1",
+                window_title="업무 메모 - 메모장",
+                elements=[SyntheticUIElement("e1", "내용", "Edit", "값 " + encoded)],
+                ocr_lines=[],
+                pixel_hash="h-0",
+                is_focused=True,
+                has_overlay=False,
+                is_locked=False,
+            )
+            digest = masked_event_fingerprint(snapshot)
+            self.assertRegex(digest, r"[0-9a-f]{64}\Z")
+            self.assertIs(observer_poc_module.__dict__["mask_sensitive_text"], wrapper)
+        finally:
+            ensure_percent_safe_mask_binding()
+
+    def test_observer_poc_reload_keeps_percent_safe_boundary_subprocess(self):
+        email = "hong." + "gildong" + "@" + "example.com"
+        phone = "010-" + "1234" + "-" + "5678"
+        script = "\n".join(
+            [
+                "import importlib, json",
+                "from lab.pc_assist import collector as col",
+                "from lab.pc_assist import observer_poc as op",
+                f"email = {email!r}",
+                f"phone = {phone!r}",
+                "def enc(s, n):",
+                "    for _ in range(n):",
+                "        s = ''.join('%%%02X' % b for b in s.encode())",
+                "    return s",
+                "e2 = enc(email, 2)",
+                "e4 = enc(email, 4)",
+                "p4 = enc(phone, 4)",
+                "out = {}",
+                "out['before_is_wrapper'] = op.mask_sensitive_text is col._mask_sensitive_text_percent_safe",
+                "out['before_mask'] = op.mask_sensitive_text('v ' + e2 + ' x')",
+                "op2 = importlib.reload(op)",
+                "out['same_module'] = op2 is op",
+                "out['after_is_wrapper'] = op.mask_sensitive_text is col._mask_sensitive_text_percent_safe",
+                "out['after_mask'] = op.mask_sensitive_text('v ' + e2 + ' x')",
+                "out['after_mask_4'] = op.mask_sensitive_text('v ' + p4 + ' x')",
+                "out['sanitize'] = col.sanitize_observation_text('v ' + e2 + ' x')",
+                "col2 = importlib.reload(col)",
+                "out['after_col_is_wrapper'] = op.mask_sensitive_text is col2._mask_sensitive_text_percent_safe",
+                "out['after_col_mask'] = op.mask_sensitive_text('v ' + e4 + ' x')",
+                "print(json.dumps(out, ensure_ascii=False))",
+            ]
+        )
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.pop("PC_ASSIST_STOP", None)
+        env.pop("STOP", None)
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        data = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertIs(data["before_is_wrapper"], True)
+        self.assertIs(data["same_module"], True)
+        self.assertIs(data["after_is_wrapper"], True)
+        self.assertIs(data["after_col_is_wrapper"], True)
+        for key in ("before_mask", "after_mask", "after_mask_4", "sanitize", "after_col_mask"):
+            value = str(data[key])
+            self.assertIn("[REDACTED", value, key)
+            self.assertNotIn("hong.gildong", value, key)
+            self.assertNotIn("%68", value, key)
+            self.assertNotIn("010-1234", value, key)
 
 
 if __name__ == "__main__":

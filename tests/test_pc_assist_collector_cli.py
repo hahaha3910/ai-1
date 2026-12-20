@@ -18,7 +18,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from lab.pc_assist import collector as collector_module
 from lab.pc_assist import collector_cli
+from lab.pc_assist import command_center_bridge as bridge_module
+from lab.pc_assist import observer_poc as observer_poc_module
 from lab.pc_assist.collector import CollectorPolicy, DiscardingLocalSink, ScreenObservationCollector
 from lab.pc_assist.collector_adapters import WindowsUiaOcrAdapter
 from lab.pc_assist.command_center_bridge import (
@@ -64,6 +67,7 @@ class CliTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_env = dict(os.environ)
         os.environ.pop("PC_ASSIST_STOP", None)
+        os.environ.pop("STOP", None)
         self._tmp = tempfile.mkdtemp(prefix="d-collector-cli-")
         self.addCleanup(shutil.rmtree, self._tmp, True)
         self.work_dir = Path(self._tmp)
@@ -75,6 +79,7 @@ class CliTestBase(unittest.TestCase):
     def _env(self, **overrides: str) -> dict[str, str]:
         env = dict(os.environ)
         env.pop("PC_ASSIST_STOP", None)
+        env.pop("STOP", None)
         env["AI_LAB_WORK_DIR"] = str(self.work_dir)
         env["LOCALAPPDATA"] = str(self.work_dir / "localappdata")
         env.update(overrides)
@@ -160,6 +165,8 @@ class CollectorCliStatusTests(CliTestBase):
         self.assertEqual(stop["policy"], "STOP_DEFAULT_LOCKED_NO_RELEASE_PATH")
         self.assertIsInstance(stop["stop_file_present"], bool)
         self.assertIsInstance(stop["host_stop_signal_active"], bool)
+        self.assertIs(stop["env_stop_set"], False)
+        self.assertIs(stop["env_stop_signal_active"], False)
 
         adapter = payload["adapter"]
         self.assertEqual(adapter["name"], "windows-uia-ocr-stub")
@@ -388,6 +395,91 @@ class CollectorCliDryRunTests(CliTestBase):
         for step in payload["steps"]:
             self.assertEqual(step["adapter_capture_calls"], 0, step["step"])
             self.assertEqual(step["adapter_list_calls"], 0, step["step"])
+
+    def test_cli_dry_run_work_dir_stop_file_blocks_before_capture(self):
+        # PKL3-RP-058 F-11: --dry-run-synthetic --work-dir must honor that directory's STOP.
+        (self.work_dir / "STOP").write_text("halt", encoding="utf-8")
+        completed = self._run_cli("--dry-run-synthetic", "--json", "--work-dir", str(self.work_dir))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertEqual(payload["mode"], "dry_run_synthetic")
+        self.assertIs(payload["host_stop_signal_active"], True)
+        self.assertEqual(payload["delivered"], 0)
+        self.assertEqual(payload["debounced"], 0)
+        self.assertIs(payload["all_steps_passed"], False)
+        self.assertEqual(payload["stop_stage_list_calls"], 0)
+        self.assertEqual(payload["stop_stage_capture_calls"], 0)
+        for step in payload["steps"]:
+            self.assertEqual(step["adapter_list_calls"], 0, step["step"])
+            self.assertEqual(step["adapter_capture_calls"], 0, step["step"])
+            self.assertTrue(
+                all(status in ("BLOCKED", "CONSENT_REVOKED") for status in step["actual_statuses"]),
+                (step["step"], step["actual_statuses"]),
+            )
+        self.assertEqual(payload["cost_krw"], 0)
+        self.assertIs(payload["raw_text_retained"], False)
+
+    def test_cli_dry_run_work_dir_without_stop_is_normal_and_untouched(self):
+        (self.work_dir / "sentinel.txt").write_text("keep", encoding="utf-8")
+        completed = self._run_cli("--dry-run-synthetic", "--json", "--work-dir", str(self.work_dir))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertIs(payload["host_stop_signal_active"], False)
+        self.assertEqual(payload["delivered"], 2)
+        self.assertIs(payload["all_steps_passed"], True)
+        self.assertEqual(sorted(path.name for path in self.work_dir.iterdir()), ["sentinel.txt"])
+        in_process = collector_cli.run_synthetic_dry_run(work_dir=str(self.work_dir))
+        for key in ("delivered", "blocked", "debounced", "revoked", "baseline", "all_steps_passed"):
+            self.assertEqual(payload[key], in_process[key], key)
+        self.assertEqual(
+            [step["actual_statuses"] for step in payload["steps"]],
+            [step["actual_statuses"] for step in in_process["steps"]],
+        )
+
+    def test_cli_status_and_dry_run_detect_generic_stop_env(self):
+        # PKL3-RP-058 F-03: STOP=TRUE env is a fail-closed STOP source like PC_ASSIST_STOP.
+        for value in ("TRUE", "true", "1", "yes", "on"):
+            env = self._env(STOP=value)
+            status = self._run_cli("--status", "--json", env=env)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            stop = json.loads(status.stdout)["stop"]
+            self.assertIs(stop["env_stop_set"], True, value)
+            self.assertIs(stop["env_stop_signal_active"], True, value)
+            self.assertIs(stop["host_stop_signal_active"], True, value)
+            self.assertIs(stop["stop_active"], True, value)
+        env = self._env(STOP="TRUE")
+        dry = self._run_cli("--dry-run-synthetic", "--json", env=env)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        payload = json.loads(dry.stdout)
+        self.assertIs(payload["host_stop_signal_active"], True)
+        self.assertEqual(payload["delivered"], 0)
+        self.assertEqual(payload["debounced"], 0)
+        self.assertIs(payload["all_steps_passed"], False)
+        for step in payload["steps"]:
+            self.assertEqual(step["adapter_capture_calls"], 0, step["step"])
+            self.assertEqual(step["adapter_list_calls"], 0, step["step"])
+        # Explicit release value does not activate the signal (lock itself stays active).
+        status_release = self._run_cli("--status", "--json", env=self._env(STOP="0"))
+        stop_release = json.loads(status_release.stdout)["stop"]
+        self.assertIs(stop_release["env_stop_set"], True)
+        self.assertIs(stop_release["env_stop_signal_active"], False)
+        self.assertIs(stop_release["host_stop_signal_active"], False)
+        self.assertIs(stop_release["stop_active"], True)
+        dry_release = self._run_cli("--dry-run-synthetic", "--json", env=self._env(STOP="0"))
+        payload_release = json.loads(dry_release.stdout)
+        self.assertEqual(payload_release["delivered"], 2)
+        self.assertIs(payload_release["all_steps_passed"], True)
+
+    def test_status_in_process_detects_generic_stop_env(self):
+        os.environ["STOP"] = "TRUE"
+        try:
+            payload = collector_cli.build_status(work_dir=str(self.work_dir))
+        finally:
+            os.environ.pop("STOP", None)
+        self.assertIs(payload["stop"]["env_stop_set"], True)
+        self.assertIs(payload["stop"]["env_stop_signal_active"], True)
+        self.assertIs(payload["stop"]["host_stop_signal_active"], True)
+        self.assertIs(payload["stop"]["stop_active"], True)
 
 
 class CollectorCliStopEnforcementTests(CliTestBase):
@@ -726,6 +818,122 @@ class CommandCenterBridgeTests(CliTestBase):
             validate_command_center_event(event)
             serialized = serialize_command_center_event(event)
             self.assertEqual(json.loads(serialized)["masked_sha256"], digest)
+
+    # --- PKL3-RP-058 P3 regressions: F-09 bridge standalone percent-safe, F-10 reload ---
+    @staticmethod
+    def _pct_all(text: str) -> str:
+        return "".join("%%%02X" % byte for byte in text.encode("utf-8"))
+
+    def _pct_times(self, text: str, layers: int) -> str:
+        encoded = text
+        for _ in range(layers):
+            encoded = self._pct_all(encoded)
+        return encoded
+
+    def test_bridge_percent_safe_detection_and_masking_1_to_5_layers(self):
+        for secret, token, marker in (
+            (SAMPLE_EMAIL, "tester", "[REDACTED:EMAIL]"),
+            (SAMPLE_PHONE, "010-1234", "[REDACTED:PHONE]"),
+        ):
+            for layers in (1, 2, 3, 4, 5, 6):
+                encoded = self._pct_times(secret, layers)
+                probe_text = "x " + encoded + " y"
+                self.assertIs(contains_sensitive_pattern(probe_text), True, (token, layers))
+                masked = bridge_module.mask_sensitive_text(probe_text)
+                self.assertNotIn(token, masked, layers)
+                self.assertNotIn("%", masked.replace("[REDACTED:ENCODED]", ""), layers)
+                if layers <= 4:
+                    self.assertIn(marker, masked, layers)
+                else:
+                    self.assertIn("[REDACTED:ENCODED]", masked, layers)
+        # Benign percent text is preserved and not flagged as PII.
+        for benign in ("https://example.com/a%20b", "100%25 done", "DELIVERED", CC_SOURCE):
+            self.assertIs(contains_sensitive_pattern(benign), False, benign)
+            self.assertEqual(bridge_module.mask_sensitive_text(benign), benign)
+
+    def test_bridge_percent_safe_masking_survives_observer_rebind_loss(self):
+        encoded = self._pct_times(SAMPLE_EMAIL, 4)
+        op_dict = observer_poc_module.__dict__
+        saved = op_dict.get("mask_sensitive_text")
+        try:
+            op_dict["mask_sensitive_text"] = bridge_module._RAW_MASK_SENSITIVE_TEXT
+            self.assertIs(contains_sensitive_pattern("x " + encoded + " y"), True)
+            masked = bridge_module.mask_sensitive_text("x " + encoded + " y")
+            self.assertNotIn("tester", masked)
+            self.assertIn("[REDACTED:EMAIL]", masked)
+            event = build_command_center_event(
+                {"status": "BLOCKED", "reason": "STOP_ACTIVE"}, window_title=SAMPLE_TITLE
+            )
+            validate_command_center_event(event)
+        finally:
+            collector_module.ensure_percent_safe_mask_binding()
+            if saved is not None:
+                op_dict["mask_sensitive_text"] = saved
+
+    def test_bridge_standalone_import_detects_percent_pii_subprocess(self):
+        # Fresh process imports ONLY command_center_bridge: no collector import-order help.
+        email = "hong." + "gildong" + "@" + "example.com"
+        phone = "010-" + "1234" + "-" + "5678"
+        script = "\n".join(
+            [
+                "import json",
+                "from lab.pc_assist import command_center_bridge as b",
+                f"email = {email!r}",
+                f"phone = {phone!r}",
+                "def enc(s, n):",
+                "    for _ in range(n):",
+                "        s = ''.join('%%%02X' % x for x in s.encode())",
+                "    return s",
+                "out = {}",
+                "for name, secret in (('email', email), ('phone', phone)):",
+                "    for n in (1, 2, 3, 4, 5, 6):",
+                "        out[name + '_' + str(n)] = b.contains_sensitive_pattern('x ' + enc(secret, n) + ' y')",
+                "out['plain_email'] = b.contains_sensitive_pattern(email)",
+                "out['plain_phone'] = b.contains_sensitive_pattern(phone)",
+                "out['clean'] = b.contains_sensitive_pattern('DELIVERED')",
+                "masked4 = b.mask_sensitive_text('x ' + enc(email, 4) + ' y')",
+                "masked6 = b.mask_sensitive_text('x ' + enc(email, 6) + ' y')",
+                "out['masked4'] = masked4",
+                "out['masked6'] = masked6",
+                "out['mask_fn_is_bridge'] = getattr(b.mask_sensitive_text, '__module__', '') == 'lab.pc_assist.command_center_bridge'",
+                "bad = {'schema': enc(email, 1), 'kind': b.CC_KIND, 'source': b.CC_SOURCE,",
+                "       'event_id': 'pcevt-0123456789abcdef01234567', 'masked_sha256': None,",
+                "       'byte_count': 0, 'window_label_masked': '[WINDOW:0123456789abcdef]',",
+                "       'status': 'BLOCKED', 'cost_krw': 0, 'raw_text_retained': False}",
+                "try:",
+                "    b.validate_command_center_event(bad)",
+                "    out['rejects'] = False",
+                "except Exception:",
+                "    out['rejects'] = True",
+                "print(json.dumps(out, ensure_ascii=False))",
+            ]
+        )
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.pop("PC_ASSIST_STOP", None)
+        env.pop("STOP", None)
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        data = json.loads(completed.stdout.strip().splitlines()[-1])
+        for name in ("email", "phone"):
+            for n in (1, 2, 3, 4, 5, 6):
+                self.assertIs(data[f"{name}_{n}"], True, (name, n))
+        self.assertIs(data["plain_email"], True)
+        self.assertIs(data["plain_phone"], True)
+        self.assertIs(data["clean"], False)
+        self.assertIs(data["mask_fn_is_bridge"], True)
+        self.assertIs(data["rejects"], True)
+        self.assertNotIn("hong.gildong", data["masked4"])
+        self.assertIn("[REDACTED:EMAIL]", data["masked4"])
+        self.assertNotIn("%", data["masked6"].replace("[REDACTED:ENCODED]", ""))
+        self.assertIn("[REDACTED:ENCODED]", data["masked6"])
 
 
 class CollectorCliStaticGuardTests(unittest.TestCase):
