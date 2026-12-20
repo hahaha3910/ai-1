@@ -1,8 +1,8 @@
 # PC 화면 관찰(D) 수집기·어댑터 격리 선행 개발 (`feat/d-collector-prep-1221`)
 
 > **기준**: `origin/main@0bddb7a` (무변경) · 격리 브랜치 `feat/d-collector-prep-1221`  
-> **상태**: 합성(모의) 수집기·어댑터 경계·단위/통합 테스트만 완료. 실제 Windows PC 접근·캡처·조작·시험 실행 0, `STOP=TRUE` 유지, 외부 전송 0, 비용 0원.  
-> **목적**: D-PREP-01~03(`PKL1-RP-D-PREP-01`, `PKL2-RP-044`, `PKL3-RP-052`)이 지적한 "실제 Windows UIA/OCR 수집기·`pc_assist` 진입점 부재(C-01)"의 선행 코드로, Windows 전용 호출부를 어댑터 프로토콜 뒤로 격리하고 안전 경계 핵심 로직을 순수 Python으로 완성했다.
+> **상태**: 합성(모의) 수집기·어댑터 경계·진단 CLI·관제센터 전달 포맷터·단위/통합 테스트 완료. 실제 Windows PC 접근·캡처·조작·시험 실행 0, `STOP=TRUE` 유지, 외부 전송 0, 비용 0원.  
+> **목적**: D-PREP-01~03(`PKL1-RP-D-PREP-01`, `PKL2-RP-044`, `PKL3-RP-052`)이 지적한 "실제 Windows UIA/OCR 수집기·`pc_assist` 진입점 부재(C-01)"의 선행 코드로, Windows 전용 호출부를 어댑터 프로토콜 뒤로 격리하고 안전 경계 핵심 로직·운영 진단 진입점·관제 로그 포맷을 순수 Python으로 완성했다.
 
 ---
 
@@ -13,7 +13,10 @@
 | `lab/pc_assist/collector_adapters.py` | `DesktopAdapter` 프로토콜(runtime_checkable), `AdapterStatus`, `WindowDescriptor`, `AdapterCapture`, `WindowsUiaOcrAdapter`(fail-closed 스텁). 상태 코드 `OK`, `STOP_ACTIVE`, `UNAVAILABLE_OFFLINE`, `WINDOW_NOT_FOUND`, `INVALID_INPUT`. |
 | `lab/pc_assist/synthetic_adapter.py` | 합성 창 이벤트 모델 `SyntheticWindowEvent`와 결정적 `ScriptedDesktopAdapter`. 프레임은 명시적 `advance()`/`set_frame()`으로만 이동하며 `is_live() is False`. |
 | `lab/pc_assist/collector.py` | 순수 Python 핵심 로직: `CollectorPolicy`, `CollectorRunConfig`(재시작 `after_restart` 항상 STOP=TRUE·동의 없음), `ScreenObservationCollector`, `masked_event_fingerprint`, `sanitize_observation_text`, `is_sensitive_descriptor`, `DiscardingLocalSink`. |
+| `lab/pc_assist/collector_cli.py` | 진단 CLI: `--status --json`(어댑터 가용성·STOP 기본 잠금·환경/의존성·원문 비보관 정책), `--dry-run-synthetic --json`(내장 합성 시나리오 통계). 실캡처 인자 조합은 `STOP_ACTIVE`로 거부. |
+| `lab/pc_assist/command_center_bridge.py` | `COMMAND_CENTER` 전달 포맷터(순수 함수): `build_command_center_event`, `validate_command_center_event`, `serialize_command_center_event`, `serialize_command_center_ndjson`, `mask_window_label`, `contains_sensitive_pattern`, `CommandCenterGuardError`. |
 | `tests/test_pc_assist_collector.py` | 단위·통합 테스트 45건. 전부 합성 입력·임시 폴더만 사용. |
+| `tests/test_pc_assist_collector_cli.py` | CLI·포맷터 테스트 30건(서브프로세스 CLI 실행, STOP 강제, 관제 포맷터 원문 비유출, 민감값 차단, 정적 API 가드). |
 
 기존 `lab/pc_assist/observer_poc.py`(`main@0bddb7a`, sha256 `051d29a8…`)는 **수정하지 않았다**. 수집기는 `observer_poc`의 `ObservationSession`, `EgressGate`, `observe_and_prepare_egress`, `deliver_egress_payload`, 마스킹·민감 창 목록만 재사용한다.
 
@@ -59,7 +62,57 @@
 
 ---
 
-## 4. D-PREP 안전 경계 대응
+## 4. 진단 CLI (`collector_cli.py`)
+
+```bash
+python3 -m lab.pc_assist.collector_cli --status --json
+python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
+```
+
+- **`--status --json`** — 실PC/OS 캡처 호출 0건으로 JSON 출력:
+  - `stop`: `stop_active: true`, `default_locked: true`, `release_supported: false`, `host_stop_signal_active`(`PC_ASSIST_STOP` 환경변수·`<work_dir>/STOP` 파일 신호), `stop_file_present`, `work_dir`, `policy: "STOP_DEFAULT_LOCKED_NO_RELEASE_PATH"`.
+  - `adapter`: `name: "windows-uia-ocr-stub"`, `is_live: false`, `availability: {status: "STOP_ACTIVE", reason: "STOP_ACTIVE"}`, `probe_if_stop_released`(STOP 해제 가정 시 의존성 탐침만 — `importlib.util.find_spec`, import·캡처 0), `live_capture_enabled: false`, `os_capture_calls: 0`.
+  - `environment`: `platform`, `is_windows`, `python_version`, `dependencies`(`pywinauto`·`uiautomation`·`winocr` 존재 여부 bool, import 없음), `all_dependencies_present`.
+  - `policy`: `raw_text_retained: false`, `raw_text_policy: "NO_RAW_TEXT_RETENTION"`, `image_bytes_policy: "ZERO_BYTE_NO_IMAGE"`, `external_send: false`, `network: false`, `cost_krw: 0`, `max_deliveries_per_session: 1`, `debounce_sec: 2.0`, `require_live_lock_checker: true`, `allow_live_adapter: false`, `default_ttl_sec: 300`.
+  - `guards`: `live_capture_paths`·`os_capture_calls`·`network_calls`·`external_sends`·`file_writes` 모두 `0`.
+- **`--dry-run-synthetic --json`** — 내장 `ScriptedDesktopAdapter` 시나리오를 실행하고 요약 통계 출력:
+  - 단계 순서: `normal_capture`(기준선 → 1건 전달, 합성 전화번호 마스킹) → `sensitive_window_blocked`(`비밀번호관리자` 창 `SENSITIVE_WINDOW_BLOCKED`·세션 철회) → `debounce`(2초 내 동일 지문 `DEBOUNCED`/`DUPLICATE_EVENT`) → `stop_blocked`(`CollectorRunConfig.fresh_locked` → `STOP_ACTIVE`, 창 열거·캡처 호출 0) → `restart_fail_closed`(`after_restart()`가 STOP=TRUE·동의 없음 → `STOP_ACTIVE`, 창 열거·캡처 호출 0).
+  - 정상 환경 요약: `delivered: 2`, `blocked: 3`, `debounced: 1`, `revoked: 3`, `baseline: 2`, `cost_krw: 0`, `raw_text_retained: false`, `all_steps_passed: true`. `steps[]`에 단계별 상태·차단 사유·어댑터 호출 수·`window_label_masked`를 담는다.
+  - 호스트 STOP 신호(`PC_ASSIST_STOP` 활성 또는 `work_dir/STOP`)가 있으면 모든 관찰 단계가 `STOP_ACTIVE`로 차단되고 어댑터 `list_calls`/`capture_calls`는 0이다(fail-closed, `all_steps_passed: false`).
+  - 합성 실행은 임시 빈 디렉터리(`TemporaryDirectory`)에서만 동작하고 종료 시 삭제한다(내용 파일 쓰기 0). `--work-dir`는 `--status`의 STOP 신호 점검에만 쓰며 드라이런 경로를 바꾸지 않는다.
+  - `command_center` 섹션에 단계별 관제 이벤트 5건과 NDJSON을 함께 검증·포함한다.
+- **STOP 강제·인자 조합**: `--live`, `--live-capture`, `--real-capture`, `--capture`, `--observe-live`, `--allow-live`, `--enable-live`, `--force-live`, `--release-stop`, `--no-stop`, `--stop=false`, `--stop=0`, `--unsafe` 중 하나라도 있으면 다른 인자와 무관하게 JSON `{ok: false, status: "STOP_ACTIVE", reason: "STOP_ACTIVE", live_capture: false, stop_active: true, os_capture_calls: 0, cost_krw: 0, raw_text_retained: false}`를 출력하고 종료 코드 `3`으로 끝난다. `PC_ASSIST_STOP=0` 같은 해제값 환경변수도 이 거부를 바꾸지 않는다.
+- **종료 코드**: `0` 정상, `2` 잘못된 인자(`INVALID_ARGS` JSON, `stop_active: true`), `3` 실캡처 요청 거부(`STOP_ACTIVE`). 이 CLI에는 STOP을 해제하거나 실캡처 경로를 여는 인자·환경변수가 없다.
+
+---
+
+## 5. 관제센터 전달 포맷터 (`command_center_bridge.py`)
+
+`ScreenObservationCollector.collect_once()` 결과(=`deliver_egress_payload` 이후의 비식별 요약)를 `COMMAND_CENTER` 관제/로그용 이벤트로 직렬화하는 순수 함수 모듈이다. 파일 쓰기·네트워크·OS 호출·시계·난수 없음.
+
+```json
+{"byte_count":721,"cost_krw":0,"event_id":"pcevt-<24 hex>","kind":"screen_observation_summary","masked_sha256":"<64 hex>","raw_text_retained":false,"schema":"command_center.pc_assist.screen_observation.v1","source":"pc_assist.collector","status":"DELIVERED","window_label_masked":"[WINDOW:<16 hex>]"}
+```
+
+| 필드 | 의미 |
+| --- | --- |
+| `event_id` | `pcevt-<24 hex>` 결정적 ID(상태·`masked_sha256`·`byte_count`·`window_label_masked`·`egress_seq`·선택 `event_hint` 코드로 계산, 힌트는 출력하지 않음) |
+| `masked_sha256` | 전달된 마스킹 페이로드 바이트의 SHA-256(`payload_sha256`). 미전달(`BLOCKED`·`DEBOUNCED`)은 `null` |
+| `byte_count` | 전달 바이트 수(`delivered_bytes`). 미전달은 `0` |
+| `window_label_masked` | `[WINDOW:<16 hex>]` — 창 제목에서 파생한 불투명 결정적 라벨. 제목의 어떤 문자도 출력에 들어가지 않는다 |
+| `status` | `DELIVERED` · `BLOCKED` · `DEBOUNCED` · `BASELINE` |
+| `cost_krw` | 항상 `0` 고정(다른 값이면 `NON_ZERO_COST_BLOCKED`) |
+| `raw_text_retained` | 항상 `false` 고정 |
+| `schema` · `kind` · `source` | 고정 상수 |
+
+- 주요 함수: `build_command_center_event(result, window_title=..., masked_sha256=..., byte_count=..., event_id=..., event_hint=...)`, `validate_command_center_event(event)`, `serialize_command_center_event(event, forbidden_tokens=...)`, `serialize_command_center_ndjson(events, forbidden_tokens=...)`, `mask_window_label(title)`, `contains_sensitive_pattern(text)`. 위반 시 `CommandCenterGuardError`.
+- **정적 가드**: 키 집합은 닫힌 허용목록(`ALLOWED_EVENT_KEYS` 10개)과 정확히 일치해야 하고 추가·누락 키를 거부한다. `schema`/`kind`/`source` 상수, 상태 enum, `masked_sha256` 64 hex, `event_id`·`window_label_masked` 엄격 정규식, `byte_count` 음수·bool·상한(262144) 거부, `cost_krw == 0`, `raw_text_retained is False`. 공개 텍스트 필드(`schema`·`kind`·`source`·`status`)는 `mask_sensitive_text` 왕복 불변(전화·메일·주민번호·카드·토큰·비밀번호 패턴 및 비ASCII 거부). 해시·라벨 필드는 16진 정규식만으로 원문 여지가 없고 임의 16진 런이 카드번호 패턴에 오탐되지 않도록 패턴 스캔에서 제외한다(HARDEN-01 회귀, 무작위 해시 300건 자기거부 0건 테스트).
+- **동적 가드**: 직렬화 결과는 ASCII 전용·단일 행·2048바이트 이하·JSON 재파싱 가능·재검증을 통과해야 하고, 호출자가 넘긴 `forbidden_tokens`(원문 UI 텍스트·창 제목·합성 전화/비밀번호/메일 등) 중 어느 하나라도 1바이트라도 포함되면 `RAW_TOKEN_LEAK_DETECTED`로 거부한다. NDJSON은 이벤트당 1행 + 말미 개행, 빈 목록은 빈 문자열.
+- 테스트: 실제 합성 수집기 전달 결과에 전화·메일·비밀번호·원문 창 제목을 넣고 이벤트를 직렬화해 `@`·전화 숫자·한글·비밀번호가 0건임을 확인한다.
+
+---
+
+## 6. D-PREP 안전 경계 대응
 
 | 요구 경계 | 구현 |
 | --- | --- |
@@ -74,10 +127,11 @@
 | 프로세스 허용목록(C-05) | `CollectorPolicy.allowed_processes`(대소문자·경로 정규화) |
 | 창 종료 감지(C-06) | `exists is not True`·목록 부재·캡처 `WINDOW_NOT_FOUND` → `WINDOW_CLOSED`, 즉시 `revoke` |
 | 사각형 전체 화면 캡처 금지(C-02) | 어댑터는 대상 창 스냅샷만 반환하도록 설계. 실제 Win 캡처 코드는 이 단계에 없음 |
+| 진단 CLI·관제 로그 비유출 | CLI `--status`/`--dry-run-synthetic`의 모든 인자 조합에서 실캡처 0·`STOP_ACTIVE` 유지. 관제 이벤트는 닫힌 키 허용목록·ASCII 전용·불투명 라벨·동적 `forbidden_tokens` 가드로 원문/비밀/PII 1바이트도 미포함 |
 
 ---
 
-## 5. 남은 한계 (실제 D 전 별도 승인·후속)
+## 7. 남은 한계 (실제 D 전 별도 승인·후속)
 
 - 실제 Windows UIA/OCR/캡처 구현과 W-01~W-12 실증은 **미수행(NO-GO)** — 이 선행 단계는 합성 어댑터만 검증한다.
 - `WindowsUiaOcrAdapter`는 영구 스텁이 아니라, 후속 승인 과제에서 내부 호출부를 채울 자리다. 채우기 전까지 어떤 경로로도 실캡처는 일어나지 않는다(어댑터 `availability`가 항상 `UNAVAILABLE_OFFLINE`/`STOP_ACTIVE`).
@@ -86,11 +140,14 @@
 
 ---
 
-## 6. 재현
+## 8. 재현
 
 ```bash
 cd <repo>
-python3 -m unittest tests.test_pc_assist_collector -v     # 45 tests OK
-python3 -m unittest discover -s tests -p "test_*.py"       # 전체 690 tests OK
+python3 -m unittest tests.test_pc_assist_collector_cli -v   # 30 tests OK
+python3 -m unittest tests.test_pc_assist_collector -v       # 45 tests OK
+python3 -m unittest discover -s tests -p "test_*.py"       # 전체 720 tests OK
 python3 -m unittest tests.test_security -v                 # 2 tests OK (비밀 스캔 0)
+python3 -m lab.pc_assist.collector_cli --status --json
+python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 ```
