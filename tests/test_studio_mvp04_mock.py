@@ -828,6 +828,7 @@ class ApprovalLedgerTests(unittest.TestCase):
                 "revoked",
                 "revokedAt",
                 "revokedBy",
+                "operation",
             },
         )
 
@@ -1302,13 +1303,15 @@ class MockAdapterTests(unittest.TestCase):
         self.assertEqual(snapshot["handoffCount"], 0)
 
     def test_higgsfield_outputs_are_storyboard_and_plan_only(self):
-        adapter, _ledger, _first, _second = simulate_ready_adapter("higgsfield", "AP-1", "HO-1")
+        adapter, ledger, _first, _second = simulate_ready_adapter("higgsfield", "AP-1", "HO-1")
+        # G-04: 작업 미지정 승인은 최초 사용 작업 1개에 바인딩되므로 작업마다 별도 승인을 쓴다.
+        ledger.register(make_approval(approvalId="AP-2", handoffId="HO-2", toolId="higgsfield"))
         storyboard = adapter.simulate(
             M.MockRequest(operation="storyboard", approval_id="AP-1", handoff_id="HO-1"),
             context={"stop": False},
         )
         plan = adapter.simulate(
-            M.MockRequest(operation="mock-generation-plan", approval_id="AP-1", handoff_id="HO-1"),
+            M.MockRequest(operation="mock-generation-plan", approval_id="AP-2", handoff_id="HO-2"),
             context={"stop": False},
         )
         self.assertTrue(storyboard.allowed)
@@ -1319,13 +1322,14 @@ class MockAdapterTests(unittest.TestCase):
         self.assertEqual(plan.output["plannedGenerations"][0]["credits"], 0)
 
     def test_skydive_outputs_have_no_real_pc_control(self):
-        adapter, _ledger, _first, _second = simulate_ready_adapter("skydive", "AP-1", "HO-1")
+        adapter, ledger, _first, _second = simulate_ready_adapter("skydive", "AP-1", "HO-1")
+        ledger.register(make_approval(approvalId="AP-2", handoffId="HO-2", toolId="skydive"))
         checklist = adapter.simulate(
             M.MockRequest(operation="manual-checklist", approval_id="AP-1", handoff_id="HO-1"),
             context={"stop": False},
         )
         scores = adapter.simulate(
-            M.MockRequest(operation="weighted-score-sheet", approval_id="AP-1", handoff_id="HO-1"),
+            M.MockRequest(operation="weighted-score-sheet", approval_id="AP-2", handoff_id="HO-2"),
             context={"stop": False},
         )
         self.assertTrue(checklist.allowed)
@@ -1687,6 +1691,330 @@ class SafetySourceScanTests(unittest.TestCase):
         for adapter in registry.all():
             for name in ("connect", "install", "login", "authenticate", "purchase", "execute", "run", "open_url"):
                 self.assertFalse(hasattr(adapter, name), f"{adapter.tool_id}.{name}")
+
+
+class P3HardeningTests(unittest.TestCase):
+    """PKL3-RP-060 교차검증 P3 보강(G-01~G-10) 회귀 테스트."""
+
+    # -- G-01: 정책 파사드 경유 어댑터는 STOP 잠금 강제 -------------------------
+    def test_g01_policy_adapter_forces_stop_lock(self):
+        policy = P.StudioMvp04Policy()
+        policy.approve(make_approval(approvalId="AP-G01", handoffId="HO-G01", toolId="ffmpeg"))
+        adapter = policy.adapter("ffmpeg")
+        self.assertTrue(adapter.stop_locked)
+        t0 = adapter.transition(C.APPROVAL_REQUIRED, context={"stop": False})
+        self.assertFalse(t0.ok)
+        self.assertEqual(t0.code, "STOP_ACTIVE")
+        self.assertEqual(adapter.state, "UNCONNECTED")
+        req = M.MockRequest(operation="trim-plan", approval_id="AP-G01", handoff_id="HO-G01")
+        result = adapter.simulate(req, context={"stop": False})
+        self.assertFalse(result.allowed)
+        self.assertIn("STOP_ACTIVE", result.blocked_by)
+        self.assertIs(result.stop, True)
+        self.assertEqual(result.external_calls, 0)
+        self.assertEqual(adapter.simulation_count, 0)
+        # 파사드 레지스트리의 모든 어댑터가 같은 잠금을 유지한다.
+        self.assertTrue(all(a.stop_locked for a in policy.adapters().all()))
+
+    def test_g01_raw_registry_is_slot_contract_harness_only(self):
+        # 원시 기본 레지스트리는 슬롯 §4-3의 명시적 stop=false 조합을 재현하는 계약 시험용이다.
+        adapter, _ledger, first, second = simulate_ready_adapter("ffmpeg", "AP-G01B", "HO-G01B")
+        self.assertTrue(first.ok and second.ok)
+        allowed = adapter.simulate(
+            M.MockRequest(operation="trim-plan", approval_id="AP-G01B", handoff_id="HO-G01B"),
+            context={"stop": False},
+        )
+        self.assertTrue(allowed.allowed)
+        self.assertEqual(allowed.code, "SIMULATED_OK")
+        # stop 생략·비boolean은 여전히 STOP_ACTIVE(fail-closed).
+        blocked = adapter.simulate(
+            M.MockRequest(operation="trim-plan", approval_id="AP-G01B", handoff_id="HO-G01B")
+        )
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.code, "STOP_ACTIVE")
+
+    # -- G-02: STOP_LOCKED 인스턴스 대입 불가 ----------------------------------
+    def test_g02_stop_locked_cannot_be_shadowed(self):
+        policy = P.StudioMvp04Policy()
+        policy.approve(make_approval(approvalId="AP-G02", handoffId="HO-G02", toolId="higgsfield"))
+        self.assertIs(P.StudioMvp04Policy.STOP_LOCKED, True)
+        with self.assertRaises(AttributeError):
+            policy.STOP_LOCKED = False  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            policy.stop = False  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            policy.stop_flag = "STOP=FALSE"  # type: ignore[misc]
+        result = policy.evaluate("higgsfield", "SIMULATED", approval_id="AP-G02", handoff_id="HO-G02")
+        self.assertFalse(result.allowed)
+        self.assertEqual(result.code, "STOP_ACTIVE")
+        self.assertIs(policy.stop, True)
+        # 클래스 속성을 강제로 바꿔도 evaluate/transition은 리터럴 True로 잠겨 있다.
+        original = P.StudioMvp04Policy.STOP_LOCKED
+        try:
+            P.StudioMvp04Policy.STOP_LOCKED = False
+            forced = policy.evaluate("higgsfield", "SIMULATED", approval_id="AP-G02", handoff_id="HO-G02")
+            self.assertEqual(forced.code, "STOP_ACTIVE")
+            self.assertIs(policy.stop, True)
+            self.assertIs(policy.snapshot()["stop"], True)
+        finally:
+            P.StudioMvp04Policy.STOP_LOCKED = original
+
+    # -- G-03: 승인 사용 시 handoffId 필수 -------------------------------------
+    def test_g03_approval_requires_handoff_binding(self):
+        adapter, ledger, _first, _second = simulate_ready_adapter("higgsfield", "AP-G03", "HO-G03")
+        ap, ho = "AP-G03", "HO-G03"
+        no_handoff = adapter.simulate(
+            M.MockRequest(operation="storyboard", approval_id=ap), context={"stop": False}
+        )
+        self.assertFalse(no_handoff.allowed)
+        self.assertEqual(no_handoff.code, "APPROVAL_REQUIRED")
+        wrong_handoff = adapter.simulate(
+            M.MockRequest(operation="storyboard", approval_id=ap, handoff_id="HO-OTHER"),
+            context={"stop": False},
+        )
+        self.assertFalse(wrong_handoff.allowed)
+        self.assertEqual(wrong_handoff.code, "APPROVAL_REQUIRED")
+        self.assertEqual(adapter.simulation_count, 0)
+        # evaluate_with_approval도 인계 미지정이면 승인으로 보지 않는다.
+        pure = P.evaluate_with_approval(
+            "higgsfield", "SIMULATED", ledger=ledger, approval_id=ap, stop=False
+        )
+        self.assertFalse(pure.allowed)
+        self.assertEqual(pure.code, "APPROVAL_REQUIRED")
+        # 원장 단독 effective(handoff_id 생략)는 하위 호환을 유지한다.
+        self.assertIs(ledger.effective(ap, tool_id="higgsfield"), True)
+
+    # -- G-04: 승인은 작업 1개에 바인딩 ----------------------------------------
+    def test_g04_unbound_approval_binds_to_first_operation(self):
+        adapter, ledger, _first, _second = simulate_ready_adapter("higgsfield", "AP-G04", "HO-G04")
+        ap, ho = "AP-G04", "HO-G04"
+        first = adapter.simulate(
+            M.MockRequest(operation="storyboard", approval_id=ap, handoff_id=ho),
+            context={"stop": False},
+        )
+        self.assertTrue(first.allowed)
+        self.assertEqual(ledger.get(ap).operation, "storyboard")
+        reused = adapter.simulate(
+            M.MockRequest(operation="shot-list", approval_id=ap, handoff_id=ho),
+            context={"stop": False},
+        )
+        self.assertFalse(reused.allowed)
+        self.assertEqual(reused.code, "APPROVAL_REQUIRED")
+        again = adapter.simulate(
+            M.MockRequest(operation="storyboard", approval_id=ap, handoff_id=ho),
+            context={"stop": False},
+        )
+        self.assertTrue(again.allowed)
+        self.assertEqual(adapter.simulation_count, 2)
+
+    def test_g04_explicit_operation_scope_at_registration(self):
+        ledger = P.ApprovalLedger()
+        record = ledger.register(
+            make_approval(
+                approvalId="AP-G04B", handoffId="HO-G04B", toolId="higgsfield", operation="storyboard"
+            )
+        )
+        self.assertEqual(record.operation, "storyboard")
+        self.assertEqual(record.as_contract_dict()["operation"], "storyboard")
+        adapter = M.create_default_registry(ledger).get("higgsfield")
+        adapter.transition(C.APPROVAL_REQUIRED, context={"stop": False})
+        adapter.transition(
+            C.SIMULATED, context={"stop": False}, approval_id="AP-G04B", handoff_id="HO-G04B"
+        )
+        allowed = adapter.simulate(
+            M.MockRequest(operation="storyboard", approval_id="AP-G04B", handoff_id="HO-G04B"),
+            context={"stop": False},
+        )
+        denied = adapter.simulate(
+            M.MockRequest(operation="mock-generation-plan", approval_id="AP-G04B", handoff_id="HO-G04B"),
+            context={"stop": False},
+        )
+        self.assertTrue(allowed.allowed)
+        self.assertFalse(denied.allowed)
+        self.assertEqual(denied.code, "APPROVAL_REQUIRED")
+
+    def test_g04_register_rejects_non_mock_operation(self):
+        for operation in ("connect", "generate-paid", "delete-file"):
+            with self.assertRaises(P.PolicyViolation) as ctx:
+                P.ApprovalLedger().register(make_approval(operation=operation))
+            self.assertEqual(ctx.exception.code, "INVALID_APPROVAL", operation)
+
+    # -- G-05: 하위 비용 필드 차단 ---------------------------------------------
+    def test_g05_sub_cost_fields_are_blocked(self):
+        adapter, _ledger, _first, _second = simulate_ready_adapter("higgsfield", "AP-G05", "HO-G05")
+        ap, ho = "AP-G05", "HO-G05"
+        cases = (
+            {"lineItems": [{"label": "유료 생성", "costKrw": 10000}]},
+            {"subCosts": {"credits": 500}},
+            {"items": [{"fee": 1}]},
+            {"fees": [{"amount": "10"}]},
+            {"meta": {"costKrw": 1}},
+        )
+        for extra in cases:
+            request = {
+                "operation": "storyboard",
+                "approvalId": ap,
+                "handoffId": ho,
+                "costKrw": 0,
+                "budgetLimitKrw": 0,
+            }
+            request.update(extra)
+            result = adapter.simulate(request, context={"stop": False})
+            self.assertFalse(result.allowed, repr(extra))
+            self.assertEqual(result.code, "ZERO_COST_BLOCKED", repr(extra))
+            self.assertEqual(result.external_calls, 0)
+        self.assertEqual(adapter.simulation_count, 0)
+        # 빈 비용 내역 목록은 차단하지 않는다.
+        empty = {
+            "operation": "storyboard",
+            "approvalId": ap,
+            "handoffId": ho,
+            "lineItems": [],
+            "fees": {},
+        }
+        allowed = adapter.simulate(empty, context={"stop": False})
+        self.assertTrue(allowed.allowed, allowed.code)
+        self.assertEqual(adapter.simulation_count, 1)
+
+    # -- G-06: evaluate_with_approval·어댑터 evaluate/gate/transition 0원 clamp --
+    def test_g06_zero_cost_clamp_on_evaluate_paths(self):
+        ledger = P.ApprovalLedger()
+        ledger.register(make_approval(approvalId="AP-G06", handoffId="HO-G06", toolId="ffmpeg"))
+        pure = P.evaluate_with_approval(
+            "ffmpeg",
+            "SIMULATED",
+            ledger=ledger,
+            approval_id="AP-G06",
+            handoff_id="HO-G06",
+            stop=False,
+            cost_krw=500,
+            budget_limit_krw=1000,
+        )
+        self.assertFalse(pure.allowed)
+        self.assertEqual(pure.code, "ZERO_COST_BLOCKED")
+        self.assertEqual(pure.budget_limit_krw, 0)
+        adapter, _ledger, _first, _second = simulate_ready_adapter("ffmpeg", "AP-G06B", "HO-G06B")
+        ap, ho = "AP-G06B", "HO-G06B"
+        ctx = {"stop": False, "costKrw": 500, "budgetLimitKrw": 1000}
+        ev = adapter.evaluate("SIMULATED", context=ctx, approval_id=ap, handoff_id=ho)
+        gate = adapter.gate(context=ctx, approval_id=ap, handoff_id=ho)
+        self.assertFalse(ev.allowed)
+        self.assertEqual(ev.code, "ZERO_COST_BLOCKED")
+        self.assertFalse(gate.allowed)
+        self.assertEqual(gate.code, "ZERO_COST_BLOCKED")
+        fresh = M.create_default_registry(ledger).get("ffmpeg")
+        fresh.transition(C.APPROVAL_REQUIRED, context={"stop": False})
+        tr = fresh.transition(
+            C.SIMULATED, context=ctx, approval_id="AP-G06", handoff_id="HO-G06"
+        )
+        self.assertFalse(tr.ok)
+        self.assertEqual(tr.code, "ZERO_COST_BLOCKED")
+        # 순수 evaluate_gate는 슬롯 규칙 그대로(JS 정합 1,232건) 비용 비교를 유지한다.
+        slot = P.evaluate_gate(
+            "ffmpeg", "SIMULATED", {"stop": False, "approved": True, "costKrw": 500, "budgetLimitKrw": 1000}
+        )
+        self.assertTrue(slot.allowed)
+        self.assertEqual(slot.code, "SIMULATED_OK")
+
+    # -- G-07: 국제전화·유니코드 구분자 전화번호 차단 --------------------------
+    def test_g07_international_and_unicode_phone_detected(self):
+        dash = chr(0x2011)
+        hyphen = chr(0x2010)
+        nbsp = chr(0x00A0)
+        samples = (
+            "+82 " + "10" + "-" + "0000" + "-" + "0000",
+            "+82" + "-" + "10" + "-" + "0000" + "-" + "0000",
+            "+82 " + "10 " + "0000 " + "0000",
+            "010" + dash + "0000" + dash + "0000",
+            "010" + nbsp + "0000" + nbsp + "0000",
+            "010" + hyphen + "0000" + hyphen + "0000",
+            "010\u2013" + "0000" + "\u2013" + "0000",
+            chr(0xFF0B) + chr(0xFF18) + chr(0xFF12) + " " + chr(0xFF11) + chr(0xFF10) + "-" + "0000" + "-" + "0000",
+        )
+        for sample in samples:
+            result = C.validate_manual_handoff(make_handoff_payload(purpose="연락처 " + sample))
+            self.assertFalse(result.ok, repr(sample))
+            self.assertEqual(result.code, "FORBIDDEN_CONTENT", repr(sample))
+            self.assertTrue(any("phone" in e for e in result.errors), repr(sample))
+
+    # -- G-08: 금지 지시 문구 확장 ---------------------------------------------
+    def test_g08_imperative_variants_blocked(self):
+        samples = (
+            "CapCut을 설치해 주세요",
+            "CapCut을 설치해주세요",
+            "로그인 후 진행하세요",
+            "설치가 필요합니다",
+            "결제해야 합니다",
+            "화면을 클릭하세요",
+            "프로그램을 실행하세요",
+            "계정을 연결해 주세요",
+            "플러그인 구매가 필요합니다",
+        )
+        for step in samples:
+            result = C.validate_manual_handoff(make_handoff_payload(manualSteps=[step]))
+            self.assertFalse(result.ok, step)
+            self.assertEqual(result.code, "INVALID_HANDOFF", step)
+            self.assertTrue(any("금지된 지시" in e for e in result.errors), step)
+        # 부정형/선언형은 계속 허용한다.
+        allowed = C.validate_manual_handoff(
+            make_handoff_payload(
+                manualSteps=[
+                    "설치·로그인 없이 6단계 로컬 HTML 시제품을 만든다.",
+                    "PC 화면 캡처·조작 없이 수동 인계서와 체크리스트를 작성한다.",
+                ]
+            )
+        )
+        self.assertTrue(allowed.ok, allowed.errors)
+
+    # -- G-09: 한글에 붙은 32자+ 영숫자 토큰 ------------------------------------
+    def test_g09_korean_adjacent_long_token_detected(self):
+        samples = (
+            "토큰" + ("A" * 40),
+            "키" + ("B" * 40),
+            "코드" + ("a1b2" * 10),
+        )
+        for sample in samples:
+            result = C.validate_manual_handoff(make_handoff_payload(purpose=sample))
+            self.assertFalse(result.ok, sample[:8])
+            self.assertEqual(result.code, "FORBIDDEN_CONTENT", sample[:8])
+            self.assertTrue(any("long_token" in e for e in result.errors), sample[:8])
+
+    # -- G-10: 여분 필드 거부·깊이 초과 fail-closed ----------------------------
+    def test_g10_extra_field_and_deep_nesting_rejected(self):
+        payload = make_handoff_payload()
+        payload["extra"] = "anything"
+        result = C.validate_manual_handoff(payload)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_HANDOFF")
+        self.assertTrue(any("extra" in e for e in result.errors))
+
+        deep = make_handoff_payload()
+        node: dict = {}
+        cursor = node
+        for _ in range(40):
+            nxt: dict = {}
+            cursor["n"] = nxt
+            cursor = nxt
+        cursor["secret"] = "synth" + ".user@" + "domain" + ".test"
+        deep["extra"] = node
+        result_deep = C.validate_manual_handoff(deep)
+        self.assertFalse(result_deep.ok)
+        self.assertEqual(result_deep.code, "INVALID_HANDOFF")
+
+        nested_in_list = make_handoff_payload()
+        leaf: object = "leaf"
+        for _ in range(40):
+            leaf = {"n": leaf}
+        nested_in_list["inputs"] = [leaf]
+        self.assertFalse(C.validate_manual_handoff(nested_in_list).ok)
+
+    # -- N-01: 40자 git SHA 과차단은 의도적으로 유지 ----------------------------
+    def test_n01_git_sha_overblocking_is_kept(self):
+        sha_like = "0bddb7a9" + "f55e4425" + "c2518962" + "1ac659d1" + "3d9bf833"
+        result = C.validate_manual_handoff(make_handoff_payload(purpose="커밋 " + sha_like + " 참조"))
+        # 40자 hex 예외를 두면 H-15의 40자 hex 모양 토큰(a1b2*10)까지 통과하므로 유지한다.
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "FORBIDDEN_CONTENT")
 
 
 if __name__ == "__main__":

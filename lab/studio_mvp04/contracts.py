@@ -493,11 +493,18 @@ FORBIDDEN_HANDOFF_CONTENT: tuple[str, ...] = (
 )
 
 # 민감값 감지(값은 저장하지 않고 유형만 검사한다).
+#
+# G-07: 유니코드 구분자(U+2010~U+2015 대시·NBSP/전각 공백·전각 숫자·제로폭)를
+# ASCII로 정규화한 사본을 함께 검사한다(``normalize_scan_text``).
+# G-09: ``long_token``은 한글(\w)과 영숫자 사이에서 ``\b``가 성립하지 않으므로
+# ASCII 영숫자 전용 경계(``(?<![A-Za-z0-9])`` / ``(?![A-Za-z0-9])``)를 쓴다.
 SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")),
     ("rrn", re.compile(r"(?<!\d)\d{6}[- .]?\d{7}(?!\d)")),
     ("card", re.compile(r"(?<!\d)(?:\d{4}[- ]?){3}\d{4}(?!\d)")),
     ("phone", re.compile(r"(?<!\d)0\d{1,2}[- .]?\d{3,4}[- .]?\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])\+\d{1,3}[\s.\-]?\(?\d{1,4}\)?[\s.\-]?\d{3,4}[\s.\-]?\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])(?:\+?82)[\s.\-]?\(?0?\d{1,2}\)?[\s.\-]?\d{3,4}[\s.\-]?\d{4}(?!\d)")),
     (
         "api_key",
         re.compile(
@@ -505,7 +512,7 @@ SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|AIza[0-9A-Za-z_\-]{10,}|AKIA[0-9A-Z]{16})"
         ),
     ),
-    ("long_token", re.compile(r"\b[A-Za-z0-9]{32,}\b")),
+    ("long_token", re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9])")),
     ("secret_kv", re.compile(r"(?:password|passwd|token|secret|api[_ -]?key)\s*[:=]\s*\S{3,}", re.IGNORECASE)),
 )
 
@@ -523,9 +530,45 @@ CREDENTIAL_TERMS: tuple[str, ...] = (
 )
 
 # 사람에게 설치·로그인·결제·실PC 조작을 지시하는 명령형 문구.
+# G-08: 해요체(해 주세요/해주세요)·해야 합니다·필요합니다·클릭/실행/연결/진행 변형까지
+# 같은 어근 + 명령형 종결 조합으로 확장한다(부정형 "설치·로그인 없이 …"는 통과).
+_INSTRUCTION_ROOT = r"(?:설치|로그인|결제|구매|다운로드|캡처|조작|입력|실행|클릭|연결|진행|접속)"
 FORBIDDEN_INSTRUCTION_PATTERN = re.compile(
-    r"(설치|로그인|결제|구매|다운로드|캡처|조작|입력)\s*하(세요|십시오|시오|시기 바랍니다|기 바랍니다)"
+    _INSTRUCTION_ROOT
+    + r"(?:"
+    + r"\s*(?:해\s*주세요|해주세요|하세요|하십시오|하시오|하시기\s*바랍니다|하시기\s*바람"
+    + r"|하기\s*바랍니다|기\s*바랍니다|하라|해라|합니다|할\s*것)"
+    + r"|\s*해야\s*합니다?"
+    + r"|\s*(?:이|가)?\s*필요합니다"
+    + r")"
 )
+
+
+def _build_scan_translation() -> dict[int, str]:
+    """유니코드 구분자·전각 문자를 ASCII로 접는 표(표준 라이브러리만 사용)."""
+    table: dict[int, str] = {}
+    for code in range(0xFF01, 0xFF5F):  # 전각 ASCII(＋, ０~９, Ａ~Ｚ, ａ~ｚ 등)
+        table[code] = chr(code - 0xFEE0)
+    for code in (
+        0x00A0, 0x1680, 0x202F, 0x205F, 0x3000,
+        0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+    ):
+        table[code] = " "
+    for code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0x2043):
+        table[code] = "-"
+    for code in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF):
+        table[code] = ""
+    return table
+
+
+_SCAN_TRANSLATION: Mapping[int, str] = MappingProxyType(_build_scan_translation())
+
+
+def normalize_scan_text(text: str) -> str:
+    """민감값 스캔용 정규화: 전각→ASCII, 유니코드 대시/공백→ASCII, 제로폭 제거."""
+    if not isinstance(text, str):
+        return ""
+    return text.translate(_SCAN_TRANSLATION)
 
 
 @dataclass(frozen=True)
@@ -576,6 +619,16 @@ def _is_zero(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
 
 
+def _depth_exceeded(value: Any, depth: int = 0, limit: int = 32) -> bool:
+    if depth > limit:
+        return True
+    if isinstance(value, Mapping):
+        return any(_depth_exceeded(item, depth + 1, limit) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_depth_exceeded(item, depth + 1, limit) for item in value)
+    return False
+
+
 def _walk_strings(value: Any, depth: int = 0) -> list[str]:
     if depth > 32:
         return []
@@ -600,11 +653,12 @@ def scan_sensitive_types(payload: Any) -> list[str]:
     """합성 필드에 민감해 보이는 값이 있으면 유형 이름만 돌려준다."""
     found: set[str] = set()
     for text in _walk_strings(payload):
+        normalized = normalize_scan_text(text)
         for name, pattern in SENSITIVE_PATTERNS:
-            if pattern.search(text):
+            if pattern.search(text) or (normalized != text and pattern.search(normalized)):
                 found.add(name)
         for term in CREDENTIAL_TERMS:
-            if term in text:
+            if term in text or term in normalized:
                 found.add("credential_term")
     return sorted(found)
 
@@ -618,6 +672,14 @@ def validate_manual_handoff(payload: Any) -> ValidationResult:
     for field_name in MANUAL_HANDOFF_REQUIRED_FIELDS:
         if field_name not in payload:
             errors.append(f"필수 필드가 없습니다: {field_name}")
+
+    # G-10: 계약 13필드 외 여분 필드는 거부한다(깊게 숨긴 민감값 스캔 우회 차단).
+    allowed_fields = set(MANUAL_HANDOFF_REQUIRED_FIELDS)
+    for key in payload.keys():
+        if key not in allowed_fields:
+            errors.append(f"허용되지 않은 필드입니다: {key}")
+    if not errors and _depth_exceeded(payload):
+        errors.append("중첩 깊이가 허용 한도(32)를 초과했습니다.")
 
     if errors:
         return ValidationResult(False, "INVALID_HANDOFF", tuple(errors))
@@ -761,6 +823,7 @@ __all__ = [
     "SENSITIVE_PATTERNS",
     "CREDENTIAL_TERMS",
     "FORBIDDEN_INSTRUCTION_PATTERN",
+    "normalize_scan_text",
     "ManualHandoff",
     "ValidationResult",
     "scan_sensitive_types",

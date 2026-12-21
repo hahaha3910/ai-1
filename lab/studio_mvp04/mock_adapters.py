@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -26,21 +25,74 @@ INVALID_REQUEST = "INVALID_REQUEST"
 
 
 def normalize_operation(operation: Any) -> str:
-    if not isinstance(operation, str):
-        return ""
-    return operation.strip().lower().replace("_", "-").replace(" ", "-")
+    return P.normalize_operation(operation)
 
 
 def clamp_budget_to_zero(value: Any) -> Any:
     """정책 계층의 0원 상한 강제. 잘못된 값은 그대로 두어 게이트가 INVALID_COST로 막는다."""
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    ):
-        return min(value, C.ZERO_COST_CEILING_KRW)
-    return value
+    return P.clamp_budget_to_zero(value)
+
+
+# G-05: 계약에 없는 하위 비용 내역 필드. 하나라도 비어 있지 않으면 0원 게이트가 차단한다.
+SUB_COST_CONTAINER_KEYS = frozenset(
+    {
+        "lineitems",
+        "items",
+        "fees",
+        "subcosts",
+        "costitems",
+        "costbreakdown",
+        "breakdown",
+        "components",
+        "charges",
+        "expenses",
+        "priceitems",
+        "billingitems",
+        "nestedcosts",
+        "itemcosts",
+        "unitcosts",
+    }
+)
+SUB_COST_AMOUNT_KEYS = frozenset(
+    {"costkrw", "cost", "amount", "amountkrw", "price", "fee", "credits", "credit", "krw"}
+)
+
+
+def _norm_key(key: str) -> str:
+    return key.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def detect_sub_cost_fields(payload: Any, depth: int = 0, path: str = "") -> list[str]:
+    """요청에 숨어 있는 하위 비용 필드(``lineItems``·``items``·``fees``·``subCosts`` 등)를 찾는다."""
+    found: list[str] = []
+    if depth > 16:
+        return found
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            if not isinstance(key, str):
+                continue
+            norm = _norm_key(key)
+            child = f"{path}.{key}" if path else key
+            if norm in SUB_COST_CONTAINER_KEYS:
+                if isinstance(value, (list, tuple, Mapping)):
+                    if len(value) > 0:
+                        found.append(child)
+                elif value is not None and value != "":
+                    found.append(child)
+                continue
+            if depth >= 1 and norm in SUB_COST_AMOUNT_KEYS:
+                if isinstance(value, bool):
+                    found.append(child)
+                elif isinstance(value, (int, float)) and value != 0:
+                    found.append(child)
+                elif isinstance(value, str) and value.strip() not in ("", "0"):
+                    found.append(child)
+            if isinstance(value, (Mapping, list, tuple)):
+                found.extend(detect_sub_cost_fields(value, depth + 1, child))
+    elif isinstance(payload, (list, tuple)):
+        for index, item in enumerate(payload):
+            found.extend(detect_sub_cost_fields(item, depth + 1, f"{path}[{index}]"))
+    return found
 
 
 @dataclass(frozen=True)
@@ -215,12 +267,16 @@ class BaseMockAdapter:
     COOKIE_ACCESS_ENABLED: bool = False
     PAID_CREDITS_ENABLED: bool = False
 
-    def __init__(self, ledger: P.ApprovalLedger | None = None) -> None:
+    def __init__(self, ledger: P.ApprovalLedger | None = None, *, stop_locked: bool = False) -> None:
         spec = C.get_tool(self.TOOL_ID)
         if spec is None:
             raise ValueError(f"등록되지 않은 MOCK 어댑터 도구입니다: {self.TOOL_ID!r}")
         self.spec = spec
         self.ledger = ledger
+        # G-01: True면 호출자가 context.stop=False를 넘겨도 어댑터가 STOP=TRUE를 강제한다
+        # (StudioMvp04Policy.adapter()/adapters() 경유 실행). 기본 레지스트리는 슬롯
+        # 계약 시험용(§4-3 명시적 stop=false 조합 재현)이라 False다.
+        self.stop_locked = bool(stop_locked)
         self._state = spec.initial_state
         self._handoff_seq = 0
         self._simulation_count = 0
@@ -272,13 +328,31 @@ class BaseMockAdapter:
         approval_id: str | None = None,
         handoff_id: str | None = None,
         now: Any = None,
+        operation: str | None = None,
     ) -> dict[str, Any]:
-        """호출자가 넘긴 ``approved`` boolean은 버리고 원장의 유효 승인만 반영한다."""
+        """호출자가 넘긴 ``approved`` boolean은 버리고 원장의 유효 승인만 반영한다.
+
+        * G-01: ``stop_locked`` 어댑터는 ``context.stop`` 을 무시하고 ``True`` 로 고정한다.
+        * G-03: 승인을 쓰려면 ``handoff_id`` 를 반드시 넘겨야 한다(생략 시 미승인).
+        * G-04: ``operation`` 이 있으면 그 작업에 바인딩된/미지정 승인만 반영한다.
+        * G-06: 예산 키는 0원 상한으로 clamp 한 뒤 게이트로 넘긴다(evaluate/gate/transition 포함).
+        """
         merged: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
+        if self.stop_locked:
+            merged["stop"] = True
+        for key in ("budgetLimitKrw", "budget_limit_krw", "budget_limit"):
+            if key in merged:
+                merged[key] = clamp_budget_to_zero(merged[key])
         approved = bool(
             self.ledger is not None
+            and isinstance(handoff_id, str)
+            and handoff_id.strip()
             and self.ledger.effective(
-                approval_id, tool_id=self.tool_id, handoff_id=handoff_id, now=now
+                approval_id,
+                tool_id=self.tool_id,
+                handoff_id=handoff_id,
+                now=now,
+                operation=operation,
             )
         )
         merged["approved"] = approved
@@ -426,11 +500,18 @@ class BaseMockAdapter:
             )
 
         op = normalize_operation(req.operation)
+        sub_cost_fields = detect_sub_cost_fields(
+            request if isinstance(request, Mapping) else None
+        )
         merged: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
         merged["costKrw"] = req.cost_krw
         merged["budgetLimitKrw"] = clamp_budget_to_zero(req.budget_limit_krw)
         gate_context = self._context(
-            merged, approval_id=req.approval_id, handoff_id=req.handoff_id, now=now
+            merged,
+            approval_id=req.approval_id,
+            handoff_id=req.handoff_id,
+            now=now,
+            operation=op,
         )
         gate = P.evaluate_gate(self.tool_id, self._state, gate_context)
 
@@ -490,7 +571,26 @@ class BaseMockAdapter:
                 reason=gate.reason,
             )
 
+        # 3-b) G-05: 하위 비용 내역 필드(lineItems·items·fees·subCosts 등)가 있으면 0원 게이트가 차단한다.
+        if sub_cost_fields:
+            self._blocked_count += 1
+            return self._result(
+                operation=op,
+                code=C.ZERO_COST_BLOCKED,
+                blocked_by=(C.ZERO_COST_BLOCKED,),
+                gate=gate,
+                state=self._state,
+                stop=gate.stop,
+                approved=gate.approved,
+                budget_limit_krw=gate.budget_limit_krw,
+                reason="0원 한도를 넘는 하위 비용 항목이 감지되어 차단합니다: "
+                + ", ".join(sub_cost_fields),
+            )
+
         # 4) 게이트 통과 시에도 합성(가상) 화면 JSON만 돌려준다. 외부 호출·실행 0.
+        #    G-04: 작업 미지정 승인은 최초 성공 사용 작업 1개에 바인딩한다.
+        if self.ledger is not None and req.approval_id is not None:
+            self.ledger.bind_operation(req.approval_id, op)
         self._simulation_count += 1
         output = self._render_output(op, req)
         return self._result(
@@ -741,10 +841,11 @@ ADAPTER_CLASSES: tuple[type[BaseMockAdapter], ...] = (
 class MockAdapterRegistry:
     """4종 MOCK 어댑터 묶음. 모든 어댑터가 같은 승인 원장을 공유한다."""
 
-    def __init__(self, ledger: P.ApprovalLedger | None = None) -> None:
+    def __init__(self, ledger: P.ApprovalLedger | None = None, *, stop_locked: bool = False) -> None:
         self.ledger = ledger if ledger is not None else P.ApprovalLedger()
+        self.stop_locked = bool(stop_locked)
         self._adapters: dict[str, BaseMockAdapter] = {
-            cls.TOOL_ID: cls(ledger=self.ledger) for cls in ADAPTER_CLASSES
+            cls.TOOL_ID: cls(ledger=self.ledger, stop_locked=self.stop_locked) for cls in ADAPTER_CLASSES
         }
 
     def __len__(self) -> int:
@@ -796,8 +897,15 @@ class MockAdapterRegistry:
         }
 
 
-def create_default_registry(ledger: P.ApprovalLedger | None = None) -> MockAdapterRegistry:
-    return MockAdapterRegistry(ledger=ledger)
+def create_default_registry(
+    ledger: P.ApprovalLedger | None = None, *, stop_locked: bool = False
+) -> MockAdapterRegistry:
+    """기본 레지스트리.
+
+    ``stop_locked=False`` 는 슬롯 계약 시험용(``context.stop=false`` 명시 조합 재현)이다.
+    운영 파사드는 ``StudioMvp04Policy.adapter()/adapters()`` (``stop_locked=True``)를 쓴다.
+    """
+    return MockAdapterRegistry(ledger=ledger, stop_locked=stop_locked)
 
 
 __all__ = [
@@ -806,6 +914,8 @@ __all__ = [
     "INVALID_REQUEST",
     "normalize_operation",
     "clamp_budget_to_zero",
+    "SUB_COST_CONTAINER_KEYS",
+    "detect_sub_cost_fields",
     "MockRequest",
     "MockResult",
     "ToolAdapter",

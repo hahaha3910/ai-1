@@ -98,6 +98,25 @@ def _is_valid_amount(value: Any) -> bool:
     )
 
 
+def clamp_budget_to_zero(value: Any) -> Any:
+    """정책 계층의 0원 상한 강제(G-06). 잘못된 값은 그대로 두어 게이트가 INVALID_COST로 막는다."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    ):
+        return min(value, C.ZERO_COST_CEILING_KRW)
+    return value
+
+
+def normalize_operation(operation: Any) -> str:
+    """작업 이름 정규화(대소문자 무시·앞뒤 공백 제거·_/공백 → -)."""
+    if not isinstance(operation, str):
+        return ""
+    return operation.strip().lower().replace("_", "-").replace(" ", "-")
+
+
 def _first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> tuple[bool, Any]:
     for key in keys:
         if key in mapping:
@@ -399,7 +418,11 @@ def _text(value: Any) -> str:
 
 @dataclass
 class ApprovalRecord:
-    """명시 승인 레코드. ``approved_id`` 1건 + ``handoff_id`` 1건 + ``tool_id`` 1개 한정."""
+    """명시 승인 레코드. ``approved_id`` 1건 + ``handoff_id`` 1건 + ``tool_id`` 1개 + 작업 1개 한정.
+
+    ``operation`` 이 비어 있으면 "작업 미지정"으로 등록되고, 첫 모의 실행이 성공할 때
+    그 작업에 자동 바인딩된다(G-04). 등록 시 ``operation`` 을 명시하면 그 작업에만 유효하다.
+    """
 
     approval_id: str
     handoff_id: str
@@ -413,6 +436,7 @@ class ApprovalRecord:
     revoked: bool = False
     revoked_at: str | None = None
     revoked_by: str | None = None
+    operation: str = ""
 
     def as_contract_dict(self) -> dict[str, Any]:
         return {
@@ -428,6 +452,7 @@ class ApprovalRecord:
             "revoked": self.revoked,
             "revokedAt": self.revoked_at,
             "revokedBy": self.revoked_by,
+            "operation": self.operation,
         }
 
     @classmethod
@@ -449,6 +474,9 @@ class ApprovalRecord:
             revoked=data.get("revoked") is True,
             revoked_at=data.get("revokedAt", data.get("revoked_at")),
             revoked_by=data.get("revokedBy", data.get("revoked_by")),
+            operation=normalize_operation(
+                data.get("operation", data.get("operationId", data.get("operation_id", "")))
+            ),
         )
 
 
@@ -482,6 +510,11 @@ class ApprovalLedger:
                 raise PolicyViolation("INVALID_APPROVAL", f"{name}는 비어 있지 않은 문자열이어야 합니다.")
         if rec.approval_id in self._records:
             raise PolicyViolation("DUPLICATE_APPROVAL", f"이미 등록된 승인입니다: {rec.approval_id}")
+        if rec.operation and rec.operation not in tool.mock_operations:
+            raise PolicyViolation(
+                "INVALID_APPROVAL",
+                f"승인 작업이 도구의 모의 작업 목록에 없습니다: {rec.operation!r}",
+            )
         approved_dt = _parse_datetime(rec.approved_at)
         expires_dt = _parse_datetime(rec.expires_at)
         if approved_dt is None or expires_dt is None:
@@ -525,8 +558,9 @@ class ApprovalLedger:
         tool_id: Any = None,
         handoff_id: Any = None,
         now: Any = None,
+        operation: Any = None,
     ) -> bool:
-        """지금 이 도구·인계에 유효한 승인인지 판정한다(fail-closed)."""
+        """지금 이 도구·인계·작업에 유효한 승인인지 판정한다(fail-closed)."""
         if not isinstance(approval_id, str) or not approval_id:
             return False
         rec = self._records.get(approval_id)
@@ -543,11 +577,34 @@ class ApprovalLedger:
                 return False
         if handoff_id is not None and rec.handoff_id != handoff_id:
             return False
+        if operation is not None:
+            op_norm = normalize_operation(operation)
+            if not op_norm:
+                return False
+            if rec.operation and rec.operation != op_norm:
+                return False
         expires_dt = _parse_datetime(rec.expires_at)
         current = _parse_datetime(now) if now is not None else datetime.now(timezone.utc)
         if expires_dt is None or current is None:
             return False
         return current < expires_dt
+
+    def bind_operation(self, approval_id: Any, operation: Any) -> ApprovalRecord | None:
+        """작업 미지정 승인을 최초 사용 작업 1개에 바인딩한다(G-04).
+
+        이미 다른 작업에 바인딩된 승인이면 ``None`` 을 돌려주고 바꾸지 않는다.
+        """
+        if not isinstance(approval_id, str) or approval_id not in self._records:
+            return None
+        op_norm = normalize_operation(operation)
+        if not op_norm:
+            return None
+        rec = self._records[approval_id]
+        if rec.operation:
+            return replace(rec) if rec.operation == op_norm else None
+        updated = replace(rec, operation=op_norm)
+        self._records[approval_id] = updated
+        return replace(updated)
 
     def snapshot(self) -> dict[str, Any]:
         records = [replace(rec).as_contract_dict() for rec in self._records.values()]
@@ -570,11 +627,14 @@ def evaluate_with_approval(
     stop: Any = True,
     cost_krw: Any = 0,
     budget_limit_krw: Any = 0,
+    operation: Any = None,
 ) -> GateResult:
     """원장의 유효 승인으로만 ``approved`` 를 만든 뒤 게이트를 판정한다.
 
     ``stop`` 기본값은 ``True`` 다. 호출자가 넘긴 승인 boolean은 받지 않으며,
     원장에 등록·비철회·비만료된 일치 승인이 있을 때만 승인으로 본다.
+    G-03: 승인을 쓰려면 ``handoff_id`` 를 반드시 넘겨야 한다(생략 시 미승인).
+    G-06: ``budget_limit_krw`` 는 0원 상한으로 clamp 한 뒤 판정한다.
     ``stop=False`` 는 슬롯 예시와 같은 순수 계약 시험 입력 전용이며, 운영
     파사드(``StudioMvp04Policy``)는 항상 ``True`` 로 고정한다.
     """
@@ -582,19 +642,36 @@ def evaluate_with_approval(
     canonical = tool.tool_id if tool else str(tool_id)
     approved = bool(
         ledger is not None
-        and ledger.effective(approval_id, tool_id=canonical, handoff_id=handoff_id, now=now)
+        and isinstance(handoff_id, str)
+        and handoff_id.strip()
+        and ledger.effective(
+            approval_id,
+            tool_id=canonical,
+            handoff_id=handoff_id,
+            now=now,
+            operation=operation,
+        )
     )
     context = {
         "stop": stop,
         "approved": approved,
         "costKrw": cost_krw,
-        "budgetLimitKrw": budget_limit_krw,
+        "budgetLimitKrw": clamp_budget_to_zero(budget_limit_krw),
     }
     return evaluate_gate(tool_id if tool is None else canonical, state, context)
 
 
 class StudioMvp04Policy:
-    """전역 STOP=TRUE 잠금을 절대 해제하지 않는 정책 파사드."""
+    """전역 STOP=TRUE 잠금을 절대 해제하지 않는 정책 파사드.
+
+    G-02: ``STOP_LOCKED`` 는 클래스 상수(``True``)이며 인스턴스 대입을
+    ``__setattr__`` 에서 거부한다. ``stop``/``stop_flag`` 는 읽기 전용이다.
+    ``evaluate``/``transition``/``snapshot`` 은 리터럴 ``True`` 로 잠근다.
+    G-01: ``adapter()``/``adapters()`` 가 돌려주는 어댑터는 호출자의
+    ``context.stop`` 값을 무시하고 항상 ``STOP_ACTIVE`` 로 막는다(운영 파사드
+    경유 실행). 슬롯 계약 시험용 원시 레지스트리(``create_default_registry``)
+    와 구분된다.
+    """
 
     STOP_LOCKED = True
 
@@ -602,9 +679,14 @@ class StudioMvp04Policy:
         self.ledger = ledger if ledger is not None else ApprovalLedger()
         self._initial_registry = create_registry()
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("STOP_LOCKED", "stop", "stop_flag"):
+            raise AttributeError(f"{name}는 읽기 전용입니다(STOP=TRUE 잠금).")
+        object.__setattr__(self, name, value)
+
     @property
     def stop(self) -> bool:
-        return self.STOP_LOCKED
+        return True
 
     @property
     def stop_flag(self) -> str:
@@ -614,6 +696,16 @@ class StudioMvp04Policy:
         snapshot = dict(self._initial_registry)
         snapshot["states"] = dict(self._initial_registry["states"])
         return snapshot
+
+    def adapters(self) -> Any:
+        """STOP 잠금이 강제된 어댑터 레지스트리(운영 파사드 경유 실행)."""
+        from . import mock_adapters as _M
+
+        return _M.create_default_registry(self.ledger, stop_locked=True)
+
+    def adapter(self, tool_id: Any) -> Any:
+        """STOP 잠금이 강제된 단일 어댑터. ``context.stop=False`` 를 무시한다."""
+        return self.adapters().get(tool_id)
 
     def approve(self, record: Any) -> ApprovalRecord:
         return self.ledger.register(record)
@@ -631,6 +723,7 @@ class StudioMvp04Policy:
         approval_id: Any = None,
         handoff_id: Any = None,
         now: Any = None,
+        operation: Any = None,
     ) -> GateResult:
         return evaluate_with_approval(
             tool_id,
@@ -639,9 +732,10 @@ class StudioMvp04Policy:
             approval_id=approval_id,
             handoff_id=handoff_id,
             now=now,
-            stop=self.STOP_LOCKED,
+            stop=True,
             cost_krw=cost_krw,
             budget_limit_krw=budget_limit_krw,
+            operation=operation,
         )
 
     def transition(
@@ -659,13 +753,15 @@ class StudioMvp04Policy:
         tool = C.get_tool(tool_id)
         canonical = tool.tool_id if tool else str(tool_id)
         approved = bool(
-            self.ledger.effective(approval_id, tool_id=canonical, handoff_id=handoff_id, now=now)
+            isinstance(handoff_id, str)
+            and handoff_id.strip()
+            and self.ledger.effective(approval_id, tool_id=canonical, handoff_id=handoff_id, now=now)
         )
         context = {
-            "stop": self.STOP_LOCKED,
+            "stop": True,
             "approved": approved,
             "costKrw": cost_krw,
-            "budgetLimitKrw": budget_limit_krw,
+            "budgetLimitKrw": clamp_budget_to_zero(budget_limit_krw),
         }
         return transition_state(tool_id if tool is None else canonical, from_state, to_state, context)
 
@@ -673,7 +769,7 @@ class StudioMvp04Policy:
         return {
             "schema": C.ADAPTER_SCHEMA,
             "contractSchema": C.CONTRACT_SCHEMA,
-            "stop": self.STOP_LOCKED,
+            "stop": True,
             "stopFlag": C.STOP_FLAG,
             "budgetLimitKrw": 0,
             "costLimitKrw": 0,
@@ -701,6 +797,8 @@ __all__ = [
     "PolicyViolation",
     "NormalizedContext",
     "normalize_context",
+    "clamp_budget_to_zero",
+    "normalize_operation",
     "GateResult",
     "evaluate_gate",
     "TransitionResult",

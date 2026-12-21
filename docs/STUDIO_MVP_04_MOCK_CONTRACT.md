@@ -2,6 +2,7 @@
 
 - 문서 ID: `STUDIO-MVP-04-MOCK-CONTRACT`
 - 계약 스키마: `studio-mvp-01-mock-adapter/1` (슬롯 `studio_integrations.js` 호환), 모듈 계약 `studio-mvp-04-mock/1`, 버전 `1.0.0`
+- P3 보강(0.7.12): `PKL3-RP-060` 교차검증 지적 `G-01`~`G-10` 보완 패치 반영(§14)
 - 과제: `GPT-LAB-1220-STUDIO-MVP-04` 선행 구현 (`vooy-1` 담당 `OPEN` 지속 → `pickle-1` 격리 브랜치 선행 구현)
 - 브랜치: `feat/studio-mvp-04-mock-1221` (`origin/main@0bddb7a` 분기, `main`·`feat/studio-mvp-01-ext-1220@4e3874e`·`feat/d-collector-prep-1221@7136664` 무수정)
 - 상태: `DRAFT (SYNTHETIC)` · `operational=false` · `syntheticOnly=true`
@@ -104,6 +105,12 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 `stop === false`(별도 명시), `approved === true`(원장의 유효 승인), `0 <= costKrw <= budgetLimitKrw`.
 통과해도 **화면 표시용 모의 결과만** 허용되며 실제 호출·설치·외부 전송·과금은 어떤 조합에서도 허용되지 않는다.
 
+- 순수 `evaluate_gate`·`transition_state`는 슬롯(`studio_integrations.js`)과 1:1 정합을 위해 이 규칙을 그대로 쓴다
+  (게이트 1,232케이스·전이 1,728케이스 완전 일치).
+- 반면 **정책 계층 강제 경로**(`evaluate_with_approval`·어댑터 `evaluate`/`gate`/`transition`/`simulate`·`StudioMvp04Policy`)는
+  `budgetLimitKrw`를 0원 상한으로 clamp하고(G-06), 승인 사용 시 `handoffId`와 작업 바인딩을 강제하며(G-03·G-04),
+  `StudioMvp04Policy.adapter()`/`adapters()` 경유 실행은 `context.stop=false`를 무시하고 STOP=TRUE로 잠근다(G-01).
+
 ---
 
 ## 5. 4종 도구 공식 지원표 (2026-12-21 03:22~03:24 KST 확인 기준)
@@ -128,33 +135,51 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 ### 6-1. STOP=TRUE 기본 잠금
 
 - `stop` 기본값은 항상 `true`. 생략·비boolean·잘못된 컨텍스트는 모두 STOP.
-- `StudioMvp04Policy.STOP_LOCKED = True` 이며 STOP을 해제하는 메서드(`unlock`, `clear_stop`,
-  `release_stop`, `set_stop` 등)는 제공하지 않는다.
+- `StudioMvp04Policy.STOP_LOCKED = True` 는 클래스 상수이며, 인스턴스 대입(`p.STOP_LOCKED = False`)은
+  `__setattr__` 가 `AttributeError` 로 거부한다(G-02). `stop`·`stop_flag` 는 읽기 전용 property다.
+- `StudioMvp04Policy.evaluate`·`transition`·`snapshot` 은 리터럴 `True` 로 잠그므로 클래스 속성을
+  강제로 바꿔도 STOP이 풀리지 않는다. STOP을 해제하는 메서드(`unlock`, `clear_stop`, `release_stop`, `set_stop` 등)는 없다.
 - `StudioMvp04Policy.evaluate`·`transition`은 항상 `STOP_ACTIVE`를 포함해 차단한다.
 - 순수 함수 `evaluate_gate`·`evaluate_with_approval`의 `stop=False` 입력은 슬롯 예시와 같은
   **계약 시험 전용**이며 운영 파사드에 연결되지 않는다.
+- **실행 계층 잠금(G-01)**: 운영 파사드는 `policy.adapter(tool_id)` · `policy.adapters()` 로 어댑터를 얻는다.
+  이 어댑터들은 `stop_locked=True` 로, 호출자가 `context={"stop": False}` 를 넘겨도 `stop=True` 로 고정해
+  `simulate`/`transition`/`evaluate`/`gate` 모두 `STOP_ACTIVE` 로 막는다. `create_default_registry(ledger)` 의
+  기본값(`stop_locked=False`)은 슬롯 §4-3의 명시적 `stop=false` 조합을 재현하는 **계약 시험 하네스 전용**이다.
 
 ### 6-2. 예산 확인 — 0원 기본 차단
 
 - 통화 KRW, 기본 `budgetLimitKrw=0`, `costLimitKrw=0`, `costKrw=0`.
 - `costKrw`가 유한한 0 이상 숫자가 아니면 `INVALID_COST`, `costKrw > budgetLimitKrw`이면 `ZERO_COST_BLOCKED`.
-- **정책 계층 강제**: `mock_adapters.clamp_budget_to_zero`가 유효한 요청 예산을 `ZERO_COST_CEILING_KRW = 0`으로
-  고정한다. 요청이 `costKrw=500, budgetLimitKrw=1000`을 보내도 어댑터 게이트에서는 `ZERO_COST_BLOCKED`다.
-  (순수 `evaluate_gate`는 슬롯 규칙 그대로 `costKrw <= budgetLimitKrw`를 판정한다.)
+- **정책 계층 강제(G-06)**: `policy.clamp_budget_to_zero`(구 `mock_adapters.clamp_budget_to_zero`)가 유효한 요청 예산을
+  `ZERO_COST_CEILING_KRW = 0`으로 고정한다. `simulate` 뿐 아니라 `evaluate_with_approval`·어댑터 `evaluate`/`gate`/
+  `transition`·`StudioMvp04Policy.evaluate`/`transition` 모두 같은 clamp를 적용해 `costKrw=500, budgetLimitKrw=1000`
+  요청을 `ZERO_COST_BLOCKED`로 차단한다. (순수 `evaluate_gate`/`transition_state`는 슬롯 규칙 그대로 `costKrw <= budgetLimitKrw`를 판정한다.)
+- **하위 비용 내역(g-05)**: `simulate` 요청(매핑)에 계약에 없는 비용 내역 필드(`lineItems`, `items`, `fees`, `subCosts`,
+  `costItems`, `charges`, `expenses`, `breakdown` 등)이 비어 있지 않으면, 최상위 `costKrw=0`이어도
+  `ZERO_COST_BLOCKED`로 차단한다. 빈 목록(`lineItems: []`)은 차단하지 않는다.
 - 무료 체험·프로모·무료 플랜도 자격·약관 확인 전에는 0원 보장이 아니므로 `ZERO_COST_BLOCKED`로 둔다.
 
 ### 6-3. 명시 승인 (`ApprovalRecord`, `ApprovalLedger`)
 
 - 승인은 `approved === true`이면서 원장에 등록된 레코드만 인정한다. 침묵·무응답·이전 승인·다른 도구/인계 승인은 승인이 아니다.
 - 승인 범위: `approvalId` 1건 + `handoffId` 1건 + `toolId` 1개 + 명시된 작업 1개.
+  - `ApprovalRecord.operation` 이 비어 있으면 "작업 미지정"으로 등록되고, **최초 성공한 모의 실행 작업 1개에 자동 바인딩**된다
+    (`ledger.bind_operation`, G-04). 이후 같은 승인으로 다른 작업을 요청하면 `APPROVAL_REQUIRED`로 차단되고,
+    같은 작업 반복은 허용된다.
+  - 등록 시 `operation`(작업 id)을 명시할 수 있으며, 도구의 모의 작업 목록에 없는 작업(`connect`·`generate-paid` 등)이면
+    `INVALID_APPROVAL`로 거부한다.
+  - 어댑터 `simulate`·`evaluate_with_approval`·`StudioMvp04Policy` 는 승인을 쓸 때 **`handoffId`를 반드시 요청에 넘겨야 한다**(G-03).
+    `handoffId` 생략·빈 문자열·불일치는 미승인으로 처리한다. (원장 단독 `ledger.effective(id, tool_id=...)` 의 `handoff_id=None`
+    생략은 하위 호환으로 유지.)
 - 등록 시 검증(실패 시 `PolicyViolation` 코드):
   - `approved !== true` 또는 철회됨 → `APPROVAL_NOT_GRANTED`
   - `maxCostKrw != 0` 또는 boolean → `NONZERO_COST_APPROVAL`
   - 미등록 도구 → `UNKNOWN_TOOL`
-  - 필수 문자열 누락·ISO-8601 오류·`expiresAt <= approvedAt` → `INVALID_APPROVAL`
+  - 필수 문자열 누락·ISO-8601 오류·`expiresAt <= approvedAt`·모의 작업 목록 밖 `operation` → `INVALID_APPROVAL`
   - 중복 `approvalId` → `DUPLICATE_APPROVAL`
-- `effective(approval_id, tool_id=..., handoff_id=..., now=...)`는 비철회·`approved=true`·`maxCostKrw=0`·
-  도구/인계 일치·현재 시각 `< expiresAt`을 모두 만족할 때만 `True`다. 만료 경계(`now == expiresAt`)는 차단한다.
+- `effective(approval_id, tool_id=..., handoff_id=..., now=..., operation=...)`는 비철회·`approved=true`·`maxCostKrw=0`·
+  도구/인계 일치(·작업 바인딩 일치)·현재 시각 `< expiresAt`을 모두 만족할 때만 `True`다. 만료 경계(`now == expiresAt`)는 차단한다.
 - 어댑터·`evaluate_with_approval`은 호출자가 넘긴 `approved=True` boolean을 버리고 원장의 유효 승인만 반영한다.
 
 ### 6-4. 철회
@@ -184,11 +209,16 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 - `costKrw` 항상 0, `externalCalls` 항상 0, `approvalRequired` 항상 `true`, `stopFlag` 항상 `"STOP=TRUE"`
 - `inputs`·`expectedOutputs`·`manualSteps`는 비어 있지 않은 문자열 목록(`manualSteps` 최소 1개)
 - `toolId`는 4종 중 하나
-- 민감값 감지 시 `FORBIDDEN_CONTENT`: 이메일 모양, 전화번호 모양, 주민번호 모양, 카드번호 모양,
-  API 키 모양 토큰, 32자 이상 연속 영숫자 토큰, `password=`/`token=` 같은 비밀값 표기,
-  `비밀번호`·`인증번호`·`쿠키`·`세션 토큰`·`API 키`·`액세스 키`·`결제 카드`·`카드 번호` 단어
-- 사람에게 설치·로그인·결제·구매·다운로드·캡처·조작·입력을 지시하는 명령형 문구는 `INVALID_HANDOFF`
-  ("설치·로그인 없이 …" 같은 부정형 문구는 허용)
+- 민감값 감지 시 `FORBIDDEN_CONTENT`: 이메일 모양, 전화번호 모양(국내 `0` 시작 형식 + 국제 `+82`/`+82-10…` 형식),
+  주민번호 모양, 카드번호 모양, API 키 모양 토큰, 32자 이상 연속 영숫자 토큰(한글에 바로 붙은 토큰 포함 — ASCII 영숫자 경계),
+  `password=`/`token=` 같은 비밀값 표기, `비밀번호`·`인증번호`·`쿠키`·`세션 토큰`·`API 키`·`액세스 키`·`결제 카드`·`카드 번호` 단어
+  - G-07: 스캔 시 전각 ASCII·유니코드 대시(U+2010~U+2015)·NBSP/전각 공백·제로폭을 ASCII로 정규화한 사본을 함께 검사한다.
+  - 참고(N-01): 40자 hex(git SHA 모양)도 32자 이상 토큰 규칙에 계속 걸린다(과차단 유지). 예외를 두면 40자 hex 모양 토큰
+    (`a1b2` 반복 등)이 우회 경로가 되므로 의도적으로 두지 않는다.
+- 사람에게 설치·로그인·결제·구매·다운로드·캡처·조작·입력·실행·클릭·연결·진행·접속을 지시하는 명령형 문구는 `INVALID_HANDOFF`
+  ("설치·로그인 없이 …" 같은 부정형 문구는 허용). G-08: `해 주세요`/`해주세요`/`해야 합니다`/`필요합니다`/`하세요`/`하십시오`/
+  `하시오`/`하시기 바랍니다`/`합니다` 등을 같은 어근 + 명령형 종결 조합으로 검사한다.
+- 계약 13필드 밖의 여분 필드는 거부하고(`허용되지 않은 필드입니다: <key>`), 중첩 깊이 32 초과는 fail-closed로 거부한다(G-10).
 - 미등록 도구는 `INVALID_TOOL`
 
 예시 페이로드:
@@ -225,7 +255,9 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 - `BaseMockAdapter` + `HiggsfieldMockAdapter`, `CapCutMockAdapter`, `SkydiveMockAdapter`, `FfmpegMockAdapter`.
   클래스 불변식: `NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False`, `INSTALL_CODE_ENABLED=False`,
   `COOKIE_ACCESS_ENABLED=False`, `PAID_CREDITS_ENABLED=False`.
-- `MockAdapterRegistry` / `create_default_registry(ledger=None)`: 4종 어댑터가 같은 `ApprovalLedger`를 공유한다.
+- `MockAdapterRegistry` / `create_default_registry(ledger=None, *, stop_locked=False)`: 4종 어댑터가 같은 `ApprovalLedger`를 공유한다.
+  `stop_locked=True` 어댑터는 호출자가 `context.stop=false`를 넘겨도 STOP=TRUE를 강제한다(`StudioMvp04Policy.adapter()/adapters()`가 사용).
+  기본값 `stop_locked=False` 는 슬롯 §4-3 계약 시험 하네스 전용이다(G-01).
 - `simulate(request, context=None, now=None)` 처리 순서:
   1. 요청 형식 검증 실패 → `INVALID_REQUEST`
   2. 금지 작업(`connect`, `install`, `login`, `auth`, `purchase`, `pay`, `execute-local`, `run-binary`,
@@ -233,9 +265,11 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
      도구별 금지 작업) → `FORBIDDEN_OPERATION`
   3. 도구별 허용 모의 작업이 아니면 → `UNSUPPORTED_OPERATION`
   4. 게이트 판정 실패 → 게이트 `code`/`blockedBy` 그대로 차단(기본 `STOP_ACTIVE`)
+  4-b. 하위 비용 내역 필드가 비어 있지 않으면 → `ZERO_COST_BLOCKED`(G-05)
   5. 통과 시 → `SIMULATED_OK`, 합성(가상) 화면 JSON만 반환. `executed=false`, `externalCalls=0`,
      `networkCalls=0`, `localExecCalls=0`, `costKrw=0`, `installCode=false`, `paidCreditsUsed=false`,
-     `realPcControl=false`, `label='DRAFT (SYNTHETIC)'`, `syntheticOnly=true`, `operational=false`
+     `realPcControl=false`, `label='DRAFT (SYNTHETIC)'`, `syntheticOnly=true`, `operational=false`.
+     이때 승인이 작업 미지정이면 해당 작업에 바인딩된다(G-04).
 - 도구별 모의 작업(허용):
   - Higgsfield: `storyboard`, `shot-list`, `mock-generation-plan` (금지: `generate-paid`, `use-credits`)
   - CapCut: `edit-plan`, `caption-plan`, `rough-cut-plan` (금지: `export-video`, `use-credits`)
@@ -250,9 +284,9 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 
 | 파일 | 주요 공개 객체 |
 |---|---|
-| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types`, `SLOT_CONTRACT_VERSION`, `SUPPORT_MATRIX`, `STATE_LABELS`, `MANUAL_FALLBACKS`, `TOOL_CORE_FIELDS`, `tool_core_rows` |
-| `lab/studio_mvp04/policy.py` | `normalize_context`, `evaluate_gate`, `transition_state`, `create_registry`, `ApprovalRecord`, `ApprovalLedger`, `evaluate_with_approval`, `StudioMvp04Policy`, `PolicyViolation` |
-| `lab/studio_mvp04/mock_adapters.py` | `ToolAdapter`, `MockRequest`, `MockResult`, `BaseMockAdapter`, 4종 MOCK 어댑터, `MockAdapterRegistry`, `create_default_registry` |
+| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types`, `normalize_scan_text`, `SLOT_CONTRACT_VERSION`, `SUPPORT_MATRIX`, `STATE_LABELS`, `MANUAL_FALLBACKS`, `TOOL_CORE_FIELDS`, `tool_core_rows` |
+| `lab/studio_mvp04/policy.py` | `normalize_context`, `evaluate_gate`, `transition_state`, `create_registry`, `clamp_budget_to_zero`, `normalize_operation`, `ApprovalRecord`, `ApprovalLedger`, `evaluate_with_approval`, `StudioMvp04Policy`, `PolicyViolation` |
+| `lab/studio_mvp04/mock_adapters.py` | `ToolAdapter`, `MockRequest`, `MockResult`, `BaseMockAdapter`, 4종 MOCK 어댑터, `MockAdapterRegistry`, `create_default_registry`, `detect_sub_cost_fields` |
 | `lab/studio_mvp04/slot_sync.py` | `BUILTIN_SLOT_SNAPSHOT`, `builtin_slot_snapshot`, `extract_js_literal`, `parse_slot_js_literals`, `read_js_text`, `verify_slot_contract`, `verify_slot_contract_from_file`, `summarize_report`, `render_report_text`, `SlotSyncError` |
 | `lab/studio_mvp04/cli.py` | `main`, `build_parser`, `build_matrix_report`, `render_matrix_text`, `run_simulate`, `run_handoff`, `verify_contract`, `run_slot_sync`, `CliUsageError`, `NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False` |
 | `tests/test_studio_mvp04_mock.py` | 계약·컨텍스트·게이트·전이·승인/철회·어댑터·수동 인계·소스 안전 스캔 단위 테스트 |
@@ -262,17 +296,21 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 
 ## 10. 검증 실측
 
-- 신규 테스트: `python3 -m unittest tests.test_studio_mvp04_mock -v` → **153/153 OK**
+- 신규 테스트: `python3 -m unittest tests.test_studio_mvp04_mock -v` → **167/167 OK** (기존 153 + P3 보강 14)
 - CLI·슬롯 대조 테스트: `python3 -m unittest tests.test_studio_mvp04_cli -v` → **78/78 OK**
-- 전체 테스트: `python3 -m unittest discover -s tests` → **876/876 OK** (기존 645 + mock 153 + cli 78)
+- 전체 테스트: `python3 -m unittest discover -s tests` → **890/890 OK** (876 + P3 보강 14)
 - 비밀 스캔: `python3 -m unittest tests.test_security -v` → **2/2 OK**
-- 소스 안전 스캔(테스트 내): 패키지 5개 모듈의 import는 허용 표준 라이브러리뿐이며
+- 소스 안전 스캔(테스트 내): 패키지 6개 모듈의 import는 허용 표준 라이브러리뿐이며
   (`argparse`·`json`은 CLI 용도로만 허용, `socket`·`urllib`·`subprocess`·`os`·`sys`·`ctypes`·`shutil`
   및 동적 실행 금지 목록 무변경) 네트워크·프로세스·동적 실행 호출 0건, 비밀값 모양 0건을 AST·정규식으로 확인.
 - 슬롯 호환: `work/studio-mvp-04-prep/mock_adapter_contract.json` 예시 15건과 같은 판정 결과를
   단위 테스트(`GatePolicyTests`, `TransitionTests`)로 재현. `slot_sync` 내장 스냅샷 **23/23 OK**,
   `origin/feat/studio-mvp-01-ext-1220`의 `studio_integrations.js` 정적 대조 **30/30 OK**,
   `cli.py --verify-contract` **27/27 OK**.
+- 독립 프로브(`PKL3-RP-060` `probe_mvp04_708b51f.py`, 원본 무수정): 보완 전(769b2dc) **85 PASS · 2 FAIL · 11 GAP** →
+  보완 후 **94 PASS · 2 FAIL · 2 GAP**. GAP 9건 해소(`G-02`~`G-10`), 잔여 GAP 2건은 `S-16`/`S-17`(`G-01`/`G-01b`)로
+  슬롯 계약 시험 하네스의 명시적 `stop=false` 조합 재현과 충돌해 의도적으로 원시 레지스트리에 두고,
+  운영 파사드(`StudioMvp04Policy.adapter()/adapters()`)에 실행 계층 잠금을 추가했다(§14).
 
 ---
 
@@ -344,3 +382,27 @@ transitions, supportRows, checkCount, passedCount, failedCount}`. 불일치·파
 - 실측: 로컬 `origin/feat/studio-mvp-01-ext-1220`의 `studio_integrations.js`(780줄) 정적 대조 →
   **30/30 OK** (`mode=js-static-compare`, `jsCompared=true`), 내장 스냅샷만 **23/23 OK**.
 - 경계: `STOP=TRUE` · 0원 · 외부 호출 0 · 읽기 전용(아무것도 바꾸지 않음).
+
+---
+
+## 14. PKL3-RP-060 P3 보강 (`G-01`~`G-10`, 0.7.12)
+
+`feat/studio-mvp-04-mock-1221@708b51f` 교차검증(피클 3 `PKL3-RP-060`)의 비차단 P3 지적 10건(프로브 GAP 11항목)에 대한 보완 패치다. 계약 스키마·슬롯 문자열·상태 라벨·`manualFallback`·핵심 6필드·게이트/전이 순수 함수는 무변경이다.
+
+| ID | 프로브 | 보완 내용 | 구현 위치 |
+| --- | --- | --- | --- |
+| `G-01`/`G-01b` | S-16/S-17 | 운영 파사드 `StudioMvp04Policy.adapter()/adapters()` 가 `stop_locked=True` 어댑터를 돌려주어 호출자 `context={"stop": False}`를 무시하고 `STOP_ACTIVE`로 막는다. 원시 `create_default_registry(ledger)`(기본 `stop_locked=False`)는 슬롯 §4-3의 명시적 `stop=false` 조합을 재현하는 계약 시험 하네스 전용이다(문서·타입 구분). | `mock_adapters.py`, `policy.py` |
+| `G-02` | S-18 | `StudioMvp04Policy.STOP_LOCKED` 인스턴스 대입을 `__setattr__` 가 `AttributeError` 로 거부, `stop`·`stop_flag` 읽기 전용 property, `evaluate`·`transition`·`snapshot` 은 리터럴 `True` 로 잠금. | `policy.py` |
+| `G-03` | A-15 | 승인을 쓰는 `simulate`·`evaluate_with_approval`·`StudioMvp04Policy` 는 `handoffId` 필수(생략·빈값·불일치는 미승인 → `APPROVAL_REQUIRED`). 원장 단독 `effective(id, tool_id=...)` 의 `handoff_id=None` 생략은 하위 호환 유지. | `policy.py`, `mock_adapters.py` |
+| `G-04` | A-16 | `ApprovalRecord.operation` 추가. 등록 시 명시 가능(모의 작업 목록 밖은 `INVALID_APPROVAL`), 미지정 승인은 최초 성공 모의 실행 작업 1개에 자동 바인딩(`ledger.bind_operation`)되고 다른 작업 재사용은 `APPROVAL_REQUIRED`로 차단. 같은 작업 반복은 허용. | `policy.py`, `mock_adapters.py` |
+| `G-05` | Z-11 | `simulate` 요청 매핑에서 하위 비용 내역 필드(`lineItems`·`items`·`fees`·`subCosts`·`costItems`·`charges`·`expenses`·`breakdown` 등)와 중첩 비용 값을 탐지(`detect_sub_cost_fields`)해 비어 있으면 `ZERO_COST_BLOCKED`로 차단. 빈 목록은 허용. | `mock_adapters.py` |
+| `G-06` | Z-12 | `policy.clamp_budget_to_zero` 를 `evaluate_with_approval`·어댑터 `evaluate`/`gate`/`transition`·`StudioMvp04Policy.evaluate`/`transition` 에도 적용해 0원 상한을 강제. 순수 `evaluate_gate`/`transition_state` 는 슬롯 정합 그대로 유지. | `policy.py`, `mock_adapters.py` |
+| `G-07` | H-13 | 민감값 스캔 시 전각 ASCII·유니코드 대시(U+2010~U+2015)·NBSP/전각 공백·제로폭을 ASCII로 정규화(`normalize_scan_text`)한 사본을 함께 검사하고, 국제 `+82` 형식 전화번호 정규식을 추가. | `contracts.py` |
+| `G-08` | H-14 | `FORBIDDEN_INSTRUCTION_PATTERN` 을 `해 주세요`/`해주세요`/`해야 합니다`/`필요합니다`/`하세요`/`하십시오`/`하시오`/`하시기 바랍니다`/`합니다` 등 어근+명령형 종결 조합으로 확장(부정형 `설치·로그인 없이 …` 는 계속 허용). | `contracts.py` |
+| `G-09` | H-15 | `long_token` 경계를 ASCII 영숫자 전용(`(?<![A-Za-z0-9])…(?![A-Za-z0-9])`)으로 바꿔 한글에 붙은 32자+ 토큰을 탐지. | `contracts.py` |
+| `G-10` | H-16 | `validate_manual_handoff` 가 13필드 밖 여분 필드를 거부하고 중첩 깊이 32 초과를 fail-closed로 거부. | `contracts.py` |
+
+- 참고 `N-01`(40자 hex git SHA 과차단): 예외를 두면 40자 hex 모양 토큰(`a1b2` 반복 10번 등)이 우회 경로가 되어 H-15가 다시 뚫리므로 예외를 두지 않는다(과차단 유지). `N-02`(Python이 JS보다 넓게 수용하는 정규화 입도)는 기존과 동일하다.
+- 독립 프로브 재실측(원본 무수정): 98항목 **85 PASS · 2 FAIL · 11 GAP** → **94 PASS · 2 FAIL · 2 GAP**. 잔여 2 GAP 은 `S-16`/`S-17`(`G-01`/`G-01b`)이며, 프로브의 `F-08`/`F-09`/`A-13`/`A-14`/`Z-06`/`Z-09` 가 같은 입력에 대해 `SIMULATED_OK` 를 요구하므로 원시 레지스트리 잠금 해제는 슬롯 계약과 양립할 수 없어, 파사드 경유 잠금(`stop_locked=True`)으로 해소했다. FAIL 2건(`E-01`·`E-02`)은 708b51f 기준으로 작성된 프로브가 769b2dc의 `cli.py`(`argparse`·`json`)·`slot_sync.py`(`open` 파일 읽기)를 보수 목록 밖으로 판정하는 사전 존재 편차(보완 전후 동일)다.
+- 프로브 실행 환경: 프로브 `ready()` 가 실제 시계로 `expires=2026-12-21T13:00:00+09:00` 을 검사해 13:00 KST 이후 실행 시 A-14 준비 단계에서 중단되므로, 프로브 원본은 두고 `PYTHONPATH` 의 `sitecustomize.py` 로 `datetime.now()` 만 2026-12-21 12:55 KST(03:55 UTC)에 고정해 보완 전후를 같은 조건으로 비교했다.
+
