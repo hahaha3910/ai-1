@@ -1552,7 +1552,18 @@ class ManualHandoffTests(unittest.TestCase):
 
 
 class SafetySourceScanTests(unittest.TestCase):
-    ALLOWED_IMPORT_ROOTS = {"__future__", "dataclasses", "datetime", "math", "re", "types", "typing"}
+    # CLI(cli.py) 추가로 허용한 무해 표준 라이브러리: argparse·json (네트워크·프로세스·OS 아님).
+    ALLOWED_IMPORT_ROOTS = {
+        "__future__",
+        "argparse",
+        "dataclasses",
+        "datetime",
+        "json",
+        "math",
+        "re",
+        "types",
+        "typing",
+    }
     FORBIDDEN_MODULE_ROOTS = {
         "socket",
         "ssl",

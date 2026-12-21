@@ -250,22 +250,29 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 
 | 파일 | 주요 공개 객체 |
 |---|---|
-| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types` |
+| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types`, `SLOT_CONTRACT_VERSION`, `SUPPORT_MATRIX`, `STATE_LABELS`, `MANUAL_FALLBACKS`, `TOOL_CORE_FIELDS`, `tool_core_rows` |
 | `lab/studio_mvp04/policy.py` | `normalize_context`, `evaluate_gate`, `transition_state`, `create_registry`, `ApprovalRecord`, `ApprovalLedger`, `evaluate_with_approval`, `StudioMvp04Policy`, `PolicyViolation` |
 | `lab/studio_mvp04/mock_adapters.py` | `ToolAdapter`, `MockRequest`, `MockResult`, `BaseMockAdapter`, 4종 MOCK 어댑터, `MockAdapterRegistry`, `create_default_registry` |
+| `lab/studio_mvp04/slot_sync.py` | `BUILTIN_SLOT_SNAPSHOT`, `builtin_slot_snapshot`, `extract_js_literal`, `parse_slot_js_literals`, `read_js_text`, `verify_slot_contract`, `verify_slot_contract_from_file`, `summarize_report`, `render_report_text`, `SlotSyncError` |
+| `lab/studio_mvp04/cli.py` | `main`, `build_parser`, `build_matrix_report`, `render_matrix_text`, `run_simulate`, `run_handoff`, `verify_contract`, `run_slot_sync`, `CliUsageError`, `NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False` |
 | `tests/test_studio_mvp04_mock.py` | 계약·컨텍스트·게이트·전이·승인/철회·어댑터·수동 인계·소스 안전 스캔 단위 테스트 |
+| `tests/test_studio_mvp04_cli.py` | CLI 서브커맨드·fail-closed·`STOP=TRUE` 잠금·수동 인계·`slot_sync` 단위 테스트 |
 
 ---
 
 ## 10. 검증 실측
 
 - 신규 테스트: `python3 -m unittest tests.test_studio_mvp04_mock -v` → **153/153 OK**
-- 전체 테스트: `python3 -m unittest discover -s tests` → **798/798 OK** (기존 645 + 신규 153)
+- CLI·슬롯 대조 테스트: `python3 -m unittest tests.test_studio_mvp04_cli -v` → **78/78 OK**
+- 전체 테스트: `python3 -m unittest discover -s tests` → **876/876 OK** (기존 645 + mock 153 + cli 78)
 - 비밀 스캔: `python3 -m unittest tests.test_security -v` → **2/2 OK**
-- 소스 안전 스캔(테스트 내): 패키지 3개 모듈의 import는 허용 표준 라이브러리뿐이며
-  네트워크·프로세스·동적 실행 호출 0건, 비밀값 모양 0건을 AST·정규식으로 확인.
+- 소스 안전 스캔(테스트 내): 패키지 5개 모듈의 import는 허용 표준 라이브러리뿐이며
+  (`argparse`·`json`은 CLI 용도로만 허용, `socket`·`urllib`·`subprocess`·`os`·`sys`·`ctypes`·`shutil`
+  및 동적 실행 금지 목록 무변경) 네트워크·프로세스·동적 실행 호출 0건, 비밀값 모양 0건을 AST·정규식으로 확인.
 - 슬롯 호환: `work/studio-mvp-04-prep/mock_adapter_contract.json` 예시 15건과 같은 판정 결과를
-  단위 테스트(`GatePolicyTests`, `TransitionTests`)로 재현.
+  단위 테스트(`GatePolicyTests`, `TransitionTests`)로 재현. `slot_sync` 내장 스냅샷 **23/23 OK**,
+  `origin/feat/studio-mvp-01-ext-1220`의 `studio_integrations.js` 정적 대조 **30/30 OK**,
+  `cli.py --verify-contract` **27/27 OK**.
 
 ---
 
@@ -278,3 +285,62 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 - 실제 연결·로그인·설치·결제·실PC 조작·외부 전송·로컬 변환 실행은 하지 않았다.
 - `TASK 205`(`GPT-LAB-1220-STUDIO-MVP-04`, 담당 `vooy-1`)의 상태·원본 기록은 수정하지 않았다.
   이 구현은 격리 브랜치의 선행 구현이며 `main` 병합·운영 반영은 별도 승인 사안이다.
+
+---
+
+## 12. 오프라인 진단·모의 실행 CLI (`lab/studio_mvp04/cli.py`)
+
+`python3 -m lab.studio_mvp04.cli <명령>` — 외부 호출 0 · `STOP=TRUE` 고정 · 0원.
+`NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False` 불변. CLI 플래그로 STOP·승인·비용을
+바꾸는 옵션은 없다(모든 판정은 `STOP=TRUE`·미승인·`costKrw=0`·`budgetLimitKrw=0` 컨텍스트로만 실행).
+
+| 명령 | 하는 일 |
+|---|---|
+| `--matrix [--format json\|text]` | 4종 도구 공식 지원표·`supportMatrix`·5종 상태 요약·`invariants` 출력 |
+| `--simulate --tool <id> --op <op> [--purpose ...] [--requested-by ...]` | `STOP=TRUE` 모의 실행 평가. 항상 `allowed=false`, `stop=true`, `stopActive=true`, `costKrw=0`, `externalCalls=0`. 금지 작업은 `FORBIDDEN_OPERATION`, 도구별 모의 작업 밖은 `UNSUPPORTED_OPERATION`, 빈 작업은 `INVALID_REQUEST`를 반환 |
+| `--handoff --tool <id> --op <op> [--purpose ...] [--handoff-id ...] [--approval-id ...] [--requested-by ...]` | 필수 13필드 `ManualHandoff` 초안 생성 → `validate_manual_handoff` 통과 검증(`validation.ok=true`, `missingFields=[]`). 금지 작업은 `FORBIDDEN_OPERATION`, 민감값·금지 문구는 `FORBIDDEN_CONTENT`로 차단 |
+| `--verify-contract` | 스키마·5종 상태·전이 표·도구 4종·불변식·수동 인계 13필드·`StudioMvp04Policy` STOP 잠금(해제 메서드 없음)·게이트 기본 차단·레지스트리·어댑터 기본/금지 차단·`slot_sync` 내장 스냅샷 정합 자체 점검 |
+| `--slot-sync [--js <경로>] [--format json\|text]` | `slot_sync.verify_slot_contract_from_file` 실행(JS 파일 없으면 내장 스냅샷 검증만) |
+
+- 출력: 기본 JSON(UTF-8, `ensure_ascii=False`). `--format text`는 `--matrix`·`--slot-sync`에서 사람이 읽는 요약.
+- 오류: 잘못된 옵션·명령 중복/누락·알 수 없는 도구·필수 옵션 누락·민감한 인계 문구는
+traceback 없이 `{"ok": false, "code": ..., "stop": true, "stopFlag": "STOP=TRUE", "costKrw": 0, "externalCalls": 0}` JSON.
+- 종료 코드: `0` 정상 평가(차단 판정 포함 — `--simulate`의 `ok=true`는 입력 오류 없이 계약 판정을
+  마쳤다는 뜻이며 실행 허용이 아니다) · `1` 자체 점검/대조 실패 또는 인계 검증 실패 · `2` 사용법·입력 오류(fail-closed).
+- 테스트에서는 `cli.main(argv, out=buffer)`로 프로세스 없이 같은 진입점을 호출한다.
+
+---
+
+## 13. 슬롯 계약 대조 (`lab/studio_mvp04/slot_sync.py`)
+
+`studio-mvp-01`의 `studio-mvp-01-mock-adapter/1` 슬롯 계약과 `lab/studio_mvp04`가
+100% 정합한지 검증하고 요약 리포트(`studio-mvp-04-slot-sync/1`)를 만든다.
+
+정본 상수(`contracts.py`):
+- `SLOT_CONTRACT_VERSION` = `studio-mvp-01-mock-adapter/1` (= `ADAPTER_SCHEMA`)
+- `SUPPORT_MATRIX` — 4종 도구 공식 지원표 행(불변 `MappingProxyType` 튜플)
+- `STATE_LABELS` — 5종 상태 코드 → 한글 라벨
+- `MANUAL_FALLBACKS` — 도구 id → 수동 대체 문구
+- 핵심 6필드(`TOOL_CORE_FIELDS` = `id`, `name`, `category`, `purpose`, `initialState`, `manualFallback`)
+  — `tool_core_rows()` / `ToolSpec.core_dict()`
+
+검증 방식:
+1. **내장 스냅샷 검증(항상)** — `BUILTIN_SLOT_SNAPSHOT`(슬롯 확정값 발췌)과 `contracts`·
+   `policy.create_registry()`·`create_default_registry()` 4종 어댑터(초기 상태·`NETWORK_ENABLED=False`·
+   `REAL_PC_CONTROL=False`·기본 차단·금지 작업 차단·수동 인계 검증)를 대조한다.
+2. **JS 정적 문자열 대조(선택)** — `js_text` 또는 `--js <경로>`가 있으면 순수 문자열 파서
+   `extract_js_literal`/`parse_slot_js_literals`로 `ADAPTER_SCHEMA`, `DRAFT_LABEL`,
+   `MOCK_ADAPTER_STATES`, `MOCK_ADAPTER_STATE_ORDER`, `MOCK_TOOLS`, `MOCK_TRANSITIONS` 리터럴만
+   읽어 내장 스냅샷과 비교한다(`mode="js-static-compare"`, `jsCompared=true`).
+   파일이 없거나 읽을 수 없으면 FAIL 없이 내장 스냅샷 검증만 한다(`mode="builtin-snapshot"`, `jsCompared=false`).
+3. `subprocess`·`eval` 없음 — JS 원문 추출(`git show origin/feat/studio-mvp-01-ext-1220:<경로>`)은
+   호출자가 파일로 넘긴다. 모듈은 선택한 경로 하나만 내장 `open()`으로 읽는다.
+
+리포트 필드: `ok`, `mode`, `slotContractVersion`, `jsCompared`, `jsSource`, `checkCount`,
+`passedCount`, `failedCount`, `checks[]`, `mismatches[]`, `summary{mode, jsCompared, states, tools,
+transitions, supportRows, checkCount, passedCount, failedCount}`. 불일치·파싱 오류는 예외 대신
+`mismatches[]`에 `{check, detail}`로 기록하고 `ok=false`로 끝난다.
+
+- 실측: 로컬 `origin/feat/studio-mvp-01-ext-1220`의 `studio_integrations.js`(780줄) 정적 대조 →
+  **30/30 OK** (`mode=js-static-compare`, `jsCompared=true`), 내장 스냅샷만 **23/23 OK**.
+- 경계: `STOP=TRUE` · 0원 · 외부 호출 0 · 읽기 전용(아무것도 바꾸지 않음).

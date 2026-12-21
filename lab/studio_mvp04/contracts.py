@@ -397,6 +397,35 @@ TOOLS: tuple[ToolSpec, ...] = (
 TOOLS_BY_ID: Mapping[str, ToolSpec] = MappingProxyType({t.tool_id: t for t in TOOLS})
 _TOOLS_BY_NAME: Mapping[str, ToolSpec] = MappingProxyType({t.name.lower(): t for t in TOOLS})
 
+# ---------------------------------------------------------------------------
+# studio-mvp-01 슬롯 계약 대조용 상수(slot_sync.py가 studio_integrations.js와
+# 정적 대조할 때 쓰는 정본 값). 모두 아래 STATES/TOOLS에서 파생한다.
+# ---------------------------------------------------------------------------
+
+SLOT_CONTRACT_VERSION = ADAPTER_SCHEMA
+TOOL_CORE_FIELDS: tuple[str, ...] = (
+    "id",
+    "name",
+    "category",
+    "purpose",
+    "initialState",
+    "manualFallback",
+)
+STATE_LABELS: Mapping[str, str] = MappingProxyType(
+    {code: spec.label for code, spec in STATES.items()}
+)
+MANUAL_FALLBACKS: Mapping[str, str] = MappingProxyType(
+    {tool.tool_id: tool.manual_fallback for tool in TOOLS}
+)
+SUPPORT_MATRIX: tuple[Mapping[str, str], ...] = tuple(
+    MappingProxyType(tool.support_row()) for tool in TOOLS
+)
+
+
+def tool_core_rows() -> list[dict[str, str]]:
+    """4종 도구 슬롯 핵심 6필드 목록(``MOCK_TOOLS`` 와 같은 키)."""
+    return [tool.core_dict() for tool in TOOLS]
+
 INVARIANTS: Mapping[str, Any] = MappingProxyType(
     {
         "stop": True,
@@ -665,7 +694,7 @@ def list_tool_ids() -> tuple[str, ...]:
 
 def support_matrix() -> list[dict[str, str]]:
     """4종 도구 공식 지원표(문서·시트 보고용)."""
-    return [tool.support_row() for tool in TOOLS]
+    return [dict(row) for row in SUPPORT_MATRIX]
 
 
 def contract_summary() -> dict[str, Any]:
@@ -719,6 +748,12 @@ __all__ = [
     "ToolSpec",
     "TOOLS",
     "TOOLS_BY_ID",
+    "SLOT_CONTRACT_VERSION",
+    "TOOL_CORE_FIELDS",
+    "STATE_LABELS",
+    "MANUAL_FALLBACKS",
+    "SUPPORT_MATRIX",
+    "tool_core_rows",
     "INVARIANTS",
     "MANUAL_HANDOFF_REQUIRED_FIELDS",
     "MANUAL_HANDOFF_FIELD_RULES",
