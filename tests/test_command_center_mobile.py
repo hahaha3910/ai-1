@@ -399,8 +399,8 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         # 1) PKL3 T-36 / PKL2 P3-05: compact scan keeps the original left token boundary for sk-.
         self.assertIn("function buildCompactScan", self.js)
         self.assertIn("function isCompactTokenBoundary", self.js)
-        self.assertIn("compactMap.source.charAt(origin - 1)", self.js)
-        self.assertIn("if (compact && !isCompactTokenBoundary(p, m, compactMap)) continue;", self.js)
+        self.assertIn("compactMap.source.charCodeAt(origin - 1)", self.js)
+        self.assertIn("if (compact && !isCompactTokenBoundary(p, m, compactMap)) {", self.js)
         # 2) PKL3 T-34 / PKL2 P3-06: invisible format / bidi / filler characters normalized away.
         self.assertIn("\\u00AD\\u034F\\u061C\\u180E", self.js)
         self.assertIn("\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069", self.js)
@@ -411,6 +411,22 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         self.assertIn("commandSequence[key]", self.js)
         self.assertNotIn("commandSequence.key", self.js)
         self.assertNotIn("commandSequence.count", self.js)
+
+    def test_t43_t42_sources_present(self):
+        # 1) PKL3 T-43 / PKL2 P3-07: a rejected compact sk- match must not consume its span;
+        #    retry resumes from m.index + 1 or later so a nested real secret is still matched.
+        self.assertIn("function compactResumeIndex", self.js)
+        self.assertIn("re.lastIndex = compactResumeIndex(text, m, compactMap);", self.js)
+        self.assertIn("var base = m.index + 1;", self.js)
+        self.assertIn("var span = text.slice(base, limit);", self.js)
+        self.assertIn("return base + next;", self.js)
+        self.assertIn("function isCompactLeftBoundaryOk", self.js)
+        self.assertNotIn("if (compact && !isCompactTokenBoundary(p, m, compactMap)) continue;", self.js)
+        # 2) PKL3 T-42 / PKL2 O-06: INVISIBLE_CHAR_RE also strips Unicode Format characters.
+        self.assertIn("\\u0890-\\u0891", self.js)
+        self.assertIn("\\u{13439}-\\u{1343F}", self.js)
+        self.assertIn("\\p{Cf}]/gu;", self.js)
+        self.assertIn("var INVISIBLE_CHAR_RE = /", self.js)
 
 
 @unittest.skipIf(sync_playwright is None, PW_SKIP_REASON)
@@ -1225,6 +1241,162 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
         )
         self.assertEqual(res["unique"], 7)
         self.assertEqual(res["scanCounts"], [0, 0, 0, 0, 0, 0, 0])
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_17_compact_chained_word_sk_still_blocks_nested_secret(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        scan = "t => window.CommandCenterMobile.scanSensitiveText(t).map(f => f.kind)"
+        redact = "t => window.CommandCenterMobile.redactSensitive(t)"
+
+        # PKL3 T-43 / PKL2 P3-07: a word ending in "sk-" right before a space-split secret.
+        # The compact pass glues them ("disk-sk-<token>") and the greedy regex first matches
+        # "sk-sk-<token>" from inside "disk-". Rejecting that match must not skip the real
+        # nested "sk-" / "AIza" / "AKIA" token (multi-space and newline variants included).
+        chained = [
+            "disk- sk- AbCdEf0123456789xyzXYZ01",
+            "task- sk- 12345678901234567890",
+            "ask- sk- AbCdEf0123456789xyzXYZ01",
+            "risk- sk- 12345678901234567890",
+            "mask- sk- AbCdEf0123456789xyzXYZ01",
+            "disk- sk-    AbCdEf0123456789xyzXYZ01",
+            "disk-\nsk- AbCdEf0123456789xyzXYZ01",
+            "disk- sk- sk- AbCdEf0123456789xyzXYZ01",
+            "disk- AIza Sy" + "A" * 33,
+            "task- AIza Sy" + "A" * 33,
+            "disk- AKIA IOSFODNN7EXAMPLE",
+            "보고서: disk- sk- AbCdEf0123456789xyzXYZ01 확인",
+        ]
+        for text in chained:
+            self.assertIn("api-key", page.evaluate(scan, text), repr(text))
+            self.assertEqual(page.evaluate(redact, text), "[차단:api-key]", repr(text))
+
+        # Word-only look-alikes stay clean after the retry change (T-36 / P3-05 regression).
+        benign = [
+            "disk- usage monitor 1234567890",
+            "task- 20261222deadlinetracking",
+            "mask- ABCDEFGHIJKLMNOPQRST",
+            "risk- 0123456789abcdefghij",
+            "ask- 0123456789abcdefghij",
+            "desk- abcdefghij0123456789",
+            "disk- disk- disk- ",
+        ]
+        for text in benign:
+            self.assertEqual(page.evaluate(scan, text), [], repr(text))
+            self.assertEqual(page.evaluate(redact, text), text, repr(text))
+
+        # Integration: the chained form blocks the snapshot and never renders the raw token.
+        bad = json.loads(self._sample_text)
+        bad["messages"][0]["text"] = "disk- sk- AbCdEf0123456789xyzXYZ01"
+        page.fill("#snapshotInput", json.dumps(bad, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertIn("API 키 의심", page.inner_text("#blockedBanner"))
+        self.assertEqual(page.locator(".track-card").count(), 0)
+        self.assertNotIn("AbCdEf0123456789", page.inner_text("body"))
+
+        bad2 = json.loads(self._sample_text)
+        bad2["tracks"][0]["note"] = "disk- AKIA IOSFODNN7EXAMPLE"
+        page.fill("#snapshotInput", json.dumps(bad2, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertNotIn("IOSFODNN7EXAMPLE", page.inner_text("body"))
+
+        # Integration: ordinary "disk- usage..." prose still loads normally.
+        ok = json.loads(self._sample_text)
+        ok["tracks"][0]["note"] = "disk- usage monitor 1234567890"
+        ok["messages"][0]["text"] = "task- 20261222deadlinetracking"
+        page.fill("#snapshotInput", json.dumps(ok, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.wait_for_tracks(page, 4)
+        self.assertFalse(page.locator("#blockedBanner").is_visible())
+        self.assertIn("disk- usage monitor 1234567890", page.inner_text("body"))
+
+        # Performance: 500k "disk- " stays linear after the rejected-match retry.
+        perf = page.evaluate(
+            """() => {
+                const scan = window.CommandCenterMobile.scanSensitiveText;
+                const text = 'disk- '.repeat(83333);
+                const t0 = performance.now();
+                const findings = scan(text);
+                const ms = performance.now() - t0;
+                return { len: text.length, count: findings.length, ms: ms };
+            }"""
+        )
+        self.assertEqual(perf["len"], 499998)
+        self.assertEqual(perf["count"], 0)
+        self.assertLess(perf["ms"], 500, perf)
+
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_18_unicode_cf_format_chars_normalized(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        scan = "t => window.CommandCenterMobile.scanSensitiveText(t).map(f => f.kind)"
+        redact = "t => window.CommandCenterMobile.redactSensitive(t)"
+
+        # PKL3 T-42 / PKL2 O-06: every Unicode Format character (\p{Cf}) is stripped before
+        # scanning, not only the 27 explicitly listed code points.
+        res = page.evaluate(
+            """() => {
+                const scan = window.CommandCenterMobile.scanSensitiveText;
+                const redact = window.CommandCenterMobile.redactSensitive;
+                const cfRe = /\\p{Cf}/u;
+                const failures = [];
+                let cfCount = 0;
+                for (let cp = 0; cp <= 0x10FFFF; cp++) {
+                    if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+                    const ch = String.fromCodePoint(cp);
+                    if (!cfRe.test(ch)) continue;
+                    cfCount++;
+                    const stripped = redact('a' + ch + 'b');
+                    const ghp = scan('ghp_ABCDEFGH' + ch + 'IJKLMNOPQRSTUVWX123456').map(f => f.kind);
+                    const sk = scan('sk-AbCdEf0123' + ch + '456789xyzXYZ01').map(f => f.kind);
+                    if (stripped !== 'ab' || ghp.indexOf('github-token') < 0 || sk.indexOf('api-key') < 0) {
+                        failures.push(cp);
+                    }
+                }
+                return { cfCount: cfCount, failures: failures };
+            }"""
+        )
+        self.assertGreaterEqual(res["cfCount"], 160)
+        self.assertEqual(res["failures"], [])
+
+        # Sampled Cf characters named by the reviewers (Arabic signs, tags, deprecated operators).
+        cf_extra = [0x0600, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x110BD, 0x13439, 0x1343F,
+                    0x1BCA0, 0x1D173, 0x1D17A, 0x206A, 0x206F, 0xFFF9, 0xFFFA, 0xFFFB, 0xE0001,
+                    0xE0020, 0xE007F]
+        for cp in cf_extra:
+            ch = chr(cp)
+            self.assertIn("api-key", page.evaluate(scan, "AIzaSyA1234567890" + ch + "ABCDEFGHIJKLMNOP"), hex(cp))
+            self.assertEqual(page.evaluate(redact, "a" + ch + "b"), "ab", hex(cp))
+
+        # Explicit-list characters that are not Cf (CGJ, Braille blank, Hangul filler, U+2065) remain.
+        for cp in (0x034F, 0x2800, 0x3164, 0x2065):
+            self.assertEqual(page.evaluate(redact, "a" + chr(cp) + "b"), "ab", hex(cp))
+
+        # Integration: a Cf-split GitHub token blocks the snapshot and the raw token is not shown.
+        bad = json.loads(self._sample_text)
+        bad["messages"][0]["text"] = "토큰 ghp_ABCDEFGH\u206aIJKLMNOPQRSTUVWX123456"
+        page.fill("#snapshotInput", json.dumps(bad, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertIn("GitHub 토큰 의심", page.inner_text("#blockedBanner"))
+        self.assertEqual(page.locator(".track-card").count(), 0)
+        self.assertNotIn("ABCDEFGH", page.inner_text("body"))
+
+        # Integration: Cf characters inside ordinary prose are dropped and the snapshot loads.
+        ok = json.loads(self._sample_text)
+        ok["tracks"][0]["note"] = "disk- usage\u206a monitor 1234567890"
+        page.fill("#snapshotInput", json.dumps(ok, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.wait_for_tracks(page, 4)
+        self.assertFalse(page.locator("#blockedBanner").is_visible())
+
         for url in requests:
             self.assertTrue(url.startswith("file://"), url)
         self.assertEqual(errors, [])

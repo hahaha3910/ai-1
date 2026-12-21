@@ -103,11 +103,14 @@
     /^user-msg-[0-9]{8}-[0-9]{4}-(?:status_check|pause_all|approve_merge|assign_task|custom)(?:-[0-9]+)?$/
   ];
 
-  // Invisible format / bidi / filler characters stripped before scanning (PKL3 T-34, PKL2 P3-06):
-  // soft hyphen, CGJ, ALM, Mongolian vowel separator, zero-width + LRM/RLM (200B-200F),
-  // bidi embedding/override/isolate + invisible operators (202A-202E, 2060-2069),
-  // BOM/ZWNBSP, Hangul filler, Braille blank.
-  var INVISIBLE_CHAR_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\u2800\uFEFF]/g;
+  // Invisible format / bidi / filler characters stripped before scanning (PKL3 T-34, PKL2 P3-06,
+  // T-42 / O-06): the explicit 27 code points — soft hyphen, CGJ, ALM, Mongolian vowel separator,
+  // zero-width + LRM/RLM (200B-200F), bidi embedding/override/isolate + invisible operators
+  // (202A-202E, 2060-2069), BOM/ZWNBSP, Hangul filler, Braille blank — plus every Unicode
+  // Format character (\p{Cf}, ES2018 `u` flag; QuickJS 1.19.4 and Chromium both support it) and
+  // the 9 Cf code points newer than QuickJS's Unicode tables (U+0890-0891, U+13439-1343F) listed
+  // explicitly so both engines strip the same set.
+  var INVISIBLE_CHAR_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\u2800\uFEFF\u0890-\u0891\u{13439}-\u{1343F}\p{Cf}]/gu;
   var FULLWIDTH_CHAR_RE = /[\uFF01-\uFF5E]/g;
   var CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/g;
   // Per-(stamp|type) counters so same-minute A -> B -> A still gets -2 for the second A (C-13c).
@@ -247,9 +250,47 @@
   function isCompactTokenBoundary(p, m, compactMap) {
     if (!compactMap || !compactMap.origins) return true;
     if (p.kind !== 'api-key' || m[0].slice(0, 3) !== 'sk-') return true;
-    var origin = compactMap.origins[m.index];
+    return isCompactLeftBoundaryOk(m.index, compactMap);
+  }
+
+  // ASCII [A-Za-z0-9_-] check by char code (same set as the raw (?<![A-Za-z0-9_\-]) boundary).
+  function isCompactWordChar(code) {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+      code === 95 || code === 45;
+  }
+
+  function isCompactLeftBoundaryOk(compactIndex, compactMap) {
+    var origin = compactMap.origins[compactIndex];
     if (origin === undefined || origin <= 0) return true;
-    return !/[A-Za-z0-9_\-]/.test(compactMap.source.charAt(origin - 1));
+    return !isCompactWordChar(compactMap.source.charCodeAt(origin - 1));
+  }
+
+  // A rejected compact sk- match must not swallow the rest of its span (PKL3 T-43 / PKL2 P3-07):
+  // "disk- sk- <token>" compacts to "disk-sk-<token>" and the greedy regex first matches
+  // "sk-sk-<token>" starting inside "disk-"; that match fails the left boundary check, and
+  // leaving lastIndex at its end hides the real "sk-<token>" nested inside it (same for
+  // "disk- AIza ...", "disk- AKIA ...", "disk-\nsk- ..."). Resume at the next position that can
+  // start an accepted api-key match: nested "sk-" candidates failing the same boundary are
+  // skipped in O(1) before the regex runs, so a rejected span is scanned at most once
+  // (500k "disk- " stays linear) and the resume index is always at least m.index + 1.
+  function compactResumeIndex(text, m, compactMap) {
+    var limit = m.index + m[0].length;
+    var base = m.index + 1;
+    // Search only inside the rejected span so an absent prefix never rescans the whole text.
+    var span = text.slice(base, limit);
+    var iSk = span.indexOf('sk-');
+    var iAz = span.indexOf('AIza');
+    var iAk = span.indexOf('AKIA');
+    while (true) {
+      var next = -1;
+      if (iSk >= 0) next = iSk;
+      if (iAz >= 0 && (next < 0 || iAz < next)) next = iAz;
+      if (iAk >= 0 && (next < 0 || iAk < next)) next = iAk;
+      if (next < 0) return limit;
+      var isSk = span.charCodeAt(next) === 115 && span.charCodeAt(next + 1) === 107 && span.charCodeAt(next + 2) === 45;
+      if (!isSk || isCompactLeftBoundaryOk(base + next, compactMap)) return base + next;
+      iSk = span.indexOf('sk-', next + 1);
+    }
   }
 
   function collectSensitiveMatches(findings, seen, text, compact, compactMap) {
@@ -262,7 +303,11 @@
       var m;
       while ((m = re.exec(text)) !== null) {
         if (m[0] === '') { re.lastIndex += 1; continue; }
-        if (compact && !isCompactTokenBoundary(p, m, compactMap)) continue;
+        if (compact && !isCompactTokenBoundary(p, m, compactMap)) {
+          // T-43 / P3-07: do not consume a rejected match; re-scan from m.index + 1 or later.
+          re.lastIndex = compactResumeIndex(text, m, compactMap);
+          continue;
+        }
         if (p.allowIdentifier && isAllowedIdentifier(m[0])) continue;
         var preview = maskPreview(m[0]);
         var key = p.kind + '|' + preview;
