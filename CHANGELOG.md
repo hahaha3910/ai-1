@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.11
+- 브리지 v1.4.2 **F-01(P2)·P3 보강**(`PKL3-RP-073` · `PKL2-RP-049`) — 격리 브랜치 `feat/bridge-p2-hardening-1221`(기반 `497c994`), 0원·유료/외부 API 0건·실제 Apps Script 배포/실행 0건·`origin/main@0bddb7a` 무변경·`TASK` 무수정. 변경: `bridge/Code.gs`(v1.4.2-fix), `bridge/README.md`, `tests/test_bridge_p2_hardening.py`, `docs/BRIDGE_P2_HARDENING_1221.md`.
+  - **F-01 (P2) `DONE` 원장 8KB 조기 발동 해소**: 정상 완료 40건째쯤에 `MAX_DONE_ENTRIES`(60)보다 8KB 가드가 먼저 걸려 `WORKER_STATE_TOO_LARGE` + `LAB_WORKER_STOP=TRUE` 로 큐가 멈추던 문제. `trimWorkerLedgerMap_` 이 `saveWorkerPropMaps_` 의 직렬화 전에 `DONE`·`HANDOFFS`·`CHECKPOINTS` 맵을 엔트리 수 상한(60/20/20)과 UTF-8 바이트 예산 `MAX_STATE_PROP_TRIM_BYTES = 7200` 안으로 오래된 엔트리부터 정리한다(`WORKER_STATE_TRIMMED prop=... removed=... bytes=... budget=...`). `CHECKPOINTS` 는 `seq` 기준으로 오래된 것부터(갱신 시 삭제 후 재삽입으로 최신 유지). 마지막 1건은 지우지 않으므로 단일 엔트리가 한도를 넘거나 `LEASES`·`ATTEMPTS` 처럼 트림 불가한 맵은 기존처럼 `WORKER_STATE_TOO_LARGE` fail-closed. 완료 65건 연속 저장에서 `STOP=FALSE`·`DONE` ≤ 7,200B·최근 완료 `DUPLICATE` 유지 확인.
+  - **F-02 (P3) 입력 단계 UTF-8 바이트 상한**: `checkpoint` 16,000자(문자 수)·`handoff.checkpoint` 무제한을 각각 `MAX_CHECKPOINT_BYTES`(4,096B)·원장 단일 엔트리 `MAX_LEDGER_ENTRY_BYTES`(6,144B) 검사로 바꿔, 저장 단계의 `WORKER_STATE_TOO_LARGE`+STOP 대신 상태·시트·lease 무변경으로 `FIELD_TOO_LONG`(`field`·`bytes`·`limit`) 사전 거부한다.
+  - **F-03 (P3) 프로토타입 키 안전**: `workerPropMap_` 가 `Object.create(null)` + `toNullProtoMap_` 로 프로토타입 없는 맵을 돌려주고 `rowById` 도 `Object.create(null)`. `ownGet_` 로 `WORKER_ROUTES`·`TASK_TRANSITIONS`·`DEBATE_TRANSITIONS`·`ZERO_COST_FIELDS`·필터 조회를 own property 만 보게 하고, 요청 본문은 null-prototype 객체에 머지한다. `action=constructor/__proto__/toString` 은 `UNKNOWN_ACTION`, 상태 맵의 프로토타입 키가 `INTERNAL_ERROR`를 내지 않는다.
+  - **P3-05**: `retry_after_seconds` 와 실패 카운터 Cache TTL 을 `Math.min(WINDOW_SECONDS, Math.max(1, ...))` 로 1~600초 클램프.
+  - **P3-02·P3-04·P3-08**: `WORKER_STATE_UNSERIALIZABLE` 를 README 응답 코드 표에 추가하고 직렬화 불가 시에도 `LAB_WORKER_STOP=TRUE` 로 fail-closed(로그 `WORKER_STATE_UNSERIALIZABLE prop=...`). `cache.put` 장애 시 인증 실패가 누적되지 않아 레이트 리밋이 fail-open 이라는 한계를 README·문서에 명시. 0.7.10 의 `정적 5 + quickjs 16` 오기를 `정적 6 + 런타임 15` 로 정정.
+  - **한계(범위 밖으로 구분)**: F-04(`cache.put` 장애 시 인증 실패 미누적)·F-05(손상 인증 카운터 리셋)·F-06(실패 카운터 get→put 비원자)는 단일 Apps Script 프로젝트의 CacheService 제약으로 남는다.
+  - Tests: `tests/test_bridge_p2_hardening.py` **21→31건**(정적 6→11, 런타임 15→20; 신규 10건 = 정적 5 + 런타임 5: 65건 연속 완료, 단일 초과·트림 불가 fail-closed, 체크포인트/핸드오프 입력 상한, 프로토타입 키, retry_after 클램프). `unittest discover` **676/676 OK**, `pytest` **676 passed + 6 subtests**, `tests.test_security` 2/2 OK.
+
 ## 0.7.10
 - 브리지 P2 보강(`CLAUDE1-MSG-1221-01` / `PKL2-CLAUDE-001`) — 격리 브랜치 `feat/bridge-p2-hardening-1221`, 기반 `main@0bddb7a`. 0원·유료/외부 API 0건·실제 Apps Script 배포/실행 0건·`main` 미변경·실사용자 데이터 0. 변경: `bridge/Code.gs`(v1.4.1→v1.4.2), `bridge/README.md`, `tests/bridge_gas_mocks.js`(신규), `tests/test_bridge_p2_hardening.py`(신규), `tests/test_bridge_repo.py`, `docs/BRIDGE_P2_HARDENING_1221.md`(신규).
   - **(a) `workerPropMap_` fail-closed**: `LEASES`/`DONE`/`ATTEMPTS` 등 작업자 상태 JSON 파싱 실패·비객체(배열·문자열·null·숫자) 값을 `{}` 로 대체하던 fail-open을 제거. `workerStateCorrupt_` 가 `LAB_WORKER_STOP=TRUE` 로 전환하고 `STATE_CORRUPT` 오류를 반환한다(빈/미설정 속성만 정상 `{}`). 활성 lease·완료 원장 소실로 인한 중복 실행을 차단.
@@ -7,7 +17,7 @@
   - **(c) `bumpWriteBudget_` 잠금 내부 이동 + Cache 장애 fail-closed**: `mutate_` 가 `withScriptLock_` 안에서 `bumpWriteBudget_()` 를 호출해 `LAB_WRITE_COUNT` get→put 을 원자화. `CacheService` 장애·카운터 손상(`^\d+$` 아님) 시 `WRITE_BUDGET_UNAVAILABLE`(retryable)로 거부(기존 fail-open 제거). 분당 20회 초과는 `RATE_LIMITED` 유지.
   - **(d) 인증 실패 레이트 리밋 + 감사 로그**: `authenticate_`(`LAB_AUTH_FAIL_API`)·`authenticateWorker_`(`LAB_AUTH_FAIL_WORKER`) 종류별 `CacheService` 카운터. 10분(600초) 창에서 실패 10회 도달(10회 초과 시도부터) `AUTH_RATE_LIMITED`(`retry_after_seconds`), 카운터 Cache 장애 시 `AUTH_GUARD_UNAVAILABLE` fail-closed. `AUTH_AUDIT {"outcome","key_type","reason"}` 로그는 키 종류(`shared`/`enqueue`/`ai`/`api_key`/`worker_token`)와 사유 코드만 남기고 제출 키·토큰·해시·저장 값은 기록하지 않는다.
   - **(b) 부수 수정**: `workerLeaseTasks_` 가 만료 lease 를 회수했는데 새 `picked` 가 없으면 삭제된 `LEASES` 를 저장하지 않던 버그를 고쳐 `reaped` 일 때도 `LEASES`·`ATTEMPTS` 를 함께 저장한다(재회수로 attempts 가 가중되지 않음).
-  - Tests: `tests/test_bridge_p2_hardening.py` **21건**(정적 5 + quickjs 모의 실행 16). quickjs 미설치 환경(CI)에서는 런타임 16건 skip, 정적 5건은 항상 실행. 합성 키/토큰·가짜 시트만 사용(`tests/bridge_gas_mocks.js`, 실제 시트 ID·비밀 값 없음).
+  - Tests: `tests/test_bridge_p2_hardening.py` **21건**(정적 6 + 런타임 15). quickjs 미설치 환경(CI)에서는 런타임 15건 skip, 정적 6건은 항상 실행. 합성 키/토큰·가짜 시트만 사용(`tests/bridge_gas_mocks.js`, 실제 시트 ID·비밀 값 없음).
   - 한계(정직): 실패 카운터는 Apps Script가 IP를 볼 수 없어 인증 종류별 전역이고 인증 성공이 카운터를 지우지 않는다. 캐시 `get` 전체 장애 시 읽기도 `AUTH_GUARD_UNAVAILABLE` 로 fail-closed. 시트 행 갱신 뒤 속성 저장이 실패하면 시트 쓰기는 롤백하지 못하고 STOP 전환으로 운영자 점검을 요구한다. 실제 배포·실행·시트 쓰기 0.
 
 ## 0.7.9

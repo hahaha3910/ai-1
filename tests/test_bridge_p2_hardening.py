@@ -70,8 +70,10 @@ class BridgeP2StaticTests(unittest.TestCase):
         self.assertIn("workerStateCorrupt_(propName, 'json_parse_error')", body)
         self.assertIn("workerStateCorrupt_(propName, 'not_object')", body)
         self.assertNotIn("아래에서 빈 맵 반환", body)
-        # 빈 속성(미초기화)만 {} — 파싱 실패 경로에서 {} 로 대체하는 반환이 없어야 한다
-        self.assertEqual(body.count("return {};"), 1)
+        # 빈 속성(미초기화)만 빈 맵 — 파싱 실패 경로에서 {} 로 대체하는 반환이 없고, 맵은 프로토타입 없는 객체다(F-03)
+        self.assertNotIn("return {};", body)
+        self.assertIn("Object.create(null)", body)
+        self.assertIn("toNullProtoMap_(obj)", body)
         corrupt = _fn_body(self.code, "workerStateCorrupt_")
         self.assertIn("CONFIG.PROPS.WORKER_STOP, 'TRUE'", corrupt)
         self.assertIn("AppError('STATE_CORRUPT'", corrupt)
@@ -161,6 +163,83 @@ class BridgeP2StaticTests(unittest.TestCase):
         self.assertIn("8KB", self.readme)
 
 
+class BridgeP2FixStaticTests(unittest.TestCase):
+    """PKL3-RP-073 (F-01/F-02/F-03) + PKL2-RP-049 P3 보강 정적 검사 (항상 실행)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = CODE.read_text(encoding="utf-8")
+        cls.readme = README.read_text(encoding="utf-8")
+        cls.changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    # ---- F-01: 원장 맵 바이트 예산 자동 정리 ----
+    def test_ledger_maps_trim_to_byte_budget_before_8kb_guard(self):
+        self.assertRegex(self.code, r"MAX_STATE_PROP_TRIM_BYTES:\s*7200")
+        self.assertRegex(self.code, r"MAX_LEDGER_ENTRY_BYTES:\s*6144")
+        self.assertRegex(self.code, r"MAX_CHECKPOINT_BYTES:\s*4096")
+        meta = _fn_body(self.code, "workerLedgerTrimMeta_")
+        self.assertIn("CONFIG.WORKER.DONE_PROP", meta)
+        self.assertIn("CONFIG.WORKER.HANDOFFS_PROP", meta)
+        self.assertIn("CONFIG.WORKER.CHECKPOINTS_PROP", meta)
+        self.assertNotIn("LEASES_PROP", meta)
+        self.assertNotIn("ATTEMPTS_PROP", meta)
+        trim = _fn_body(self.code, "trimWorkerLedgerMap_")
+        self.assertIn("MAX_STATE_PROP_TRIM_BYTES", trim)
+        self.assertIn("keys.length > 1", trim)  # 마지막 1건은 지우지 않는다(fail-closed)
+        self.assertIn("utf8ByteLength_", trim)
+        self.assertIn("WORKER_STATE_TRIMMED", trim)
+        save = _fn_body(self.code, "saveWorkerPropMaps_")
+        self.assertIn("serializeWorkerState_(name, trimWorkerLedgerMap_(name, list[i].obj))", save)
+        self.assertLess(save.index("trimWorkerLedgerMap_"), save.index("props.setProperty"))
+        self.assertIn("WORKER_STATE_TOO_LARGE", _fn_body(self.code, "serializeWorkerState_"))
+
+    # ---- F-02: 입력 단계 UTF-8 바이트 상한 ----
+    def test_checkpoint_and_handoff_size_checked_at_input(self):
+        chk = _fn_body(self.code, "workerCheckpoint_")
+        self.assertNotIn("16000", chk)
+        self.assertIn("assertCheckpointSize_(checkpoint, 'checkpoint')", chk)
+        self.assertIn("assertLedgerEntrySize_(record, 'checkpoint')", chk)
+        ho = _fn_body(self.code, "workerHandoff_")
+        self.assertIn("assertCheckpointSize_(checkpoint, 'checkpoint')", ho)
+        self.assertIn("assertLedgerEntrySize_(record, 'handoff')", ho)
+        # 크기 검사가 시트 갱신·상태 저장보다 먼저다
+        self.assertLess(ho.index("assertLedgerEntrySize_"), ho.index("setValue('OPEN')"))
+        acs = _fn_body(self.code, "assertCheckpointSize_")
+        self.assertIn("MAX_CHECKPOINT_BYTES", acs)
+        self.assertIn("'FIELD_TOO_LONG'", acs)
+        als = _fn_body(self.code, "assertLedgerEntrySize_")
+        self.assertIn("MAX_LEDGER_ENTRY_BYTES", als)
+        self.assertIn("'FIELD_TOO_LONG'", als)
+
+    # ---- F-03: 프로토타입 키 안전 ----
+    def test_prototype_keys_are_not_resolved_from_object_prototype(self):
+        self.assertIn("function ownGet_(obj, key, fallback)", self.code)
+        self.assertIn("ownGet_(WORKER_ROUTES, action, null)", self.code)
+        pm = _fn_body(self.code, "workerPropMap_")
+        self.assertIn("Object.create(null)", pm)
+        self.assertIn("toNullProtoMap_(obj)", pm)
+        lease = _fn_body(self.code, "workerLeaseTasks_")
+        self.assertIn("const rowById = Object.create(null);", lease)
+        self.assertIn("ownGet_(CONFIG.TASK_TRANSITIONS", self.code)
+        self.assertIn("ownGet_(CONFIG.DEBATE_TRANSITIONS", self.code)
+
+    # ---- P3-05: retry_after_seconds 1~600 클램프 ----
+    def test_retry_after_is_clamped_to_window(self):
+        check = _fn_body(self.code, "authGuardCheck_")
+        self.assertRegex(check, r"Math\.min\(CONFIG\.AUTH_GUARD\.WINDOW_SECONDS,\s*Math\.max\(1,")
+        rec = _fn_body(self.code, "authGuardRecordFailure_")
+        self.assertRegex(rec, r"ttl = Math\.min\(CONFIG\.AUTH_GUARD\.WINDOW_SECONDS,\s*Math\.max\(1,")
+
+    # ---- P3-02 / P3-04 / P3-08: 문서 ----
+    def test_readme_and_changelog_fixes(self):
+        self.assertIn("WORKER_STATE_UNSERIALIZABLE", self.readme)
+        self.assertIn("FIELD_TOO_LONG", self.readme)
+        self.assertIn("MAX_STATE_PROP_TRIM_BYTES", self.readme)
+        self.assertIn("cache.put", self.readme)
+        self.assertNotIn("정적 5 + quickjs 모의 실행 16", self.changelog)
+        self.assertIn("정적 6 + 런타임 15", self.changelog)
+
+
 # ---------------------------------------------------------------------------
 # Runtime tests (quickjs): execute the real bridge/Code.gs with gas mocks
 # ---------------------------------------------------------------------------
@@ -195,6 +274,16 @@ def _base_sheets() -> dict:
         "TASK": [list(TASK_HEADERS), list(TASK_ROW)],
         "MESSAGES": [list(MESSAGES_HEADERS)],
     }
+
+
+def _many_task_sheets(ids) -> dict:
+    rows = [list(TASK_HEADERS)]
+    for tid in ids:
+        rows.append([
+            tid, "2026-12-21 10:00", "User", "pickle-1", "R-001", "status_check",
+            '{"instruction": "synthetic check"}', "MEDIUM", "OPEN", "", "", "", "win-pc-01",
+        ])
+    return {"TASK": rows, "MESSAGES": [list(MESSAGES_HEADERS)]}
 
 
 def _base_props(**overrides) -> dict:
@@ -708,6 +797,283 @@ class BridgeP2RuntimeTests(unittest.TestCase):
         st = self.state(ctx)
         self.assertEqual(st["cacheCalls"], [])
         self.assertEqual(st["lockCalls"], 0)
+
+    # ---- F-01 (PKL3-RP-073 P2): 45~65건 연속 완료에도 8KB 가드로 큐가 멈추지 않는다 ------
+    def test_done_ledger_trimmed_by_byte_budget_across_65_completions(self):
+        ctx = self.make_ctx(sheets=_many_task_sheets([f"T-{i:03d}" for i in range(1, 66)]))
+        max_done_bytes = 0
+        last_task = None
+        for i in range(1, 66):
+            if (i - 1) % 5 == 0:
+                self.control(ctx, cache={})  # 테스트용: 분당 쓰기 예산 카운터 초기화
+            leased = self.lease(ctx)
+            self.assertTrue(leased["ok"], leased)
+            self.assertFalse(leased["stop"], leased)
+            self.assertEqual(len(leased["tasks"]), 1, f"completion {i}")
+            task = leased["tasks"][0]
+            self.assertEqual(task["task_id"], f"T-{i:03d}")
+            done = self.post(ctx, {
+                "action": "results", "worker_token": WORKER_TOKEN, "task_id": task["task_id"],
+                "lease_id": task["lease_id"], "fencing_token": str(task["fencing_token"]),
+                "status": "OK", "result": {"ok": True},
+            })
+            self.assertTrue(done["ok"], done)
+            self.assertEqual(done["status"], "DONE", done)
+            st = self.state(ctx)
+            self.assertEqual(st["props"][STOP_PROP], "FALSE", f"stopped after completion {i}")
+            raw = st["props"][DONE_PROP]
+            bytes_used = len(raw.encode("utf-8"))
+            max_done_bytes = max(max_done_bytes, bytes_used)
+            self.assertLessEqual(bytes_used, 8192, f"completion {i}")
+            self.assertLessEqual(len(json.loads(raw)), 60, f"completion {i}")
+            last_task = task
+        self.assertLessEqual(max_done_bytes, 7200)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        done_map = json.loads(st["props"][DONE_PROP])
+        task_ids = {v["task_id"] for v in done_map.values()}
+        self.assertIn("T-065", task_ids)
+        self.assertNotIn("T-001", task_ids)  # 오래된 엔트리부터 정리
+        self.assertGreaterEqual(len(done_map), 25)
+        self.assertIn("WORKER_STATE_TRIMMED", "\n".join(st["logs"]))
+        # 정리 후에도 최근 완료는 DUPLICATE 멱등 응답이 유지된다
+        dup = self.post(ctx, {
+            "action": "results", "worker_token": WORKER_TOKEN, "task_id": last_task["task_id"],
+            "lease_id": last_task["lease_id"], "fencing_token": str(last_task["fencing_token"]),
+            "status": "OK", "result": {"ok": True},
+        })
+        self.assertTrue(dup["ok"], dup)
+        self.assertEqual(dup["status"], "DUPLICATE", dup)
+        statuses = [r[TASK_HEADERS.index("status")] for r in self.state(ctx)["sheets"]["TASK"][1:]]
+        self.assertEqual(statuses, ["DONE"] * 65)
+
+    def test_oversized_ledger_entries_and_untrimmable_maps_still_fail_closed(self):
+        # 단일 DONE 엔트리 자체가 8KB 를 넘으면 트림하지 않고 기존처럼 TOO_LARGE + STOP
+        ctx = self.make_ctx()
+        res = self.try_save_maps(ctx, [{"name": DONE_PROP, "obj": {"task-x": {"x": "a" * 9000}}}])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "WORKER_STATE_TOO_LARGE")
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "TRUE")
+        self.assertNotIn(DONE_PROP, st["props"])
+
+        # LEASES·ATTEMPTS 처럼 트림 불가한 맵은 여러 엔트리여도 정리하지 않고 fail-closed
+        ctx = self.make_ctx()
+        big_leases = {f"T-{i:03d}": {"lease_id": "wl_x", "pad": "p" * 300} for i in range(40)}
+        self.assertGreater(len(json.dumps(big_leases)), 8192)
+        res = self.try_save_maps(ctx, [{"name": LEASES_PROP, "obj": big_leases}])
+        self.assertEqual(res["code"], "WORKER_STATE_TOO_LARGE")
+        self.assertEqual(self.state(ctx)["props"][STOP_PROP], "TRUE")
+
+        # CHECKPOINTS 원장은 20건×600B(약 13KB)여도 예산 안으로 정리되어 저장된다
+        ctx = self.make_ctx()
+        cps = {f"T-{i:03d}": {"seq": i + 1, "at": "2026-12-21 10:00", "data": {"pad": "x" * 600}} for i in range(20)}
+        self.assertGreater(len(json.dumps(cps).encode("utf-8")), 8192)
+        res = self.try_save_maps(ctx, [{"name": CHECKPOINTS_PROP, "obj": cps}])
+        self.assertTrue(res["ok"], res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        raw = st["props"][CHECKPOINTS_PROP]
+        self.assertLessEqual(len(raw.encode("utf-8")), 7200)
+        saved = json.loads(raw)
+        self.assertIn("T-019", saved)  # 최신(seq 20) 유지
+        self.assertNotIn("T-000", saved)  # 오래된 것부터 정리
+
+        # CHECKPOINTS 정리는 삽입 순서가 아니라 seq 기준 오래된 것부터 지운다
+        ctx = self.make_ctx()
+        cps = {f"T-{i:03d}": {"seq": 100 - i, "at": "2026-12-21 10:00", "data": {"pad": "x" * 600}} for i in range(20)}
+        res = self.try_save_maps(ctx, [{"name": CHECKPOINTS_PROP, "obj": cps}])
+        self.assertTrue(res["ok"], res)
+        saved = json.loads(self.state(ctx)["props"][CHECKPOINTS_PROP])
+        self.assertIn("T-000", saved)  # seq 100 (가장 최근)
+        self.assertNotIn("T-019", saved)  # seq 81 (가장 오래됨)
+
+    # ---- F-02 (PKL3-RP-073 P3): 입력 단계 UTF-8 바이트 상한으로 사전 거부(STOP 없음) ----
+    def test_checkpoint_and_handoff_input_limits_reject_without_stop(self):
+        ctx = self.make_ctx(sheets=_many_task_sheets(["T-001", "T-002"]))
+        leased = self.lease(ctx)
+        task = leased["tasks"][0]
+        base = {
+            "worker_token": WORKER_TOKEN, "task_id": "T-001",
+            "lease_id": task["lease_id"], "fencing_token": str(task["fencing_token"]),
+        }
+        for bad in ({"big": "x" * 9000}, {"kor": "가" * 1400}):  # 9,000자 / 4,200바이트(문자 수는 4,096 미만)
+            res = self.post(ctx, dict(base, action="checkpoint", checkpoint=bad))
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["code"], "FIELD_TOO_LONG", res)
+            st = self.state(ctx)
+            self.assertEqual(st["props"][STOP_PROP], "FALSE")
+            self.assertNotIn(CHECKPOINTS_PROP, st["props"])
+            self.assertIn("T-001", json.loads(st["props"][LEASES_PROP]))
+
+        # 정상 크기(약 4KB) 체크포인트는 저장된다
+        res = self.post(ctx, dict(base, action="checkpoint", checkpoint={"pad": "x" * 4000}))
+        self.assertTrue(res["ok"], res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        self.assertIn("T-001", json.loads(st["props"][CHECKPOINTS_PROP]))
+
+        # T-001 완료 후 T-002 의 4KB 체크포인트가 누적돼도(합계 8KB 초과) 오래된 것 정리로 정상 저장된다
+        res = self.post(ctx, dict(base, action="results", status="OK", result={"ok": True}))
+        self.assertTrue(res["ok"], res)
+        leased2 = self.lease(ctx)
+        task2 = leased2["tasks"][0]
+        self.assertEqual(task2["task_id"], "T-002")
+        res = self.post(ctx, {
+            "action": "checkpoint", "worker_token": WORKER_TOKEN, "task_id": "T-002",
+            "lease_id": task2["lease_id"], "fencing_token": str(task2["fencing_token"]),
+            "checkpoint": {"pad": "x" * 4000},
+        })
+        self.assertTrue(res["ok"], res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        raw = st["props"][CHECKPOINTS_PROP]
+        self.assertLessEqual(len(raw.encode("utf-8")), 7200)
+        cps = json.loads(raw)
+        self.assertIn("T-002", cps)
+        self.assertNotIn("T-001", cps)
+
+        # handoff: 9,000자 체크포인트는 FIELD_TOO_LONG, 시트·상태·lease 무변경 + STOP=FALSE
+        res = self.post(ctx, {
+            "action": "handoff", "worker_token": WORKER_TOKEN, "task_id": "T-002",
+            "lease_id": task2["lease_id"], "fencing_token": str(task2["fencing_token"]),
+            "to_worker_id": "win-pc-01", "reason": "synthetic handoff", "checkpoint": {"big": "x" * 9000},
+        })
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["code"], "FIELD_TOO_LONG", res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        self.assertNotIn(HANDOFFS_PROP, st["props"])
+        self.assertIn("T-002", json.loads(st["props"][LEASES_PROP]))
+        self.assertEqual(st["sheets"]["TASK"][2][TASK_HEADERS.index("status")], "IN_PROGRESS")
+
+        # handoff 엔트리 전체가 상한(6,144B)을 넘는 경우도 시트 갱신 전에 거부
+        res = self.post(ctx, {
+            "action": "handoff", "worker_token": WORKER_TOKEN, "task_id": "T-002",
+            "lease_id": task2["lease_id"], "fencing_token": str(task2["fencing_token"]),
+            "to_worker_id": "w" * 7000, "reason": "too big", "checkpoint": {},
+        })
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["code"], "FIELD_TOO_LONG", res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        self.assertEqual(st["sheets"]["TASK"][2][TASK_HEADERS.index("status")], "IN_PROGRESS")
+        self.assertNotIn(HANDOFFS_PROP, st["props"])
+
+        # 정상 handoff 는 성공
+        res = self.post(ctx, {
+            "action": "handoff", "worker_token": WORKER_TOKEN, "task_id": "T-002",
+            "lease_id": task2["lease_id"], "fencing_token": str(task2["fencing_token"]),
+            "to_worker_id": "win-pc-01", "reason": "synthetic handoff", "checkpoint": {"pad": "x" * 3500},
+        })
+        self.assertTrue(res["ok"], res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        self.assertIn("T-002", st["props"][HANDOFFS_PROP])
+        self.assertEqual(st["sheets"]["TASK"][2][TASK_HEADERS.index("status")], "OPEN")
+
+    # ---- F-03 (PKL3-RP-073 P3): 프로토타입 키 조회로 INTERNAL_ERROR 가 나지 않는다 ----
+    def test_prototype_keys_in_state_maps_and_action_are_safe(self):
+        ctx = self.make_ctx()
+        for act in ("constructor", "__proto__", "toString", "hasOwnProperty"):
+            res = self.post(ctx, {"api_key": SHARED_KEY, "action": act})
+            self.assertFalse(res["ok"], act)
+            self.assertEqual(res["code"], "UNKNOWN_ACTION", (act, res))
+
+        expired = {
+            "__proto__": {"lease_id": "wl_expired_a", "worker_id": "win-pc-01", "agent_id": "pickle-1",
+                          "fencing_token": 1, "acquired_at_ms": 1, "expires_at_ms": 1,
+                          "attempt": 1, "dedup_key": "task-expired-a", "seq": 0},
+            "constructor": {"lease_id": "wl_expired_b", "worker_id": "win-pc-01", "agent_id": "pickle-1",
+                            "fencing_token": 2, "acquired_at_ms": 1, "expires_at_ms": 1,
+                            "attempt": 1, "dedup_key": "task-expired-b", "seq": 0},
+            "toString": {"lease_id": "wl_expired_c", "worker_id": "win-pc-01", "agent_id": "pickle-1",
+                         "fencing_token": 3, "acquired_at_ms": 1, "expires_at_ms": 1,
+                         "attempt": 1, "dedup_key": "task-expired-c", "seq": 0},
+        }
+        proto_ids = ["constructor", "__proto__", "toString"]
+        ctx = self.make_ctx(
+            props=_base_props(**{LEASES_PROP: json.dumps(expired), ATTEMPTS_PROP: json.dumps({"constructor": 1})}),
+            sheets=_many_task_sheets(proto_ids),
+        )
+        for tid in proto_ids:
+            leased = self.lease(ctx)
+            self.assertTrue(leased["ok"], leased)
+            self.assertFalse(leased.get("stop", False), leased)
+            self.assertEqual(len(leased["tasks"]), 1, (tid, leased))
+            task = leased["tasks"][0]
+            self.assertEqual(task["task_id"], tid)
+            if tid == "toString":
+                ck = self.post(ctx, {
+                    "action": "checkpoint", "worker_token": WORKER_TOKEN, "task_id": tid,
+                    "lease_id": task["lease_id"], "fencing_token": str(task["fencing_token"]),
+                    "checkpoint": {"progress": 1},
+                })
+                self.assertTrue(ck["ok"], ck)
+                self.assertIn("toString", json.loads(self.state(ctx)["props"][CHECKPOINTS_PROP]))
+            done = self.post(ctx, {
+                "action": "results", "worker_token": WORKER_TOKEN, "task_id": tid,
+                "lease_id": task["lease_id"], "fencing_token": str(task["fencing_token"]),
+                "status": "OK", "result": {"ok": True},
+            })
+            self.assertTrue(done["ok"], done)
+            self.assertEqual(done["status"], "DONE", done)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        self.assertEqual([r[TASK_HEADERS.index("status")] for r in st["sheets"]["TASK"][1:]], ["DONE"] * 3)
+        done_map = json.loads(st["props"][DONE_PROP])
+        self.assertEqual({v["task_id"] for v in done_map.values()}, set(proto_ids))
+
+        for action in ("handoff/cancel", "handoff/accept"):
+            res = self.post(ctx, {"action": action, "worker_token": WORKER_TOKEN, "handoff_id": "constructor"})
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["code"], "WORKER_HANDOFF_NOT_FOUND", (action, res))
+            self.assertNotEqual(res["code"], "INTERNAL_ERROR")
+
+        # TASK 상태 전이 맵에서도 프로토타입 키(current status = constructor)를 조회하지 않는다
+        sheets2 = _base_sheets()
+        sheets2["TASK"][1][TASK_HEADERS.index("status")] = "constructor"
+        ctx2 = self.make_ctx(sheets=sheets2)
+        res = self.post(ctx2, {
+            "api_key": PICKLE_KEY, "action": "update_row", "sheet": "TASK", "id": "T-001",
+            "actor_ai": "Pickle", "data": {"status": "OPEN"},
+        })
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["code"], "INVALID_TRANSITION", res)
+
+        # "__proto__" 로 action 을 숨겨 프로토타입 체인에서 읽히게 하는 요청은 거부된다(MISSING_ACTION)
+        ctx3 = self.make_ctx()
+        res = self.post(ctx3, {"api_key": SHARED_KEY, "__proto__": {"action": "info"}})
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["code"], "MISSING_ACTION", res)
+
+    # ---- PKL2-RP-049 P3-05: retry_after_seconds 상한 클램프 ----
+    def test_retry_after_seconds_is_clamped_to_window_bounds(self):
+        ctx = self.make_ctx()
+        now_ms = int(ctx.eval("Date.now()"))
+        # 시계 역행(첫 실패 시각이 미래): 계산값 900초 → 600초로 클램프
+        ahead = json.dumps({"count": 10, "first_at_ms": now_ms + 300_000})
+        self.control(ctx, cache={"LAB_AUTH_FAIL_API": ahead})
+        blocked = self.info(ctx)
+        self.assertEqual(blocked["code"], "AUTH_RATE_LIMITED")
+        self.assertEqual(blocked["retry_after_seconds"], 600)
+
+        # 창 종료 직전: 하한 1초 이상, 상한 600초 이하
+        nearly = json.dumps({"count": 10, "first_at_ms": now_ms - 598_000})
+        self.control(ctx, cache={"LAB_AUTH_FAIL_API": nearly})
+        blocked = self.info(ctx)
+        self.assertEqual(blocked["code"], "AUTH_RATE_LIMITED")
+        self.assertGreaterEqual(blocked["retry_after_seconds"], 1)
+        self.assertLessEqual(blocked["retry_after_seconds"], 600)
+
+        # 실패 기록 TTL 도 600초 상한으로 클램프
+        ctx = self.make_ctx()
+        now_ms = int(ctx.eval("Date.now()"))
+        self.control(ctx, cache={"LAB_AUTH_FAIL_API": json.dumps({"count": 5, "first_at_ms": now_ms + 300_000})})
+        res = self.info(ctx, api_key="wrong_key_attempt_value_0001")
+        self.assertEqual(res["code"], "UNAUTHORIZED")
+        st = self.state(ctx)
+        self.assertEqual(st["cacheTtl"]["LAB_AUTH_FAIL_API"], 600)
 
 
 if __name__ == "__main__":

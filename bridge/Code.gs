@@ -48,6 +48,17 @@
  *      10분 내 10회 초과 시 AUTH_RATE_LIMITED 로 일시 거부(종류별 API 키/작업자 토큰 분리).
  *      성공/실패 감사 로그는 키 종류·사유 코드만 남기고 키/토큰/해시 값은 절대 남기지 않는다.
  *
+ *  ★ v1.4.2-fix 변경 — PKL3-RP-073 (F-01 P2·F-02·F-03) / PKL2-RP-049 P3 보강
+ *    - [F-01] trimWorkerLedgerMap_: DONE·HANDOFFS·CHECKPOINTS 원장 맵을 saveWorkerPropMaps_ 직전에
+ *      엔트리 수 상한과 UTF-8 바이트 예산(MAX_STATE_PROP_TRIM_BYTES=7200) 안으로 오래된 것부터 정리한다.
+ *      정상 완료 40~65건 이상에서 8KB 가드가 먼저 걸려 WORKER_STATE_TOO_LARGE + STOP 이 되던 문제 해결.
+ *      마지막 1건은 지우지 않므로 단일 엔트리 초과·LEASES/ATTEMPTS 는 기존처럼 fail-closed.
+ *    - [F-02] assertCheckpointSize_/assertLedgerEntrySize_: checkpoint(≤4,096B)·원장 단일 엔트리(≤6,144B)
+ *      를 입력 단계에서 UTF-8 바이트로 검사해 TOO_LARGE+STOP 대신 FIELD_TOO_LONG 으로 사전 거부.
+ *    - [F-03] ownGet_/toNullProtoMap_: 상태 맵·rowById 를 Object.create(null) 로 돌리고 라우트·전이 맵
+ *      조회를 own property 로 제한해 "__proto__"/"constructor"/"toString" 키로 INTERNAL_ERROR 가 나지 않는다.
+ *    - [P3] retry_after_seconds 1~600 클램프, WORKER_STATE_UNSERIALIZABLE 도 STOP 전환.
+ *
  *  ★ v1.4.1 변경 — P0 #2~#4 보강·STOP fail-closed (GPT-DEV-038 / MUSE1-RP-001)
  *    - [P0 #2] 일반 API 키의 워커 작업 투입 차단: TASK append 에서 task_type 이
  *      ALLOWED_TASKS(status_check/sandbox_test_file/safe_compute)이면 공용 LAB_API_KEY
@@ -153,7 +164,13 @@ const CONFIG = {
     MAX_HANDOFFS: 20,
     MAX_CHECKPOINTS: 20,
     // v1.4.2 (b): Apps Script 속성 값 한도 9KB 전에 8KB(UTF-8 바이트)에서 거부한다
-    MAX_STATE_PROP_BYTES: 8 * 1024
+    MAX_STATE_PROP_BYTES: 8 * 1024,
+    // v1.4.2-fix (PKL3-RP-073 F-01): DONE/HANDOFFS/CHECKPOINTS 원장 맵은 저장 전에 오래된 엔트리부터 정리해
+    // 이 예산(UTF-8 바이트) 안에 넣는다 — 8KB 가드보다 먼저 쌓여 정상 완료가 멈추는 문제를 막는다.
+    MAX_STATE_PROP_TRIM_BYTES: 7200,
+    // v1.4.2-fix (PKL3-RP-073 F-02): 입력 단계에서 거부할 단일 엔트리·체크포인트 상한(UTF-8 바이트)
+    MAX_LEDGER_ENTRY_BYTES: 6144,
+    MAX_CHECKPOINT_BYTES: 4096
   },
 
   // v1.4.2 (d): 인증 실패 레이트 리밋 (CacheService 카운터, 종류별 분리)
@@ -327,7 +344,9 @@ function handleRequest_(e, method) {
 
     // v1.2 작업자 큐 라우트 (api_key 가 아니라 단기 worker_token 으로 인증)
     // v1.3: POST JSON 본문의 worker_token 으로만 인증한다. URL 쿼리 토큰은 거부한다.
-    const workerRoute = WORKER_ROUTES[action];
+    // v1.4.2-fix (PKL3-RP-073 F-03): own property 만 본다 — action="constructor"/"__proto__"/"toString" 이
+    // Object.prototype 값을 작업자 라우트로 오인하지 않게 한다.
+    const workerRoute = ownGet_(WORKER_ROUTES, action, null);
     if (workerRoute) {
       if (has_(query, 'worker_token') || has_(query, 'token')) {
         throw new AppError('WORKER_TOKEN_IN_QUERY', 'worker_token 은 URL 쿼리로 보낼 수 없습니다. POST JSON 본문(worker_token 필드)으로만 보내세요.', {});
@@ -434,7 +453,9 @@ function parsePostBody_(e) {
 function extractParts_(e) {
   const query = queryParams_(e);
   const body = parsePostBody_(e);
-  const merged = Object.assign({}, query, body);
+  // v1.4.2-fix (PKL3-RP-073 F-03): 본문의 "__proto__" 같은 키가 Object.assign 의 __proto__ setter 로
+  // 머지 객체의 프로토타입을 바꾸지 않도록 null-prototype 객체에 복사한다.
+  const merged = Object.assign(Object.create(null), query, body);
 
   // data / filters 가 문자열로 이중 인코딩되어 온 경우 허용
   if (typeof merged.data === 'string' && merged.data.trim().charAt(0) === '{') {
@@ -557,8 +578,8 @@ function authFailureState_(kind) {
   let parsed = null;
   try { parsed = JSON.parse(String(raw)); } catch (e) { parsed = null; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { count: 0, first_at_ms: 0 };
-  const count = Number(parsed.count || 0);
-  const first = Number(parsed.first_at_ms || 0);
+  const count = Number(ownGet_(parsed, 'count', 0));
+  const first = Number(ownGet_(parsed, 'first_at_ms', 0));
   if (!isFinite(count) || count < 0 || Math.floor(count) !== count || !isFinite(first) || first < 0) {
     return { count: 0, first_at_ms: 0 };
   }
@@ -570,7 +591,8 @@ function authGuardCheck_(kind) {
   const now = Date.now();
   const windowMs = CONFIG.AUTH_GUARD.WINDOW_SECONDS * 1000;
   if (state.count >= CONFIG.AUTH_GUARD.MAX_FAILURES && state.first_at_ms > 0 && now - state.first_at_ms < windowMs) {
-    const retryAfter = Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000));
+    // v1.4.2-fix (PKL2-RP-049 P3-05): 시계 역행 등으로 계산값이 창(600초)을 넘지 않도록 1~WINDOW_SECONDS 로 클램프
+    const retryAfter = Math.min(CONFIG.AUTH_GUARD.WINDOW_SECONDS, Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000)));
     authAudit_('blocked', kind === 'worker' ? 'worker_token' : 'api_key', 'AUTH_RATE_LIMITED');
     throw new AppError('AUTH_RATE_LIMITED', '인증 실패가 짧은 시간에 너무 많습니다(' + CONFIG.AUTH_GUARD.WINDOW_SECONDS + '초 내 최대 ' + CONFIG.AUTH_GUARD.MAX_FAILURES + '회). ' + retryAfter + '초 뒤 다시 시도하세요.', { retryable: true, retry_after_seconds: retryAfter });
   }
@@ -591,7 +613,8 @@ function authGuardRecordFailure_(kind) {
       ttl = CONFIG.AUTH_GUARD.WINDOW_SECONDS;
     } else {
       next = { count: state.count + 1, first_at_ms: state.first_at_ms };
-      ttl = Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000));
+      // v1.4.2-fix (PKL2-RP-049 P3-05): Cache TTL 도 창(600초) 상한으로 클램프
+      ttl = Math.min(CONFIG.AUTH_GUARD.WINDOW_SECONDS, Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000)));
     }
     cache.put(key, JSON.stringify(next), ttl);
   } catch (e) { /* 기록 실패가 원래 인증 오류를 덮지 않는다 */ }
@@ -614,6 +637,21 @@ function secureEquals_(a, b) {
  * ========================================================================== */
 function has_(obj, key) {
   return obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
+}
+// v1.4.2-fix (PKL3-RP-073 F-03): 프로토타입 체인(Object.prototype)을 보지 않고 own property 만 조회한다.
+function ownGet_(obj, key, fallback) {
+  if (obj === null || obj === undefined) return fallback;
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : fallback;
+}
+// v1.4.2-fix (PKL3-RP-073 F-03): 상태 맵을 프로토타입 없는 객체로 복사한다 —
+// "__proto__"/"constructor"/"toString" 같은 키를 조회해도 Object.prototype 이 나오지 않는다.
+function toNullProtoMap_(obj) {
+  const out = Object.create(null);
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    Object.defineProperty(out, keys[i], { value: obj[keys[i]], enumerable: true, writable: true, configurable: true });
+  }
+  return out;
 }
 function upper_(v) { return String(v === null || v === undefined ? '' : v).trim().toUpperCase(); }
 function low_(v) { return String(v === null || v === undefined ? '' : v).trim().toLowerCase(); }
@@ -1067,7 +1105,7 @@ function buildFilters_(params, headers) {
 function matchesFilters_(obj, filters) {
   for (let i = 0; i < filters.length; i++) {
     const f = filters[i];
-    const v = obj[f.column];
+    const v = ownGet_(obj, f.column, undefined);
     const sv = (v === undefined || v === null) ? '' : String(v).trim().toLowerCase();
     if (f.allowed.indexOf(sv) < 0) return false;
   }
@@ -1730,7 +1768,7 @@ function actionUpdateRow_(params, ctx) {
   }
 
   // ---- 0원 가드레일 ----
-  const zeroFields = ZERO_COST_FIELDS[sheetKey] || [];
+  const zeroFields = ownGet_(ZERO_COST_FIELDS, sheetKey, []);
   zeroFields.forEach(function (f) {
     if (has_(clean, f)) clean[f] = assertZeroBudget_(f, clean[f]);
   });
@@ -1772,7 +1810,7 @@ function actionUpdateRow_(params, ctx) {
       if (CONFIG.TASK_STATUSES.indexOf(newStatus) < 0) {
         throw new AppError('INVALID_STATUS', '알 수 없는 TASK status: "' + newStatus + '". 가능한 값: ' + CONFIG.TASK_STATUSES.join(', '));
       }
-      const allowedNext = CONFIG.TASK_TRANSITIONS[upper_(current.status)] || [];
+      const allowedNext = ownGet_(CONFIG.TASK_TRANSITIONS, upper_(current.status), []);
       if (allowedNext.indexOf(newStatus) < 0) {
         throw new AppError('INVALID_TRANSITION', 'TASK 상태 전이 불가: ' + current.status + ' → ' + newStatus + '. 가능한 다음 상태: ' + (allowedNext.join(', ') || '없음'), { allowed_next: allowedNext, current_status: current.status });
       }
@@ -1821,7 +1859,7 @@ function actionUpdateRow_(params, ctx) {
         throw new AppError('INVALID_STATUS', '알 수 없는 DEBATE resolution_status: "' + newRs + '". 가능한 값: ' + CONFIG.DEBATE_STATUSES.join(', '));
       }
       const cur = upper_(current.resolution_status) || 'OPEN';
-      const allowedNext = CONFIG.DEBATE_TRANSITIONS[cur] || [];
+      const allowedNext = ownGet_(CONFIG.DEBATE_TRANSITIONS, cur, []);
       if (allowedNext.indexOf(newRs) < 0) {
         throw new AppError('INVALID_TRANSITION', 'DEBATE 상태 전이 불가: ' + cur + ' → ' + newRs + '. 가능한 다음 상태: ' + (allowedNext.join(', ') || '없음'), { allowed_next: allowedNext, current_status: cur });
       }
@@ -2078,7 +2116,8 @@ function workerStateCorrupt_(propName, reason) {
 
 function workerPropMap_(propName) {
   const raw = PropertiesService.getScriptProperties().getProperty(propName);
-  if (raw === null || raw === undefined || String(raw).trim() === '') return {};
+  // v1.4.2-fix (PKL3-RP-073 F-03): 빈 맵도 프로토타입 없는 객체로 돌려준다.
+  if (raw === null || raw === undefined || String(raw).trim() === '') return Object.create(null);
   let obj;
   try {
     obj = JSON.parse(String(raw));
@@ -2088,7 +2127,8 @@ function workerPropMap_(propName) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     return workerStateCorrupt_(propName, 'not_object');
   }
-  return obj;
+  // v1.4.2-fix (PKL3-RP-073 F-03): "__proto__"/"constructor"/"toString" 키를 조회해도 Object.prototype 이 나오지 않는다.
+  return toNullProtoMap_(obj);
 }
 
 // UTF-8 바이트 길이 (Apps Script 속성 9KB 한도는 바이트 기준으로 보수적으로 계산)
@@ -2110,7 +2150,10 @@ function serializeWorkerState_(propName, obj) {
   try {
     serialized = JSON.stringify(obj || {});
   } catch (e) {
-    throw new AppError('WORKER_STATE_UNSERIALIZABLE', '작업자 상태 ' + String(propName) + ' 를 직렬화할 수 없습니다.', {});
+    // v1.4.2-fix (PKL2-RP-049 P3-02): 직렬화 불가 상태도 다른 상태 오류와 같이 STOP 으로 fail-closed 한다.
+    try { PropertiesService.getScriptProperties().setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE'); } catch (ignore) { /* noop */ }
+    try { Logger.log('WORKER_STATE_UNSERIALIZABLE prop=' + String(propName)); } catch (ignore2) { /* noop */ }
+    throw new AppError('WORKER_STATE_UNSERIALIZABLE', '작업자 상태 ' + String(propName) + ' 를 직렬화할 수 없습니다. LAB_WORKER_STOP=TRUE 로 전환했습니다.', { state_prop: String(propName) });
   }
   if (serialized === undefined || serialized === null) serialized = '{}';
   const bytes = utf8ByteLength_(serialized);
@@ -2124,6 +2167,75 @@ function serializeWorkerState_(propName, obj) {
   return serialized;
 }
 
+// v1.4.2-fix (PKL3-RP-073 F-01): DONE/HANDOFFS/CHECKPOINTS 처럼 개별 엔트리 원장 맵은 8KB 가드 전에
+// 오래된 엔트리부터 정리한다. 엔트리 수 상한(MAX_DONE_ENTRIES 등)과 UTF-8 바이트 예산(MAX_STATE_PROP_TRIM_BYTES)을
+// 함께 적용한다. 마지막 1건은 지우지 않으므로, 단일 엔트리 자체가 한도를 넘으면 기존처럼
+// WORKER_STATE_TOO_LARGE 로 fail-closed 된다. LEASES/ATTEMPTS 처럼 트림 불가한 맵은 건드리지 않는다.
+function workerLedgerTrimMeta_(propName) {
+  const name = String(propName);
+  if (name === CONFIG.WORKER.DONE_PROP) return { maxEntries: CONFIG.WORKER.MAX_DONE_ENTRIES, bySeq: false };
+  if (name === CONFIG.WORKER.HANDOFFS_PROP) return { maxEntries: CONFIG.WORKER.MAX_HANDOFFS, bySeq: false };
+  if (name === CONFIG.WORKER.CHECKPOINTS_PROP) return { maxEntries: CONFIG.WORKER.MAX_CHECKPOINTS, bySeq: true };
+  return null;
+}
+
+function trimWorkerLedgerMap_(propName, obj) {
+  const meta = workerLedgerTrimMeta_(propName);
+  if (!meta || !obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  let removed = 0;
+  let keys = Object.keys(obj);
+  while (keys.length > meta.maxEntries) {
+    delete obj[keys.shift()];
+    removed++;
+  }
+  if (meta.bySeq && keys.length > 1) {
+    // CHECKPOINTS 는 갱신 시 삽입 위치가 바뀌지 않으므로 seq(단조 증가) 기준으로 오래된 순서를 정한다.
+    keys = keys.slice().sort(function (a, b) {
+      const sa = Number((obj[a] && obj[a].seq) || 0);
+      const sb = Number((obj[b] && obj[b].seq) || 0);
+      return sa - sb;
+    });
+  }
+  const budget = CONFIG.WORKER.MAX_STATE_PROP_TRIM_BYTES;
+  let bytes = utf8ByteLength_(JSON.stringify(obj));
+  while (bytes > budget && keys.length > 1) {
+    delete obj[keys.shift()];
+    removed++;
+    bytes = utf8ByteLength_(JSON.stringify(obj));
+  }
+  if (removed > 0) {
+    try {
+      Logger.log('WORKER_STATE_TRIMMED prop=' + String(propName) + ' removed=' + removed + ' bytes=' + bytes + ' budget=' + budget);
+    } catch (ignore) { /* noop */ }
+  }
+  return obj;
+}
+
+// v1.4.2-fix (PKL3-RP-073 F-02): 클라이언트가 보낸 checkpoint·원장 엔트리의 크기를 입력 단계에서
+// UTF-8 바이트로 검사한다 — 저장 단계에서 WORKER_STATE_TOO_LARGE + LAB_WORKER_STOP=TRUE 로 번지는 것을 막는다.
+function serializedUtf8Bytes_(value) {
+  let text;
+  try { text = JSON.stringify(value); } catch (e) { text = undefined; }
+  if (text === undefined || text === null) return -1;
+  return utf8ByteLength_(text);
+}
+
+function assertCheckpointSize_(checkpoint, fieldName) {
+  const bytes = serializedUtf8Bytes_(checkpoint);
+  if (bytes < 0 || bytes > CONFIG.WORKER.MAX_CHECKPOINT_BYTES) {
+    throw new AppError('FIELD_TOO_LONG', fieldName + ' 가 너무 큽니다(최대 ' + CONFIG.WORKER.MAX_CHECKPOINT_BYTES + '바이트, UTF-8 기준).', { field: fieldName, bytes: bytes, limit: CONFIG.WORKER.MAX_CHECKPOINT_BYTES });
+  }
+  return bytes;
+}
+
+function assertLedgerEntrySize_(entry, fieldName) {
+  const bytes = serializedUtf8Bytes_(entry);
+  if (bytes < 0 || bytes > CONFIG.WORKER.MAX_LEDGER_ENTRY_BYTES) {
+    throw new AppError('FIELD_TOO_LONG', fieldName + ' 항목이 너무 큽니다(최대 ' + CONFIG.WORKER.MAX_LEDGER_ENTRY_BYTES + '바이트, UTF-8 기준).', { field: fieldName, bytes: bytes, limit: CONFIG.WORKER.MAX_LEDGER_ENTRY_BYTES });
+  }
+  return bytes;
+}
+
 // v1.4.2 (b): 여러 상태 맵을 전부 성공/전부 거부로 원자적으로 저장한다.
 // 1) 모든 맵을 직렬화하고 크기(8KB)를 먼저 검사 — 하나라도 넘거나 직렬화 불가면 아무 속성도 쓰지 않는다.
 // 2) 순차 저장 후 읽기 검증. 중간 실패·되읽기 불일치 시 이미 쓴 값을 이전 값으로 되돌리기(롤백)하고 실패로 처리.
@@ -2135,7 +2247,8 @@ function saveWorkerPropMaps_(updates) {
   const prev = {};
   for (let i = 0; i < list.length; i++) {
     const name = String(list[i].name);
-    const value = serializeWorkerState_(name, list[i].obj);
+    // v1.4.2-fix (PKL3-RP-073 F-01): 원장 맵(DONE/HANDOFFS/CHECKPOINTS)은 직렬화 전에 예산 안으로 정리한다.
+    const value = serializeWorkerState_(name, trimWorkerLedgerMap_(name, list[i].obj));
     prepared.push({ name: name, value: value });
     prev[name] = props.getProperty(name);
   }
@@ -2458,7 +2571,9 @@ function workerLeaseTasks_(workerId, agentId, limit) {
   const now = Date.now();
 
   // 만료 lease 회수: 조용히 끊긴 시도도 1회로 센다 (무한 재시도 금지)
-  const rowById = {};
+  // v1.4.2-fix (PKL3-RP-073 F-03): 프로토타입 없는 맵 — task_id "constructor"/"__proto__"/"toString" 이
+  // Object.prototype 값으로 조회되어 getRange(객체) → INTERNAL_ERROR 가 되는 것을 막는다.
+  const rowById = Object.create(null);
   for (let r = 1; r < values.length; r++) {
     const id = str_(values[r][cId]);
     if (id) rowById[id] = r + 1;
@@ -2576,7 +2691,8 @@ function workerCheckpoint_(params, auth) {
   const leaseId = workerRequireLeaseId_(params);
   const taskId = str_(params.task_id);
   const checkpoint = (params.checkpoint && typeof params.checkpoint === 'object' && !Array.isArray(params.checkpoint)) ? params.checkpoint : {};
-  if (JSON.stringify(checkpoint).length > 16000) throw new AppError('FIELD_TOO_LONG', 'checkpoint 가 너무 큽니다 (최대 16KB).', {});
+  // v1.4.2-fix (PKL3-RP-073 F-02): 문자 수 대신 UTF-8 바이트 상한으로 입력 단계에서 거부한다.
+  assertCheckpointSize_(checkpoint, 'checkpoint');
   return mutate_(function () {
     const now = Date.now();
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
@@ -2589,8 +2705,13 @@ function workerCheckpoint_(params, auth) {
     workerCheckFencing_(lease, params.fencing_token);
     const props = PropertiesService.getScriptProperties();
     const seq = (Number(props.getProperty(CONFIG.WORKER.CKPT_SEQ_PROP) || '0') || 0) + 1;
+    const record = { seq: seq, at: nowKst_(), worker_id: workerId, fencing_token: Number(lease.fencing_token || 0), data: checkpoint };
+    // v1.4.2-fix (PKL3-RP-073 F-02): 저장 전에 단일 엔트리 크기를 검사해 FIELD_TOO_LONG 으로 사전 거부한다.
+    assertLedgerEntrySize_(record, 'checkpoint');
     props.setProperty(CONFIG.WORKER.CKPT_SEQ_PROP, String(seq));
-    checkpoints[found.task_id] = { seq: seq, at: nowKst_(), worker_id: workerId, fencing_token: Number(lease.fencing_token || 0), data: checkpoint };
+    // v1.4.2-fix (F-01): 최신 체크포인트가 항상 뒤(최근)로 오도록 기존 키를 지우고 다시 넣는다.
+    delete checkpoints[found.task_id];
+    checkpoints[found.task_id] = record;
     const keys = Object.keys(checkpoints);
     while (keys.length > CONFIG.WORKER.MAX_CHECKPOINTS) { delete checkpoints[keys.shift()]; }
     lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
@@ -2781,6 +2902,8 @@ function workerHandoff_(params, auth) {
   const toWorker = low_(params.to_worker_id || params.to_agent_id);
   const reason = str_(params.reason).slice(0, 300);
   const checkpoint = (params.checkpoint && typeof params.checkpoint === 'object' && !Array.isArray(params.checkpoint)) ? params.checkpoint : {};
+  // v1.4.2-fix (PKL3-RP-073 F-02): handoff checkpoint 도 입력 단계에서 UTF-8 바이트 상한으로 거부한다.
+  assertCheckpointSize_(checkpoint, 'checkpoint');
   return mutate_(function () {
     const now = Date.now();
     const leases = workerPropMap_(CONFIG.WORKER.LEASES_PROP);
@@ -2806,7 +2929,7 @@ function workerHandoff_(params, auth) {
     if (Number(lease.expires_at_ms || 0) <= now) throw new AppError('WORKER_LEASE_EXPIRED', 'lease 가 만료되었습니다 — 다시 poll 하세요.', {});
     const fencing = workerCheckFencing_(lease, fencingRaw);
     const handoffId = 'wh_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20);
-    handoffs[handoffId] = {
+    const record = {
       handoff_id: handoffId,
       task_id: tid,
       lease_id: lease.lease_id,
@@ -2824,6 +2947,9 @@ function workerHandoff_(params, auth) {
       accepted_by: '',
       accepted_at: ''
     };
+    // v1.4.2-fix (PKL3-RP-073 F-02): 시트 갱신·상태 저장 전에 단일 엔트리 크기를 검사한다.
+    assertLedgerEntrySize_(record, 'handoff');
+    handoffs[handoffId] = record;
     const keys = Object.keys(handoffs);
     while (keys.length > CONFIG.WORKER.MAX_HANDOFFS) { delete handoffs[keys.shift()]; }
     delete leases[tid];
