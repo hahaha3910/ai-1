@@ -6,6 +6,7 @@
 - 대상 앱: `command-center-mobile/` (기존 파일은 수정하지 않음)
 - 보강: `PKL3-RP-078` 지적 해소 — P2 `F-01`(Python `\b` vs JS `\b`), P3 `F-02`(상태 주석 정규화)·`F-03`(미포착 예외 3경로)·`F-04`(agents 30명 상한), 관찰 `E-24`(이메일 정규식 O(n²))
 - 보강2: `PKL3-RP-080` 비차단 P3 2건 마감 — `N-01`(`long-token` JS `\b` 후행 경계 완전 패리티)·`N-02`(상태 정규화 공백/하이픈·`INPROGRESS` 별칭 보완)
+- 보강3: `PKL3-RP-082` 잔여 비차단 P3 1건 마감 — `N-09`/`R3-01`(고엔트로피 `_LONG_TOKEN_RE` 시작 경계를 JS `\b`로 통일해 `redact_text`↔`app.js redactSensitive` 하이픈 경계 패리티)
 
 ## 목표와 경계
 
@@ -217,6 +218,11 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
      `'0' + '-'*42`, 31자+`-` 같은 값은 `app.js`와 똑같이 매치하지 않고 마스킹하지 않는다
      (`'0'*32 + '-'`는 32자만 마스킹하고 `-`는 남긴다). 32자+ 고엔트로피 규칙과 앱 패리티
      `long-token` 규칙 모두 숫자([0-9])가 있는 텍스트에만 적용한다(숫자가 없으면 매치 불가).
+     고엔트로피 `_LONG_TOKEN_RE`의 **시작 경계도** 같은 JS `\b` 규칙을 쓴다(`\b`는 단어문자 앞/뒤
+     어느 쪽이든 성립하므로 `(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])` 또는 `(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])`).
+     그래서 비단어문자 뒤 `-`에서 시작하지 않는다 — 토큰 앞 하이픈을 흡수하지 않고 남기며
+     (`' -' + 34자` → `' -[REDACTED]'`, 앱과 같은 스팬), 선행 하이픈을 32자 최소 길이에 합산하지
+     않는다(`'-' + 31자` → 미탐지). 앱의 `redactSensitive`와 출력·스팬이 일치한다(PKL3-RP-082 N-09/R3-01).
      휴대폰 구분자 공백도 JS `\s`와 같은 문자 집합(JS는 U+FEFF를 포함하고 Python `\s`는 제외)을 쓴다.
    - **이메일 성능**: `@`가 없는 필드는 이메일 규칙을 건너뛴다. 선행 경계 고정 + 로컬파트
      상한 64자(64자 초과 로컬파트는 별도 분기로 끝까지 마스킹) + possessive 수량자로 긴 필드의
@@ -251,8 +257,10 @@ python3 -m unittest tests.test_security -v
 테스트는 CSV·TSV·JSON 파싱, `sample_snapshot.json` 스키마 호환, 민감정보 종류별 레닥션,
 프로토타입 오염 키 무시, 72시간 경계 stale 판정, 집계 정확성, 항목 상한, CLI `--help` ·
 파일 입출력 · 빈 입력/오류 fail-closed, 보호 경로·기존 파일 보호를 확인한다.
-증거 로그는 `work/cmd-center-exporter-1222/`(초기 구현)와 `work/cmd-center-exporter-fix-1222/`
-(P2/P3 보강)에 남긴다.
+증거 로그는 `work/cmd-center-exporter-1222/`(초기 구현), `work/cmd-center-exporter-fix-1222/`
+(P2/P3 보강),
+`work/cmd-center-exporter-p3-1222/`(RP-080 N-01/N-02), `work/cmd-center-exporter-n09-1222/`
+(RP-082 N-09/R3-01: QuickJS 앱 패리티 6,292건 0 불일치 포함)에 남긴다.
 
 ## 한계
 

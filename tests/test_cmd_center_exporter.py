@@ -164,6 +164,14 @@ def _app_scan(text: str) -> list[str]:
     return sorted(set(hits))
 
 
+def _app_redact_like(text: str) -> str:
+    """app.js redactSensitive와 같은 순서·패턴으로 바꾼 결과(라벨은 [REDACTED]로 정규화)."""
+    out = text
+    for _kind, source in APP_JS_PATTERNS.items():
+        out = re.sub(source, "[REDACTED]", out)
+    return out
+
+
 def _app_scan_findings(text: str) -> list[tuple[str, str]]:
     """(kind, maskPreview) 목록 — app.js scanSensitiveText와 같은 순서·형식."""
     out: list[tuple[str, str]] = []
@@ -416,6 +424,11 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("(?![A-Za-z0-9_])", rules["long-token"].pattern)
         self.assertNotIn("(?=[A-Za-z0-9_\\-]{32,}(?![A-Za-z0-9_]))", rules["long-token"].pattern)
         self.assertIn("(?<=[A-Za-z0-9_])", exporter._LONG_TOKEN_RE.pattern)
+        # PKL3-RP-082 N-09/R3-01: 고엔트로피 _LONG_TOKEN_RE 시작 경계도 JS \b여야 한다.
+        # 예전 (?<![A-Za-z0-9_\-])는 비단어문자 뒤 '-'에서도 시작해 하이픈을 흡수·합산했다.
+        self.assertNotIn("(?<![A-Za-z0-9_\\-])", exporter._LONG_TOKEN_RE.pattern)
+        self.assertTrue(exporter._LONG_TOKEN_RE.pattern.startswith(exporter._JS_WORD_BOUNDARY))
+        self.assertIn("(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])", exporter._LONG_TOKEN_RE.pattern)
 
     def test_long_token_boundary_parity_with_app_js_on_hyphen_edges(self):
         hex32 = "0123456789abcdef0123456789abcdef"
@@ -499,6 +512,94 @@ class RedactionTests(unittest.TestCase):
             self.assertEqual(py, app, f"case {i}: {text!r}")
         self.assertEqual(py_only, 0)
         self.assertEqual(app_only, 0)
+
+    def test_long_token_start_boundary_parity_with_app_js_and_redact_text(self):
+        # PKL3-RP-082 N-09/R3-01: _LONG_TOKEN_RE 시작 경계를 JS \b로 통일 → redact_text/앱 출력 패리티.
+        tok34 = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW2x"
+        tok31 = tok34[:31]
+        hex32 = "0123456789abcdef0123456789abcdef"
+        # (a) 토큰 앞 하이픈을 흡수하지 않고 남긴다(앱과 같은 스팬·같은 출력).
+        for text, expected in (
+            (" -" + tok34, " -[REDACTED]"),
+            ("-" + tok34, "-[REDACTED]"),
+            ("--" + tok34, "--[REDACTED]"),
+            (" -" + hex32, " -[REDACTED]"),
+            ("-" + hex32, "-[REDACTED]"),
+        ):
+            redacted, count = exporter.redact_text(text)
+            self.assertEqual(redacted, expected, repr(text))
+            self.assertEqual(count, 1, repr(text))
+            self.assertEqual(redacted, _app_redact_like(text), repr(text))
+            self.assertEqual(_app_scan_findings(text), _exporter_scan_findings(text), repr(text))
+        # (b) 선행 하이픈을 32자 최소 길이에 합산하지 않는다 → 앱과 같이 미탐지.
+        for text in ("-" + tok31, " -" + tok31, "--" + tok31, " -" + hex32[:31]):
+            self.assertEqual(_app_scan_findings(text), [], repr(text))
+            self.assertEqual(_exporter_scan_findings(text), [], repr(text))
+            redacted, count = exporter.redact_text(text)
+            self.assertEqual(redacted, text, repr(text))
+            self.assertEqual(count, 0, repr(text))
+            self.assertEqual(redacted, _app_redact_like(text), repr(text))
+        # 단어문자 뒤 하이픈은 런이 단어문자에서 시작하므로 양쪽 모두 통째로 마스킹한다.
+        self.assertEqual(_app_scan_findings("a-" + tok31), _exporter_scan_findings("a-" + tok31))
+        redacted, count = exporter.redact_text("a-" + tok31)
+        self.assertEqual(redacted, "[REDACTED]", "a-" + tok31)
+        self.assertEqual(count, 1)
+        self.assertEqual(redacted, _app_redact_like("a-" + tok31))
+        # 기존 RP-080 회귀 방어 유지: '0'+'-'*42는 미탐지, 31자+'-'도 미탐지, 32자+'-'는 32자만.
+        for text in ("0" + "-" * 42, tok31 + "-"):
+            redacted, count = exporter.redact_text(text)
+            self.assertEqual(redacted, text, repr(text))
+            self.assertEqual(count, 0, repr(text))
+            self.assertEqual(redacted, _app_redact_like(text), repr(text))
+        redacted, count = exporter.redact_text(hex32 + "-")
+        self.assertEqual(redacted, "[REDACTED]-")
+        self.assertEqual(count, 1)
+        self.assertEqual(redacted, _app_redact_like(hex32 + "-"))
+
+    def test_long_token_redact_text_parity_fuzz_with_app_rules(self):
+        # PKL3-RP-082 N-09/R3-01: redact_text 출력 vs 앱 redactSensitive(정규화) 1,500건 패리티.
+        import random
+
+        rng = random.Random(2026122209)
+        body_chars = "abcdefACDEF0159___--- 0"
+        pre_ctx = ["", "값", "a", "0", "_", "-", " ", ".", "(", "가나", "!", "/", ":", "—", "\t", "Z9_", "--", " -"]
+        post_ctx = ["", "값", "a", "0", "_", "-", " ", ".", ")", "가나", "?", "/", ":", "—", "9Z_", "-x", "-1", "--", " -"]
+
+        def body(n: int) -> str:
+            chars = [rng.choice(body_chars) for _ in range(n)]
+            if not any(c.isdigit() for c in chars):
+                chars[rng.randrange(n)] = rng.choice("0123456789")
+            return "".join(chars)
+
+        mismatches = []
+        for i in range(1500):
+            shape = i % 10
+            pre, post = rng.choice(pre_ctx), rng.choice(post_ctx)
+            if shape == 0:
+                core = " -" + body(rng.randint(28, 38))
+            elif shape == 1:
+                core = "-" * rng.randint(1, 3) + body(rng.randint(28, 36))
+            elif shape == 2:
+                core = body(rng.randint(28, 38))
+            elif shape == 3:
+                core = body(rng.randint(20, 35)) + "-" * rng.randint(1, 15)
+            elif shape == 4:
+                core = "-" * rng.randint(1, 15) + body(rng.randint(20, 35))
+            elif shape == 5:
+                core = "aB3-" * rng.randint(4, 12)
+            elif shape == 6:
+                core = "0-" * rng.randint(10, 25)
+            elif shape == 7:
+                core = "01" + "-" * rng.randint(30, 50)
+            elif shape == 8:
+                core = body(rng.randint(10, 16)) + rng.choice([" ", "", "\t", "-", "--", " - ", "_", "__"]) + body(rng.randint(10, 16))
+            else:
+                core = "a-" + body(rng.randint(25, 34))
+            text = pre + core + post
+            redacted, _count = exporter.redact_text(text)
+            if redacted != _app_redact_like(text):
+                mismatches.append(text)
+        self.assertEqual(mismatches, [])
 
     def test_korean_adjacent_sk_key_and_bearer_are_redacted(self):
         secrets = _secret_values()
