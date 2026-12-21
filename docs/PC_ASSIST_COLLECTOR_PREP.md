@@ -1,7 +1,7 @@
 # PC 화면 관찰(D) 수집기·어댑터 격리 선행 개발 (`feat/d-collector-prep-1221`)
 
 > **기준**: `origin/main@0bddb7a` (무변경) · 격리 브랜치 `feat/d-collector-prep-1221`  
-> **상태**: 합성(모의) 수집기·어댑터 경계·진단 CLI·관제센터 전달 포맷터·단위/통합 테스트 완료(+ `PKL3-RP-058` P3 정리 F-09·F-10·F-11·F-03, `PKL3-RP-059` 잔여 F-04~F-08 오프라인 계약·가드 보강). 실제 Windows PC 접근·캡처·조작·시험 실행 0, `STOP=TRUE` 유지, 외부 전송 0, 비용 0원.  
+> **상태**: 합성(모의) 수집기·어댑터 경계·진단 CLI·관제센터 전달 포맷터·단위/통합 테스트 완료(+ `PKL3-RP-058` P3 정리 F-09·F-10·F-11·F-03, `PKL3-RP-059` 잔여 F-04~F-08 오프라인 계약·가드 보강, `PKL3-RP-063` P3 4건 보강 및 F-05 인메모리 범위 문서화). 실제 Windows PC 접근·캡처·조작·시험 실행 0, `STOP=TRUE` 유지, 외부 전송 0, 비용 0원.  
 > **목적**: D-PREP-01~03(`PKL1-RP-D-PREP-01`, `PKL2-RP-044`, `PKL3-RP-052`)이 지적한 "실제 Windows UIA/OCR 수집기·`pc_assist` 진입점 부재(C-01)"의 선행 코드로, Windows 전용 호출부를 어댑터 프로토콜 뒤로 격리하고 안전 경계 핵심 로직·운영 진단 진입점·관제 로그 포맷을 순수 Python으로 완성했다.
 
 ---
@@ -12,11 +12,11 @@
 | --- | --- |
 | `lab/pc_assist/collector_adapters.py` | `DesktopAdapter` 프로토콜(runtime_checkable), `AdapterStatus`, `WindowDescriptor`, `AdapterCapture`, `WindowsUiaOcrAdapter`(fail-closed 스텁). 상태 코드 `OK`, `STOP_ACTIVE`, `UNAVAILABLE_OFFLINE`, `WINDOW_NOT_FOUND`, `INVALID_INPUT`. |
 | `lab/pc_assist/synthetic_adapter.py` | 합성 창 이벤트 모델 `SyntheticWindowEvent`와 결정적 `ScriptedDesktopAdapter`. 프레임은 명시적 `advance()`/`set_frame()`으로만 이동하며 `is_live() is False`. |
-| `lab/pc_assist/collector.py` | 순수 Python 핵심 로직: `CollectorPolicy`, `CollectorRunConfig`(재시작 `after_restart` 항상 STOP=TRUE·동의 없음), `ScreenObservationCollector`, `masked_event_fingerprint`, `sanitize_observation_text`, `is_sensitive_descriptor`, `DiscardingLocalSink`. 퍼센트 안전 마스킹/재바인드 유틸 `ensure_percent_safe_mask_binding`, env STOP 헬퍼 `env_stop_state`/`env_stop_signal_active`. |
+| `lab/pc_assist/collector.py` | 순수 Python 핵심 로직: `CollectorPolicy`, `CollectorRunConfig`(재시작 `after_restart` 항상 STOP=TRUE·동의 없음), `ScreenObservationCollector`, `CollectionRateLimiter`(슬라이딩 창 + 원자적 `reserve`/`commit`/`cancel` 슬롯 예약), `masked_event_fingerprint`, `sanitize_observation_text`, `is_sensitive_descriptor`, `DiscardingLocalSink`. 퍼센트 안전 마스킹/재바인드 유틸 `ensure_percent_safe_mask_binding`, env STOP 헬퍼 `env_stop_state`/`env_stop_signal_active`. |
 | `lab/pc_assist/collector_cli.py` | 진단 CLI: `--status --json`(어댑터 가용성·STOP 기본 잠금·환경/의존성·원문 비보관 정책), `--dry-run-synthetic --json`(내장 합성 시나리오 통계). 실캡처 인자 조합은 `STOP_ACTIVE`로 거부. `--work-dir`는 `--status`와 `--dry-run-synthetic` 모두의 STOP 파일 점검 디렉터리. |
 | `lab/pc_assist/command_center_bridge.py` | `COMMAND_CENTER` 전달 포맷터(순수 함수): `build_command_center_event`, `validate_command_center_event`, `serialize_command_center_event`, `serialize_command_center_ndjson`, `mask_window_label`, `contains_sensitive_pattern`, `mask_sensitive_text`(퍼센트 안전·단독 import 대응), `CommandCenterGuardError`. |
-| `lab/pc_assist/stop_markers.py` | 읽기 전용 커스텀 STOP 마커 해석(F-04): `<work_dir>/config.json`의 `stop_file`(절대경로 그대로·상대경로 work_dir 기준·`..` 거부, worker `resolve_stop_file` 규칙)과 관례상 2차 마커 `HALT`를 검사한다. 손상·과대·잘못된 config는 fail-closed STOP. 파일 쓰기·네트워크·OS 캡처 0. |
-| `tests/test_pc_assist_collector.py` | 단위·통합 테스트 64건(기존 53 + F-04~F-08 회귀 11). 전부 합성 입력·임시 폴더만 사용. |
+| `lab/pc_assist/stop_markers.py` | 읽기 전용 커스텀 STOP 마커 해석(F-04): `<work_dir>/config.json`의 `stop_file`(절대경로 그대로·상대경로 work_dir 기준·`..` 거부, worker `resolve_stop_file` 규칙)과 관례상 2차 마커 `HALT`를 검사한다. 손상·과대·잘못된 config는 fail-closed STOP. `normalize_work_dir`가 `os.PathLike`(예: `pathlib.Path`)를 `os.fspath`로 문자열화한다(P3-1). 파일 쓰기·네트워크·OS 캡처 0. |
+| `tests/test_pc_assist_collector.py` | 단위·통합 테스트 70건(기존 64 + `PKL3-RP-063` P3 회귀 6). 전부 합성 입력·임시 폴더만 사용. |
 | `tests/test_pc_assist_collector_cli.py` | CLI·포맷터 테스트 39건(기존 37 + F-04~F-08 상태/드라인 2; 서브프로세스 CLI 실행, STOP 강제, 관제 포맷터 원문 비유출, 민감값 차단, 정적 API 가드). |
 
 기존 `lab/pc_assist/observer_poc.py`(`main@0bddb7a`, sha256 `051d29a8…`)는 **수정하지 않았다**. 수집기는 `observer_poc`의 `ObservationSession`, `EgressGate`, `observe_and_prepare_egress`, `deliver_egress_payload`, 마스킹·민감 창 목록만 재사용한다.
@@ -44,23 +44,23 @@
 3. **세션 게이트**: `session.validate(selected_window_id, now_ts)` — `STOP_ACTIVE` > `CONSENT_REVOKED` > `CONSENT_REQUIRED` > `INDICATOR_REQUIRED` > `INVALID_WINDOW_TITLE` > `INVALID_TTL`/`INVALID_TIMESTAMP` > `CLOCK_SKEW_BLOCKED` > `SESSION_EXPIRED` 순. STOP 재확인 1회 추가.
 4. **어댑터 게이트**: `is_live()`·`availability()` 검사. `UNAVAILABLE_OFFLINE`·`STOP_ACTIVE`는 그대로 차단 사유가 된다. `allow_live_adapter=True`로 실 어댑터를 허용하더라도 `require_window_binding`·`require_console_session`이 모두 켜져 있지 않으면 `LIVE_ADAPTER_HARDENING_REQUIRED`로 차단한다.
 5. **실시간 잠금 신호 필수(D-PREP C-04/C-10)**: `lock_checker`가 없으면 `LOCK_CHECKER_REQUIRED`. 호출 결과는 엄격 `bool`만 허용하며 `True`·비-bool·예외는 `WORKSTATION_LOCKED`. `gate`와 `deliver` 양쪽에 같은 `is_locked=False`·`lock_checker`를 넘긴다.
-6. **시간당/일별 수집 상한(F-05, R-P-04)**: `CollectionRateLimiter`가 전달 시각을 슬라이딩 창(1시간 3600초·1일 86400초, 경계는 strict `>`)으로 추적한다. `CollectorPolicy.max_per_hour`(기본 20)·`max_per_day`(기본 60, 0이면 전달 금지)을 넘으면 창 열거 전에 `RATE_LIMIT_HOURLY_EXCEEDED`/`RATE_LIMIT_DAILY_EXCEEDED`로 차단한다. 공유 `rate_limiter`를 넘기면 새 세션을 열어도 상한을 우회할 수 없다.
+6. **시간당/일별 수집 상한(F-05, R-P-04)**: `CollectionRateLimiter`가 전달 시각을 슬라이딩 창(1시간 3600초·1일 86400초, 경계는 strict `>`)으로 추적한다. `CollectorPolicy.max_per_hour`(기본 20)·`max_per_day`(기본 60, 0이면 전달 금지)을 넘으면 창 열거 전에 `RATE_LIMIT_HOURLY_EXCEEDED`/`RATE_LIMIT_DAILY_EXCEEDED`로 차단한다. 공유 `rate_limiter`를 넘기면 새 세션을 열어도 상한을 우회할 수 없다. 또한 전달 직전(캡처 후·게이트 전)에 `reserve()`로 슬롯을 원자적으로 예약하고 전달 성공 시 `commit()`, 차단·실패 시 `cancel()`로 반납하므로 동시에 실행되는 두 collector가 같은 `check()`를 통과해 상한을 초과하는 경합이 없다(P3-2). 예약 중인 슬롯도 `check()`·`reserve()`·`snapshot()`에 포함된다.
 7. **창 필터링**: `list_windows()`에서 세션에 바인딩된 단일 `selected_window_id`만 찾는다.
    - 없음·`exists is not True` → `WINDOW_CLOSED`(+ 세션 `revoke`)
    - 제목 원문 불일치 → `WINDOW_STATE_CHANGED`
    - 민감 앱/제목/프로세스 키워드(`BLOCKED_WINDOW_KEYWORDS`, NFKC·Cf/Cc 정규화) → `SENSITIVE_WINDOW_BLOCKED`
    - 프로세스 허용목록(`CollectorPolicy.allowed_processes`) 불일치 → `PROCESS_NOT_ALLOWED`
    - 최소화 → `WINDOW_MINIMIZED`, 포커스 이탈 → `UNFOCUSED_WINDOW`, 잠금 → `WORKSTATION_LOCKED`, 오버레이 → `OVERLAY_DETECTED`
-   - **창 신원 바인딩(F-06)**: `pid`·`start_time`·`module_path`·`hwnd`가 있거나 `require_window_binding=True`이면 유효성 검사(필수 누락 → `WINDOW_BINDING_REQUIRED`, 잘못된 값 → `WINDOW_BINDING_INVALID`) 후 최초 신원을 세션에 고정한다. 이후 같은 창 ID·제목이라도 신원이 다르면 `WINDOW_IDENTITY_CHANGED`로 즉시 차단한다(신원 값은 결과·통계에 출력하지 않는다).
-   - **RDP/WTS 원격 세션(F-08)**: `session_type`·`session_connected`·`active_console_session`·`remote_control_active`가 있거나 `require_console_session=True`이면 `session_type`은 `console`만 허용(`rdp`·`remote_session` 등 → `REMOTE_SESSION_BLOCKED`, 누락 → `REMOTE_SESSION_STATE_UNKNOWN`), `session_connected is True`·`active_console_session is True`·`remote_control_active is False`를 엄격히 요구한다.
-   - **타 창 Z-order 겹침(F-07)**: `is_occluded is True`·다른 창을 가리키는 `occluders`·목록의 다른 창이 더 낮은 `z_order`(위)로 겹치거나 기하 정보가 없으면 `OCCLUDING_WINDOW_DETECTED`, 잘못된 값은 `OCCLUSION_STATE_INVALID`.
+   - **창 신원 바인딩(F-06)**: `pid`·`start_time`·`module_path`·`hwnd`가 있거나 `require_window_binding=True`이면 유효성 검사(필수 누락 → `WINDOW_BINDING_REQUIRED`, 잘못된 값 → `WINDOW_BINDING_INVALID`) 후 최초 신원을 세션에 고정한다. 이후 같은 창 ID·제목이라도 신원이 다르면 `WINDOW_IDENTITY_CHANGED`로 즉시 차단한다(신원 값은 결과·통계에 출력하지 않는다). 한 번이라도 신원 필드가 제공되면 기본 정책(`require_window_binding=False`)에서도 sticky로 활성화되어, 이후 프레임이 필드를 생략하면 `WINDOW_BINDING_REQUIRED`로 fail-closed 차단한다(P3-3).
+   - **RDP/WTS 원격 세션(F-08)**: `session_type`·`session_connected`·`active_console_session`·`remote_control_active`가 있거나 `require_console_session=True`이면 `session_type`은 `console`만 허용(`rdp`·`remote_session` 등 → `REMOTE_SESSION_BLOCKED`, 누락 → `REMOTE_SESSION_STATE_UNKNOWN`), `session_connected is True`·`active_console_session is True`·`remote_control_active is False`를 엄격히 요구한다. 한 번이라도 세션 필드가 제공되면 기본 정책에서도 sticky로 활성화되어 이후 생략 시 `REMOTE_SESSION_STATE_UNKNOWN`으로 차단한다(P3-3).
+   - **타 창 Z-order 겹침(F-07)**: `is_occluded is True`·다른 창을 가리키는 `occluders`·목록의 다른 창이 더 낮은 `z_order`(위)로 겹치거나 기하 정보가 없으면 `OCCLUDING_WINDOW_DETECTED`, 잘못된 값은 `OCCLUSION_STATE_INVALID`. 선택 창의 `z_order`가 미상이어도 목록의 다른 창이 명시적 `z_order`를 가지면 비교를 생략하지 않고, 겹치거나 기하 미상이면 `OCCLUDING_WINDOW_DETECTED`, 잘못된 `z_order`는 `OCCLUSION_STATE_INVALID`로 fail-closed 차단한다(겹치지 않는 다른 창만 통과, P3-4).
 8. **선택 창만 캡처**: `capture_window(selected_window_id)`만 호출한다. 다른 창은 목록에 있어도 캡처·전달하지 않는다. 스냅샷 유형·바인딩·민감 창·상태·상한(`max_elements`/`max_ocr_lines` → `OBSERVATION_LIMIT_EXCEEDED`)을 재검사한다.
 9. **캡처 직후 재확인**: 세션 철회(`CONSENT_REVOKED`), STOP(`STOP_ACTIVE`), 실시간 잠금(`WORKSTATION_LOCKED`).
 10. **기준선**: 첫 정상 프레임은 전달하지 않고 메모리 기준선으로만 보관한다(`BASELINE`).
 11. **디바운스**: 마스킹·정제된 스냅샷의 SHA-256 지문(`masked_event_fingerprint`)이 직전 지문과 같고 마지막 이벤트로부터 `debounce_sec` 미만이면 `DEBOUNCED`/`DUPLICATE_EVENT`(게이트·전송 미호출). 지문은 원문 비밀값을 포함하지 않는다(전화번호 숫자가 달라도 마스킹 결과가 같으면 같은 지문).
 12. **세션 전달 상한(D-PREP C-13)**: 기본 `max_deliveries_per_session=1`. 초과 시 `SESSION_DELIVERY_LIMIT_REACHED`.
 13. **관찰→게이트 단일 경로**: `observe_and_prepare_egress(session, before, after, gate=..., now_ts=..., is_locked=..., lock_checker=...)`. `EGRESS_ALLOWED`가 아니면 차단 사유를 그대로 반환.
-14. **전달 단일 경로**: `deliver_egress_payload(session, decision, sink, ...)`. `DELIVERED`일 때만 성공 카운트·지문·기준선·전달 시각(`rate_limiter.record`)을 갱신한다. 기본 sink `DiscardingLocalSink`는 바이트 수와 SHA-256만 기록하고 원문을 보관하지 않는다(외부 전송 0).
+14. **전달 단일 경로**: `deliver_egress_payload(session, decision, sink, ...)`. `DELIVERED`일 때만 성공 카운트·지문·기준선·전달 시각(`rate_limiter.commit`)을 갱신한다. 기본 sink `DiscardingLocalSink`는 바이트 수와 SHA-256만 기록하고 원문을 보관하지 않는다(외부 전송 0).
 
 모든 `BLOCKED`는 세션을 `revoke()`하므로 같은 세션 객체를 새 수집기에 넘겨도 `CONSENT_REVOKED`로 막힌다. 재개는 새 명시 동의 세션 + 별도 승인으로만 가능하다.
 
@@ -134,11 +134,11 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 | 원본 비보관·임시 정리 | 합성 이벤트·수집기 모듈에 파일 쓰기·네트워크·OS 캡처 API 0(정적 테스트), 이미지 바이트 필드 없음 |
 | 실시간 잠금 필수(C-04/C-10) | `lock_checker` 미제공 시 `LOCK_CHECKER_REQUIRED` |
 | 프로세스 허용목록(C-05) | `CollectorPolicy.allowed_processes`(대소문자·경로 정규화). 빈 허용목록은 fail-closed(`PROCESS_NOT_ALLOWED` + 즉시 `revoke`, `PKL3-RP-057` F-02) |
-| 창 신원 바인딩(C-05, F-06) | `WindowDescriptor.pid/start_time/module_path/hwnd` 계약 + 최초 신원 고정·변경 시 `WINDOW_IDENTITY_CHANGED`. 실 OS 획득은 실 Windows 어댑터 전용 |
-| 타 창 Z-order 겹침(C-02, F-07) | `is_occluded`/`occluders`/`z_order`·`bounds` 교차 판정, 위 창 기하 미상 시 fail-closed. 실 Z-order 열거·PrintWindow는 실 Windows 어댑터 전용 |
-| RDP/WTS·원격제어(C-04/C-09, F-08) | `session_type/session_connected/active_console_session/remote_control_active` 엄격 가드(`REMOTE_SESSION_BLOCKED`·`SESSION_DISCONNECTED`·`NON_CONSOLE_SESSION`·`REMOTE_CONTROL_DETECTED`). 실 WTS/SM_REMOTESESSION 조회는 실 Windows 어댑터 전용 |
-| 커스텀 STOP 마커(F-04) | `config.json.stop_file`(worker 규칙 검증)·2차 마커 `HALT` 검사, 설정 손상 시 fail-closed |
-| 시간/일 수집 상한(F-05) | `CollectionRateLimiter` 슬라이딩 창(`max_per_hour` 20·`max_per_day` 60, 공유 가능), 창 열거 전 차단 |
+| 창 신원 바인딩(C-05, F-06) | `WindowDescriptor.pid/start_time/module_path/hwnd` 계약 + 최초 신원 고정·변경 시 `WINDOW_IDENTITY_CHANGED` + 첫 제공 후 sticky(이후 생략 시 `WINDOW_BINDING_REQUIRED`, P3-3). 실 OS 획득은 실 Windows 어댑터 전용 |
+| 타 창 Z-order 겹침(C-02, F-07) | `is_occluded`/`occluders`/`z_order`·`bounds` 교차 판정, 위 창 기하 미상·선택 창 `z_order` 미상+타 창 `z_order` 명시 겹침 시 fail-closed(P3-4). 실 Z-order 열거·PrintWindow는 실 Windows 어댑터 전용 |
+| RDP/WTS·원격제어(C-04/C-09, F-08) | `session_type/session_connected/active_console_session/remote_control_active` 엄격 가드(`REMOTE_SESSION_BLOCKED`·`SESSION_DISCONNECTED`·`NON_CONSOLE_SESSION`·`REMOTE_CONTROL_DETECTED`) + 첫 제공 후 sticky(P3-3). 실 WTS/SM_REMOTESESSION 조회는 실 Windows 어댑터 전용 |
+| 커스텀 STOP 마커(F-04) | `config.json.stop_file`(worker 규칙 검증)·2차 마커 `HALT` 검사, 설정 손상 시 fail-closed. `os.PathLike` `work_dir`도 `normalize_work_dir`로 정규화해 감지(P3-1) |
+| 시간/일 수집 상한(F-05) | `CollectionRateLimiter` 슬라이딩 창(`max_per_hour` 20·`max_per_day` 60, 공유 가능), 창 열거 전 차단 + 전달 전 원자적 슬롯 예약/확정(P3-2). 상태는 인메모리(§7.1 F05-12) |
 | 창 종료 감지(C-06) | `exists is not True`·목록 부재·캡처 `WINDOW_NOT_FOUND` → `WINDOW_CLOSED`, 즉시 `revoke` |
 | 사각형 전체 화면 캡처 금지(C-02) | 어댑터는 대상 창 스냅샷만 반환하도록 설계. 실제 Win 캡처 코드는 이 단계에 없음 |
 | 진단 CLI·관제 로그 비유출 | CLI `--status`/`--dry-run-synthetic`의 모든 인자 조합에서 실캡처 0·`STOP_ACTIVE` 유지. 관제 이벤트는 닫힌 키 허용목록·ASCII 전용·불투명 라벨·동적 `forbidden_tokens` 가드로 원문/비밀/PII 1바이트도 미포함 |
@@ -162,6 +162,21 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 
 ---
 
+### 7.1 `PKL3-RP-063` P3 4건 보강 및 F-05 인메모리 범위 문서화
+
+`PKL3-RP-063`(독립 검증, 58 PASS·0 FAIL·6 GAP)이 남긴 비차단 P3 4건(항목 5개)을 보강하고 문서화 GAP 1건(F05-12)을 아래에 명확히 한다. 실제 Windows OS 호출은 여전히 0건이다.
+
+| 항목 | 내용 | 처리 |
+| --- | --- | --- |
+| P3-1 (`F04-12`) `os.PathLike` `work_dir`에서 커스텀 STOP 미감지 | `collector._stop_signal_active`가 `isinstance(work_dir, str)` 검사에서 `pathlib.Path` 등을 기본 work_dir로 대체해 `<wd>/HALT`·`config.stop_file` 마커를 놓쳤다 | `stop_markers.normalize_work_dir`가 `os.PathLike`를 `os.fspath`로 문자열화(비-`str` 결과·공백·제어문자는 `None`)하고 `custom_stop_status`·`collector._stop_signal_active`가 이를 사용한다. `collector.py`의 `os` 사용은 기존 `os.environ`만 유지한다(정적 AST 가드) |
+| P3-2 (`F05-13`) 공유 limiter `check()`/`record()` 비원자성 | 두 collector가 같은 limiter로 동시에 `check()`를 통과해 `max_per_hour=1`에서 둘 다 전달(snapshot 2)할 수 있었다 | `CollectionRateLimiter.reserve()`가 락 안에서 상한 검사와 슬롯 예약을 원자적으로 수행하고, collector는 전달 직전에 예약한 뒤 전달 성공 시 `commit()`, 차단·실패 시 `cancel()`한다. 예약 중인 슬롯도 `check()`·`reserve()`·`snapshot()`에 포함되어 동시 실행에서도 상한을 초과하지 않는다(기존 `check()`는 비변형 유지) |
+| P3-3 (`F06-07`·`F08-09`) 기본 정책에서 첫 프레임 신원/세션 필드 공급 후 생략 시 가드 해제 | `require_window_binding=False`·`require_console_session=False` 기본 정책에서 첫 프레임이 유효 신원·console 세션을 공급해도 다음 프레임이 필드를 생략하면 `BASELINE→DELIVERED`가 됐다 | collector에 sticky 플래그(`_binding_guard_sticky`, `_session_guard_sticky`)를 두어 한 번이라도 신원/세션 필드가 제공되면 기본 정책에서도 이후 생략을 `WINDOW_BINDING_REQUIRED`·`REMOTE_SESSION_STATE_UNKNOWN`으로 fail-closed 차단한다. 필드를 한 번도 제공하지 않는 기존 합성 시나리오는 그대로 동작한다 |
+| P3-4 (`F07-08`) 선택 창 `z_order` 미상 시 타 창 비교 생략 | 선택 창 `z_order=None`이고 다른 창 `z_order=0`·겹침이면 비교 없이 `BASELINE`을 반환했다 | 선택 창 `z_order`가 미상이어도 다른 창에 명시적 `z_order`가 있으면 비교를 생략하지 않는다: 겹치거나 기하 미상이면 `OCCLUDING_WINDOW_DETECTED`, 다른 창 `z_order`가 잘못되면 `OCCLUSION_STATE_INVALID`. 겹치지 않는 다른 창만 통과시킨다 |
+
+**F05-12 (문서화 GAP, 결함 아님) — limiter 상태는 인메모리뿐이다**: `CollectionRateLimiter`는 `_timestamps`·예약 슬롯을 프로세스 메모리에만 보관하며 파일·DB 등 영속 저장이 없다. 따라서 새 `CollectionRateLimiter()` 인스턴스, 공유하지 않은 새 collector, 프로세스·런처 재시작 시 카운터가 0으로 초기화된다(같은 limiter를 공유하는 세션·thread 사이에서만 상한이 유지된다). 운영 러너는 프로세스당 하나의 limiter를 만들어 모든 collector에 주입하고 `now_ts`에 실제 시각을 전달해야 하며(P3-2의 원자적 예약은 공유 limiter 전제), 러너 재시작 사이에도 상한을 유지해야 하면 영속 저장은 별도 운영 변경으로 구현해야 한다. 이 선행 커밋은 영속화를 포함하지 않는다.
+
+---
+
 ## 8. 남은 한계 (실제 D 전 별도 승인·후속)
 
 - 실제 Windows UIA/OCR/캡처 구현과 W-01~W-12 실증은 **미수행(NO-GO)** — 이 선행 단계는 합성 어댑터만 검증한다.
@@ -177,8 +192,8 @@ python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json
 ```bash
 cd <repo>
 python3 -m unittest tests.test_pc_assist_collector_cli -v   # 39 tests OK
-python3 -m unittest tests.test_pc_assist_collector -v       # 64 tests OK
-python3 -m unittest discover -s tests -p "test_*.py"       # 전체 748 tests OK
+python3 -m unittest tests.test_pc_assist_collector -v       # 70 tests OK
+python3 -m unittest discover -s tests -p "test_*.py"       # 전체 754 tests OK
 python3 -m unittest tests.test_security -v                 # 2 tests OK (비밀 스캔 0)
 python3 -m lab.pc_assist.collector_cli --status --json
 python3 -m lab.pc_assist.collector_cli --dry-run-synthetic --json

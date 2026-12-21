@@ -48,7 +48,7 @@ from lab.pc_assist.observer_poc import (
     observe_and_prepare_egress,
     sanitize_element_value,
 )
-from lab.pc_assist.stop_markers import custom_stop_signal_active
+from lab.pc_assist.stop_markers import custom_stop_signal_active, normalize_work_dir
 
 DEFAULT_DEBOUNCE_SEC = 2.0
 DEFAULT_MAX_ELEMENTS = 2000
@@ -293,8 +293,11 @@ def _stop_signal_active(session: ObservationSession) -> bool:
     except Exception:
         return True
     try:
-        work_dir = session.work_dir
-        if not isinstance(work_dir, str) or not work_dir.strip():
+        # ``normalize_work_dir`` converts ``os.PathLike`` (e.g. pathlib.Path) with
+        # ``os.fspath`` so a Path work_dir never falls back to the default directory
+        # and drops the custom config.stop_file / HALT marker (PKL3-RP-063 P3-1).
+        work_dir = normalize_work_dir(session.work_dir)
+        if work_dir is None:
             work_dir = _get_default_work_dir()
         if custom_stop_signal_active(work_dir):
             return True
@@ -454,6 +457,12 @@ class CollectionRateLimiter:
         self._max_per_hour = max_per_hour
         self._max_per_day = max_per_day
         self._timestamps: list[float] = []
+        # Pending delivery slots reserved atomically by ``reserve`` (PKL3-RP-063 P3-2).
+        # A pending slot counts toward the caps until ``commit`` records it or
+        # ``cancel`` releases it, so concurrent collectors sharing this limiter cannot
+        # both pass ``check`` before either records a delivery.
+        self._reservations: dict[int, float] = {}
+        self._next_reservation_id = 0
         self._lock = threading.Lock()
 
     @property
@@ -473,19 +482,33 @@ class CollectionRateLimiter:
     def _prune_locked(self, now_ts: float) -> None:
         cutoff = now_ts - DAY_SECONDS
         self._timestamps = [stamp for stamp in self._timestamps if stamp > cutoff]
+        if self._reservations:
+            self._reservations = {
+                token: stamp for token, stamp in self._reservations.items() if stamp > cutoff
+            }
+
+    def _counts_locked(self, now_ts: float) -> tuple[int, int]:
+        """Return ``(last_hour, last_day)`` counts including pending reservations."""
+        hour_cutoff = now_ts - HOUR_SECONDS
+        recorded_hour = sum(1 for stamp in self._timestamps if stamp > hour_cutoff)
+        pending_hour = sum(1 for stamp in self._reservations.values() if stamp > hour_cutoff)
+        day_count = len(self._timestamps) + len(self._reservations)
+        return recorded_hour + pending_hour, day_count
+
+    def _cap_reason_locked(self, now_ts: float) -> str | None:
+        hour_count, day_count = self._counts_locked(now_ts)
+        if day_count >= self._max_per_day:
+            return "RATE_LIMIT_DAILY_EXCEEDED"
+        if hour_count >= self._max_per_hour:
+            return "RATE_LIMIT_HOURLY_EXCEEDED"
+        return None
 
     def check(self, now_ts: Any) -> str | None:
         """Return a block reason when the next delivery would exceed a cap."""
         now = self._validated_ts(now_ts)
         with self._lock:
             self._prune_locked(now)
-            day_count = len(self._timestamps)
-            hour_count = sum(1 for stamp in self._timestamps if stamp > now - HOUR_SECONDS)
-        if day_count >= self._max_per_day:
-            return "RATE_LIMIT_DAILY_EXCEEDED"
-        if hour_count >= self._max_per_hour:
-            return "RATE_LIMIT_HOURLY_EXCEEDED"
-        return None
+            return self._cap_reason_locked(now)
 
     def record(self, now_ts: Any) -> None:
         now = self._validated_ts(now_ts)
@@ -493,17 +516,55 @@ class CollectionRateLimiter:
             self._prune_locked(now)
             self._timestamps.append(now)
 
+    def reserve(self, now_ts: Any) -> tuple[str | None, int | None]:
+        """Atomically check the caps and reserve one delivery slot (P3-2).
+
+        Returns ``(reason, None)`` when a cap is reached, or ``(None, token)`` when a
+        slot was reserved. The slot stays pending (and counts toward the caps) until
+        :meth:`commit` records the delivery timestamp or :meth:`cancel` releases it.
+        """
+        now = self._validated_ts(now_ts)
+        with self._lock:
+            self._prune_locked(now)
+            reason = self._cap_reason_locked(now)
+            if reason is not None:
+                return reason, None
+            self._next_reservation_id += 1
+            token = self._next_reservation_id
+            self._reservations[token] = now
+            return None, token
+
+    def commit(self, token: Any) -> bool:
+        """Convert a pending reservation into a recorded delivery timestamp."""
+        with self._lock:
+            if isinstance(token, bool) or not isinstance(token, int):
+                return False
+            stamp = self._reservations.pop(token, None)
+            if stamp is None:
+                return False
+            self._timestamps.append(stamp)
+            return True
+
+    def cancel(self, token: Any) -> bool:
+        """Release a pending reservation without recording a delivery."""
+        with self._lock:
+            if isinstance(token, bool) or not isinstance(token, int):
+                return False
+            return self._reservations.pop(token, None) is not None
+
     def snapshot(self, now_ts: Any = None) -> dict[str, int]:
         with self._lock:
+            stamps = list(self._timestamps) + list(self._reservations.values())
             if now_ts is None:
-                now = max(self._timestamps) if self._timestamps else 0.0
+                now = max(stamps) if stamps else 0.0
             else:
                 now = self._validated_ts(now_ts)
                 self._prune_locked(now)
-            hour_count = sum(1 for stamp in self._timestamps if stamp > now - HOUR_SECONDS)
+                stamps = list(self._timestamps) + list(self._reservations.values())
+            hour_count = sum(1 for stamp in stamps if stamp > now - HOUR_SECONDS)
             return {
                 "last_hour": hour_count,
-                "last_day": len(self._timestamps),
+                "last_day": len(stamps),
                 "max_per_hour": self._max_per_hour,
                 "max_per_day": self._max_per_day,
             }
@@ -679,6 +740,10 @@ class ScreenObservationCollector:
 
         self._baseline: SyntheticWindowSnapshot | None = None
         self._pinned_binding: tuple[Any, ...] | None = None
+        # Sticky guard activation (PKL3-RP-063 P3-3 / F06-07, F08-09): once the adapter
+        # supplies identity/session fields, later frames omitting them stay guarded.
+        self._binding_guard_sticky = False
+        self._session_guard_sticky = False
         self._halted_reason: str | None = None
         self._last_fingerprint: str | None = None
         self._last_event_ts: float | None = None
@@ -853,7 +918,10 @@ class ScreenObservationCollector:
             or (isinstance(module_path, str) and module_path != "")
             or descriptor.hwnd is not None
         )
-        if not enforced and not supplied:
+        if supplied:
+            self._binding_guard_sticky = True
+        sticky = self._binding_guard_sticky or self._pinned_binding is not None
+        if not enforced and not supplied and not sticky:
             return None
         pid = descriptor.pid
         start_time = descriptor.start_time
@@ -874,7 +942,7 @@ class ScreenObservationCollector:
             )
         )
         if not valid:
-            if enforced and not supplied:
+            if (enforced or sticky) and not supplied:
                 return "WINDOW_BINDING_REQUIRED"
             return "WINDOW_BINDING_INVALID"
         identity = (
@@ -907,7 +975,10 @@ class ScreenObservationCollector:
             or descriptor.active_console_session is not None
             or descriptor.remote_control_active is not None
         )
-        if not enforced and not supplied:
+        if supplied:
+            self._session_guard_sticky = True
+        sticky = self._session_guard_sticky
+        if not enforced and not supplied and not sticky:
             return None
         if not isinstance(session_type, str) or not session_type.strip():
             return "REMOTE_SESSION_STATE_UNKNOWN"
@@ -952,6 +1023,25 @@ class ScreenObservationCollector:
         if descriptor.bounds is not None and sel_bounds is None:
             return "OCCLUSION_STATE_INVALID"
         if z_order is None:
+            # PKL3-RP-063 P3-4 (F07-08): the selected window's Z-order is unknown but
+            # another listed window has an explicit z_order. The comparison must not be
+            # skipped: fail closed when the other window overlaps (or geometry is
+            # unknown), and reject an invalid other z_order.
+            for other in windows:
+                if not isinstance(other, WindowDescriptor) or other.window_id == descriptor.window_id:
+                    continue
+                other_z = other.z_order
+                if other_z is None:
+                    continue
+                if isinstance(other_z, bool) or not isinstance(other_z, int) or other_z < 0:
+                    return "OCCLUSION_STATE_INVALID"
+                if sel_bounds is None or other.bounds is None:
+                    return "OCCLUDING_WINDOW_DETECTED"
+                other_bounds = _valid_bounds(other.bounds)
+                if other_bounds is None:
+                    return "OCCLUDING_WINDOW_DETECTED"
+                if _rects_overlap(sel_bounds, other_bounds):
+                    return "OCCLUDING_WINDOW_DETECTED"
             return None
         if isinstance(z_order, bool) or not isinstance(z_order, int) or z_order < 0:
             return "OCCLUSION_STATE_INVALID"
@@ -1158,20 +1248,42 @@ class ScreenObservationCollector:
             if self._delivered_count >= self._policy.max_deliveries_per_session:
                 return self._block("SESSION_DELIVERY_LIMIT_REACHED")
 
-            # 10) Observation + egress gate in a single chokepoint.
-            decision = observe_and_prepare_egress(session, before, snapshot, gate=self._gate, **gate_kwargs)
-            if decision.get("status") != "EGRESS_ALLOWED" or decision.get("allowed") is not True:
-                return self._block(str(decision.get("reason", "EGRESS_BLOCKED")))
+            # 9b) Atomic slot reservation on the (possibly shared) rate limiter
+            # (PKL3-RP-063 P3-2). Step 3b is a fail-early check; concurrent collectors
+            # must not both pass check() before either records a delivery, so reserve
+            # one slot now and commit on delivery or release on any block.
+            try:
+                reserve_reason, reservation = self._rate_limiter.reserve(now_value)
+            except Exception:
+                return self._block("RATE_LIMITER_ERROR")
+            if reserve_reason is not None or reservation is None:
+                return self._block(str(reserve_reason or "RATE_LIMITER_ERROR"))
 
-            # 11) Delivery only through the sealed single chokepoint.
-            delivery = deliver_egress_payload(session, decision, self._sink, **gate_kwargs)
-            if delivery.get("status") != "DELIVERED" or delivery.get("delivered") is not True:
-                return self._block(str(delivery.get("reason", "DELIVERY_BLOCKED")))
+            # 10) Observation + egress gate in a single chokepoint.
+            try:
+                decision = observe_and_prepare_egress(session, before, snapshot, gate=self._gate, **gate_kwargs)
+                if decision.get("status") != "EGRESS_ALLOWED" or decision.get("allowed") is not True:
+                    self._rate_limiter.cancel(reservation)
+                    return self._block(str(decision.get("reason", "EGRESS_BLOCKED")))
+
+                # 11) Delivery only through the sealed single chokepoint.
+                delivery = deliver_egress_payload(session, decision, self._sink, **gate_kwargs)
+                if delivery.get("status") != "DELIVERED" or delivery.get("delivered") is not True:
+                    self._rate_limiter.cancel(reservation)
+                    return self._block(str(delivery.get("reason", "DELIVERY_BLOCKED")))
+            except Exception:
+                try:
+                    self._rate_limiter.cancel(reservation)
+                except Exception:
+                    pass
+                raise
 
             self._delivered_count += 1
             try:
-                self._rate_limiter.record(now_value)
+                committed = self._rate_limiter.commit(reservation)
             except Exception:
+                return self._block("RATE_LIMITER_ERROR")
+            if not committed:
                 return self._block("RATE_LIMITER_ERROR")
             self._last_fingerprint = fingerprint
             self._last_event_ts = now_value

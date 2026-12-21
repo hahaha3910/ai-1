@@ -37,6 +37,28 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def normalize_work_dir(work_dir: Any) -> str | None:
+    """Return the string form of a valid ``str``/``os.PathLike`` work directory.
+
+    ``os.PathLike`` values (for example ``pathlib.Path``) are converted with
+    ``os.fspath`` so a caller never falls back to the default work directory when a
+    Path was supplied (PKL3-RP-063 P3-1 / F04-12). Returns ``None`` for unusable
+    inputs (``fspath`` failure, non-``str`` result such as ``bytes``, blank text or
+    control characters). Never touches the filesystem.
+    """
+    try:
+        if isinstance(work_dir, os.PathLike):
+            work_dir = os.fspath(work_dir)
+    except Exception:
+        return None
+    if not isinstance(work_dir, str):
+        return None
+    stripped = work_dir.strip()
+    if not stripped or _has_control_chars(stripped):
+        return None
+    return stripped
+
+
 def resolve_stop_file_marker(work_dir: str, stop_file: Any) -> tuple[str | None, str | None]:
     """Resolve ``config.stop_file`` to a marker path (worker-compatible rule).
 
@@ -127,14 +149,11 @@ def custom_stop_status(work_dir: Any, *, extra_markers: Iterable[Any] = ()) -> d
         "markers_checked": [],
     }
     try:
-        if not isinstance(work_dir, (str, os.PathLike)):
+        raw_dir = normalize_work_dir(work_dir)
+        if raw_dir is None:
             info.update(active=True, reason="INVALID_WORK_DIR")
             return info
-        raw_dir = os.fspath(work_dir)
-        if not isinstance(raw_dir, str) or not raw_dir.strip() or _has_control_chars(raw_dir):
-            info.update(active=True, reason="INVALID_WORK_DIR")
-            return info
-        folder = os.path.abspath(os.path.expanduser(raw_dir.strip()))
+        folder = os.path.abspath(os.path.expanduser(raw_dir))
     except Exception:
         info.update(active=True, reason="INVALID_WORK_DIR")
         return info
@@ -204,5 +223,6 @@ __all__ = [
     "SECONDARY_STOP_MARKERS",
     "custom_stop_signal_active",
     "custom_stop_status",
+    "normalize_work_dir",
     "resolve_stop_file_marker",
 ]
