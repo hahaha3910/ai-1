@@ -2104,6 +2104,293 @@ class ResidualP2P3HardeningTests(unittest.TestCase):
                 self.assertEqual(result["context"]["subject"], value)
 
 
+class ResidualP3FinalTests(unittest.TestCase):
+    """Regression tests for PKL3-RP-070 residual P3 (8 items) and O-04 migration."""
+
+    def _store(self, **record_kwargs):
+        store = PreferenceStore()
+        kwargs = dict(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="clean_minimal",
+            polarity="prefer",
+            at=T0,
+        )
+        kwargs.update(record_kwargs)
+        record = store.record_selection(**kwargs)
+        store.approve_project(PROJECT_A, at=T0)
+        return store, record
+
+    @staticmethod
+    def _refinalize(tampered: dict) -> dict:
+        tampered["rows"] = sorted(
+            tampered["rows"],
+            key=lambda row: (-float(row["final_score"]), row["candidate_id"]),
+        )
+        for index, row in enumerate(tampered["rows"], 1):
+            row["rank"] = index
+        tampered["ranking"] = [row["candidate_id"] for row in tampered["rows"]]
+        tampered["recommendation"] = tampered["ranking"][0] if tampered["ranking"] else ""
+        tampered["result_digest"] = evaluation._canonical_digest(tampered)
+        return tampered
+
+    def _assert_result_invalid(self, store, tampered, *, at=T1):
+        check = evaluation.validate_evaluation_result(store, tampered, at=at)
+        self.assertFalse(check["valid"])
+        self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+        applied = evaluation.apply_evaluation_result(store, tampered, at=at)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+
+    # --- B3-16: data_origins must match the applied records' provenance ---
+    def test_result_rejects_data_origins_mismatch(self):
+        store, _ = self._store(data_origin=schema.ORIGIN_SYNTHETIC)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertEqual(result["data_origins"], [schema.ORIGIN_SYNTHETIC])
+        self.assertTrue(evaluation.validate_evaluation_result(store, result, at=T1)["valid"])
+        for origins in ([schema.ORIGIN_USER], []):
+            with self.subTest(origins=origins):
+                tampered = copy.deepcopy(result)
+                tampered["data_origins"] = origins
+                self._assert_result_invalid(store, self._refinalize(tampered))
+        baseline = evaluation.evaluate_candidates(
+            store, PROJECT_A, _candidates(), at=T1, use_preferences=False
+        )
+        self.assertEqual(baseline["data_origins"], [])
+        self.assertTrue(evaluation.validate_evaluation_result(store, baseline, at=T1)["valid"])
+
+    # --- B3-17: excluded must match the store's exclusions at evaluated_at ---
+    def test_result_rejects_excluded_mismatch(self):
+        store = PreferenceStore()
+        hyp = store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="large_type",
+            polarity="prefer", user_confirmed=False, at=T0,
+        )
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertEqual(
+            result["excluded"],
+            [{"record_id": hyp["record_id"], "reason": "HYPOTHESIS_NOT_CONFIRMED"}],
+        )
+        self.assertTrue(evaluation.validate_evaluation_result(store, result, at=T1)["valid"])
+        stripped = copy.deepcopy(result)
+        stripped["excluded"] = []
+        self._assert_result_invalid(store, self._refinalize(stripped))
+        forged = copy.deepcopy(result)
+        for item in forged["excluded"]:
+            item["reason"] = "EXPIRED"
+        self._assert_result_invalid(store, self._refinalize(forged))
+
+    # --- B3-18: evaluated_at must be sane (not before records, not far future) ---
+    def test_result_rejects_unreasonable_evaluated_at(self):
+        store, _ = self._store()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        for value in ("2020-01-01T00:00:00+09:00", "2099-01-01T00:00:00+09:00", T4):
+            with self.subTest(evaluated_at=value):
+                tampered = copy.deepcopy(result)
+                tampered["evaluated_at"] = value
+                self._assert_result_invalid(store, self._refinalize(tampered), at=T1)
+        shifted = copy.deepcopy(result)
+        shifted["evaluated_at"] = T2  # exactly +300s skew allowance
+        self.assertTrue(
+            evaluation.validate_evaluation_result(
+                store, self._refinalize(shifted), at=T1
+            )["valid"]
+        )
+
+    # --- B3-19: include_shared is bound outside the result body ---
+    def test_result_include_shared_cannot_be_self_reported(self):
+        store = PreferenceStore()
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="short_sentences",
+            polarity="prefer", at=T0, shared=True,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        isolated = evaluation.evaluate_candidates(
+            store, PROJECT_A, _candidates(), at=T1, include_shared=False
+        )
+        opted_in = evaluation.evaluate_candidates(
+            store, PROJECT_A, _candidates(), at=T1, include_shared=True
+        )
+        self.assertEqual(len(isolated["applied_preferences"]), 1)
+        self.assertEqual(len(opted_in["applied_preferences"]), 2)
+        self.assertTrue(evaluation.validate_evaluation_result(store, isolated, at=T1)["valid"])
+        self.assertTrue(evaluation.validate_evaluation_result(store, opted_in, at=T1)["valid"])
+
+        tampered = copy.deepcopy(isolated)
+        tampered["include_shared"] = True
+        ctx = store.active_for_application(PROJECT_A, at=T1, include_shared=True)
+        tampered["applied_preferences"] = [
+            {
+                "record_id": item["record_id"],
+                "version": item["version"],
+                "domain": item["domain"],
+                "option_id": item["option_id"],
+                "polarity": item["polarity"],
+            }
+            for item in ctx["items"]
+        ]
+        tampered["preference_versions"] = {
+            entry["record_id"]: entry["version"] for entry in tampered["applied_preferences"]
+        }
+        tampered["rows"] = evaluation._build_rows(
+            evaluation.validate_candidates(tampered["candidates"]),
+            tampered["applied_preferences"],
+        )
+        self._assert_result_invalid(store, self._refinalize(tampered))
+
+        # External binding: explicit caller opt-in is required across instances;
+        # a restored store has no receipt ledger for the old shared result.
+        restored = PreferenceStore.from_json(store.to_json())
+        self.assertFalse(
+            evaluation.validate_evaluation_result(restored, opted_in, at=T1)["valid"]
+        )
+        self.assertTrue(
+            evaluation.validate_evaluation_result(
+                restored, opted_in, at=T1, include_shared=True
+            )["valid"]
+        )
+        self.assertFalse(
+            evaluation.validate_evaluation_result(
+                store, opted_in, at=T1, include_shared=False
+            )["valid"]
+        )
+
+    # --- C3-09 / C3-10 / C3-11: PII coverage ---
+    def test_personal_data_blocks_road_address_spaced_dot_and_tilde_colon(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        road_addresses = [
+            joined("부산 기장군 ", "기장대로 123"),
+            joined("서울 강남구 ", "테헤란로 152"),
+            joined("해운대구 ", "센텀중앙로 90"),
+            joined("기장대로 ", "123"),
+        ]
+        for value in road_addresses:
+            with self.subTest(address=value):
+                self.assertIn("address", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError) as caught:
+                    schema.validate_reason_text(value)
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+        spaced_dots = [
+            joined("010", " . ", "1234", " . ", "5678"),
+            joined("900101", " . ", "1234567"),
+            joined("110", " . ", "123", " . ", "456789"),
+        ]
+        for value in spaced_dots:
+            with self.subTest(spaced_dot=value[:6]):
+                self.assertTrue(schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError):
+                    schema.validate_reason_text(value)
+        other_seps = [
+            joined("010", "~", "1234", "~", "5678"),
+            joined("010", ":", "1234", ":", "5678"),
+        ]
+        for value in other_seps:
+            with self.subTest(sep=value[:5]):
+                self.assertIn("phone", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError):
+                    schema.build_example_request("video", _context(purpose=value))
+        for clean in (
+            "바로 3개 골라 줘",
+            "가로 1920 세로 1080",
+            "이 방법으로 2번 진행",
+            "10:00 - 11:00 진행",
+            "2026-12-21T10:00:00+09:00",
+            "v0.7.16 릴리스 노트",
+        ):
+            with self.subTest(clean=clean):
+                self.assertEqual(schema.detect_personal_data(clean), [])
+
+    # --- D3-04: request-style placeholder variants ---
+    def test_request_style_placeholder_variants_blocked_extended(self):
+        for value in (
+            "아무거나 해",
+            "아무거나 추천해주세요",
+            "아무거나 좋아요",
+            "적당히 해주면 돼요",
+            "아무거나 괜찮아요",
+            "아무거나 선택해주세요",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(subject=value))
+                self.assertIn("EXAMPLE_FIELD_NOT_CONCRETE", str(caught.exception))
+        for value in (
+            "테스트 화면을 처음 보는 사용자",
+            "기타 연주하는 사람",
+            "상관없는 화면 구성",
+            "적당히 큰 글자",
+            "아무거나 해도 되는 디자인",
+        ):
+            with self.subTest(concrete=value):
+                result = schema.build_example_request("video", _context(subject=value))
+                self.assertEqual(result["context"]["subject"], value)
+
+    # --- O-04: schema version /2 + legacy /1 payload migration ---
+    def test_schema_v2_and_legacy_v1_payload_migration(self):
+        self.assertTrue(schema.SCHEMA_VERSION.endswith("/2"))
+        self.assertTrue(schema.RECORD_SCHEMA.endswith("/2"))
+        self.assertIn("quality-04-preference-profile/1", schema.LEGACY_SCHEMA_VERSIONS)
+        store, record = self._store()
+        self.assertEqual(json.loads(store.to_json())["schema"], schema.SCHEMA_VERSION)
+
+        def to_legacy(payload: dict) -> dict:
+            legacy = copy.deepcopy(payload)
+            legacy["schema"] = "quality-04-preference-profile/1"
+            for item in legacy["records"]:
+                item["schema"] = "quality-04-preference-record/1"
+                for entry in item["history"]:
+                    for key in ("record_id", "project_id", "data_origin", "synthetic"):
+                        entry["snapshot"].pop(key, None)
+            for approval in legacy["project_approvals"].values():
+                approval.pop("history", None)
+            return legacy
+
+        legacy_payload = to_legacy(json.loads(store.to_json()))
+        restored = PreferenceStore.from_json(json.dumps(legacy_payload))
+        self.assertEqual(restored.to_json(), store.to_json())
+        self.assertEqual(
+            restored.get(record["record_id"], project_id=PROJECT_A)["history"][0]["snapshot"]["record_id"],
+            record["record_id"],
+        )
+
+        # Multiple approval decisions collapse to the last decision on migration.
+        store.revoke_project_approval(PROJECT_A, at=T1, note="보류")
+        store.approve_project(PROJECT_A, at=T2, note="재승인")
+        migrated = PreferenceStore.from_json(json.dumps(to_legacy(json.loads(store.to_json()))))
+        approval = migrated.project_approval(PROJECT_A)
+        self.assertIs(approval["approved"], True)
+        self.assertEqual(
+            approval["history"],
+            [{"seq": 1, "approved": True, "decided_at": T2, "note": "재승인"}],
+        )
+
+        # /2 payloads with the same keys stripped are still rejected (tamper).
+        tampered = json.loads(store.to_json())
+        tampered["records"][0]["history"][0]["snapshot"].pop("record_id")
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(tampered))
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(
+                json.dumps({**json.loads(store.to_json()), "schema": "quality-04-preference-profile/3"})
+            )
+        # A tampered /1 payload still fails closed after migration.
+        bad_legacy = to_legacy(json.loads(store.to_json()))
+        bad_legacy["records"][0]["history"][0]["snapshot"].pop("option_id", None)
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(bad_legacy))
+
+
 class DocAndChangelogTests(unittest.TestCase):
     def test_document_exists_with_required_sections(self):
         self.assertTrue(DOC_PATH.exists(), "docs/QUALITY_04_PREFERENCE_PROFILE.md missing")

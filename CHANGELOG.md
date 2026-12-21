@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.18
+- QUALITY-04 **비차단 P3 8건·스키마 버전 메모 마감 패치** (`PKL3-RP-070` PASS 후속) — 브랜치 `feat/quality-04-pref-1221`, `ff693d0` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `lab/quality04/__init__.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
+  - **B3-16·B3-17·B3-18(P3) 결과 메타데이터 대조**: `data_origins`를 실제 적용 레코드의 `data_origin` 집합과 대조하고, `excluded`를 `evaluated_at` 시점 저장소의 제외 목록·사유와 순서까지 대조한다. `evaluated_at`이 적용 레코드의 `created_at`·`updated_at`보다 앞서거나 검증 기준 시각보다 300초(`MAX_EVAL_FUTURE_SKEW_SECONDS`)를 넘어 미래면 `RESULT_INVALID`로 차단한다(승인 재승인 재허용 계약 C-08 유지).
+  - **B3-19(P3) `include_shared` 자기신고 차단**: `evaluate_candidates`가 발급한 결과 다이제스트를 저장소의 임시 영수증 원장(`_issued_results`, 직렬화 제외)에 `include_shared` 옵트인과 함께 묶고, `include_shared=True` 결과는 같은 옵트인으로 발급된 다이제스트일 때만 수용한다. `validate_evaluation_result`/`apply_evaluation_result`에 `include_shared` 명시 인자(외부 바인딩)를 추가했다.
+  - **C3-09·C3-10·C3-11(P3) 개인정보 패턴**: 시/군/구 없이 오는 도로명+번지 주소(≥2 한글 + 로/길 + 번지, `…으로`·바로·가로·세로 제외), 공백 포함 점 구분 휴대전화·주민등록번호·계좌, 물결(~)·콜론(:) 구분 휴대전화를 추가로 차단하고 정상 문맥 오탐 0을 유지했다.
+  - **D3-04(P3) 요청형 자리표시 확장**: `아무거나 해`·`아무거나 추천해주세요`·`아무거나 좋아요`·`적당히 해주면 돼요`·`아무거나 괜찮아요`·`아무거나 선택해주세요`를 `EXAMPLE_FIELD_NOT_CONCRETE`로 거부하고 `아무거나 해도 되는 디자인` 같은 구체값은 수용 유지.
+  - **O-04 스키마 버전·마이그레이션**: `SCHEMA_VERSION`·`RECORD_SCHEMA`를 `/2`로 상향하고, `from_json`이 `/1`(6a105e6 형식) 페이로드를 `_migrate_legacy_payload`로 업그레이드한 뒤 동일한 `/2` 엄격 검증을 적용한다. `/2` 페이로드의 키 누락은 계속 거부한다.
+  - Tests: `tests/test_quality04_preference.py`에 `ResidualP3FinalTests` 7건 추가(총 146건) → 실측 `tests.test_quality04_preference` **146/146 OK**, 전체 `unittest discover` **791/791 OK**, `pytest` **791 passed(203 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 최종 프로브 `probe_quality04_ff693d0_final.py` 무수정 **53/53 PASS**(보강 전 45/53), `probe_quality04_ae66b38.py` **59/59 PASS**, `probe_quality04_6a105e6_extras.py` **52/52 PASS** 유지.
+  - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. 키 없는 재검증의 한계(O-01·O-02·O-03)와 영수증 원장 미직렬화는 설계 한계로 기록.
+
 ## 0.7.17
 - QUALITY-04 **잔여 P2·P3 최종 보강 패치** (`PKL3-RP-069` CONDITIONAL 대응) — 브랜치 `feat/quality-04-pref-1221`, `6a105e6` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **F-01-R1·R3(P2·P3) 이력 스냅샷 메타 바인딩**: `history[].snapshot`에 불변 메타데이터 `record_id`·`project_id`·`data_origin`·`synthetic`을 포함하고 스냅샷 형식·불변성·최종 스냅샷=현재 레코드 검사를 확장했다. `project_id` 단일 필드 이동, `record_id` 변경, `data_origin`/`synthetic` 뒤바꿈을 `ValidationError`(`STORE_PAYLOAD_INVALID`)로 차단.

@@ -12,11 +12,15 @@ from typing import Any, Mapping
 
 from lab.errors import ValidationError
 
-RECORD_SCHEMA = "quality-04-preference-record/1"
+# v2 adds snapshot provenance meta keys + approval decision history (PKL3-RP-070
+# O-04).  v1 payloads are migrated on from_json (see profile._migrate_legacy_payload).
+LEGACY_RECORD_SCHEMAS = ("quality-04-preference-record/1",)
+RECORD_SCHEMA = "quality-04-preference-record/2"
 FORM_SCHEMA = "quality-04-input-form/1"
 EXAMPLE_REQUEST_SCHEMA = "quality-04-example-request/1"
 
-SCHEMA_VERSION = "quality-04-preference-profile/1"
+LEGACY_SCHEMA_VERSIONS = ("quality-04-preference-profile/1",)
+SCHEMA_VERSION = "quality-04-preference-profile/2"
 
 # --- preference domains (TASK 198: 디자인 스타일·가독성·기능 완성도·영상 연출/일관성) ---
 DOMAINS = (
@@ -126,6 +130,27 @@ _PLACEHOLDER_REQUEST_WORDS = frozenset(
         "아무거나", "적당히", "알아서",
     }
 )
+# Request-style endings that may follow a placeholder stem (P3 D3-04):
+# "아무거나 해"·"아무거나 좋아요"·"적당히 해주면 돼요"·"아무거나 선택해주세요" 등.
+_PLACEHOLDER_REQUEST_ENDINGS = (
+    "해주세요", "해주세여", "해줘요", "해줘", "해주면돼요", "해주면돼",
+    "하면돼요", "하면돼", "해도돼요", "해도돼", "해도괜찮아요", "해도괜찮아",
+    "해도됩니다", "해도된다", "하세요", "해요", "해", "해라",
+    "주세요", "줘요", "줘", "주면돼요", "주면돼", "주라",
+    "좋아요", "좋아", "좋습니다", "괜찮아요", "괜찮아", "괜찮습니다",
+    "돼요", "돼", "되요", "됩니다", "된다", "선택해요", "추천해요", "선택", "추천",
+    "알아서", "입력", "등등", "부탁해요", "부탁드려요", "부탁해", "부탁",
+    "상관없어요", "상관없어",
+)
+# Short verb/adverb stems that may precede a request ending in a placeholder
+# tail (keeps concrete values like "아무거나 해도 되는 디자인" accepted).
+_PLACEHOLDER_REQUEST_PREFIXES = frozenset(
+    {
+        "", "해", "하", "추천", "선택", "입력", "골라", "고르", "정", "결정",
+        "알아서", "알아", "편하", "편한", "마음", "대로", "그냥", "보", "써", "주",
+        "만들", "처리", "로",
+    }
+)
 _PLACEHOLDER_NOMINAL_TAILS = (
     "입니다", "이에요", "예요", "이야", "이다", "습니다", "음", "함", "임", "다",
 )
@@ -137,7 +162,9 @@ _TASK_ID_RE = PROJECT_ID_RE
 MAX_RECORDS_PER_STORE = 5000
 
 # --- personal data guard (explicit selections only; no personal info stored) ---
-_SEP = r"[ \t.\-)]"
+# Separator class for digit-group patterns; tilde and colon are common domestic
+# phone separators as well (P3 C3-11).
+_SEP = r"[ \t.\-):~]"
 # Free-text patterns run on the NFKC/format-cleaned text as-is (URLs keep "/").
 _TEXT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
@@ -169,6 +196,11 @@ _ADDRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*[,，(][ \t]*\d{1,4}[ \t]*동"),
     re.compile(r"[가-힣]{2,8}[ \t]+[가-힣]{1,8}(?:군|구)[ \t]+[가-힣]{1,8}(?:읍|면)"),
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*번길[ \t]*\d{1,4}"),
+    # Road name + building number without city/district prefix (P3 C3-09).
+    # Needs >=2 Hangul chars before the 로/길 suffix and excludes the "...으로"
+    # particle and short adverbs such as 바로/가로/세로 so normal prose keeps
+    # zero false positives.
+    re.compile(r"[가-힣]{2,10}(?<!으)(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?"),
 )
 # Separator unification for PII scanning: dash-like chars, middle dots and slashes
 # collapse to "-", then spaces/tabs around hyphens are dropped.
@@ -176,17 +208,20 @@ _DASH_LIKE_CHARS = frozenset(
     "/\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u00b7\u2022\u2027\u30fb\u119e"
 )
 _SPACED_HYPHEN_RE = re.compile(r"[ \t]*-[ \t]*")
+# Spaced dot separators between digit groups (P3 C3-10).
+_SPACED_DOT_RE = re.compile(r"[ \t]*\.[ \t]*")
 
 
 def _pii_scan_text(norm: str) -> str:
-    """Normalize dash-like separators and squash spaces around hyphens for scanning."""
+    """Normalize dash-like separators and squash spaces around -/. for scanning."""
     chars = []
     for ch in norm:
         if ch in _DASH_LIKE_CHARS or unicodedata.category(ch) == "Pd":
             chars.append("-")
         else:
             chars.append(ch)
-    return _SPACED_HYPHEN_RE.sub("-", "".join(chars))
+    text = _SPACED_HYPHEN_RE.sub("-", "".join(chars))
+    return _SPACED_DOT_RE.sub(".", text)
 
 
 def _normalize_text(value: Any) -> str:
@@ -248,6 +283,25 @@ def _is_placeholder_core(core: str) -> bool:
     return False
 
 
+def _is_placeholder_request_tail(rest: str) -> bool:
+    """Return True when the text after a placeholder stem is a filler request.
+
+    Accepts the enumerated request words, placeholder repeats, and request
+    endings such as 해/좋아요/괜찮아요/선택해주세요/추천해주세요/해주면돼요.
+    Contentful tails ("해도되는디자인", "큰글자", "연주하는사람") stay accepted.
+    """
+    if rest in _PLACEHOLDER_REQUEST_WORDS or _is_placeholder_core(rest):
+        return True
+    for ending in _PLACEHOLDER_REQUEST_ENDINGS:
+        if rest == ending:
+            return True
+        if rest.endswith(ending):
+            prefix = rest[: -len(ending)]
+            if prefix in _PLACEHOLDER_REQUEST_PREFIXES or _is_placeholder_core(prefix):
+                return True
+    return False
+
+
 def is_placeholder_value(value: Any) -> bool:
     """Return True for placeholders incl. punctuation, particle, request and repetition variants."""
     if not isinstance(value, str):
@@ -261,7 +315,7 @@ def is_placeholder_value(value: Any) -> bool:
     for stem in _PLACEHOLDER_STEMS:
         if len(stem) >= 2 and core.startswith(stem):
             rest = core[len(stem):]
-            if rest and (rest in _PLACEHOLDER_REQUEST_WORDS or _is_placeholder_core(rest)):
+            if rest and _is_placeholder_request_tail(rest):
                 return True
             for suffix in _PLACEHOLDER_SUFFIXES:
                 if rest.startswith(suffix) and len(rest) > len(suffix):

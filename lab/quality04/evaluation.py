@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
 from lab.errors import NotFoundError, ValidationError
@@ -30,6 +31,10 @@ CHECK_SCHEMA = "quality-04-evaluation-check/1"
 
 PREFER_WEIGHT = 10
 AVOID_WEIGHT = -15
+
+# P3 B3-18: a result may not claim an evaluated_at far ahead of the
+# verification reference time (allows small clock skew only).
+MAX_EVAL_FUTURE_SKEW_SECONDS = 300
 
 MODE_BASELINE = "baseline"
 MODE_WITH_PREFERENCES = "with_preferences"
@@ -266,7 +271,11 @@ def evaluate_candidates(
 
     ordered = _build_rows(cleaned, applied)
     ranking = [row["candidate_id"] for row in ordered]
-    data_origins = sorted({item["data_origin"] for item in context["items"]})
+    # P3 B3-16: data_origins reflects only the records actually applied.
+    applied_ids = {entry["record_id"] for entry in applied}
+    data_origins = sorted(
+        {item["data_origin"] for item in context["items"] if item["record_id"] in applied_ids}
+    )
     result: dict[str, Any] = {
         "schema": EVAL_SCHEMA,
         "project_id": project,
@@ -289,6 +298,17 @@ def evaluate_candidates(
         "network_calls": 0,
     }
     result["result_digest"] = _canonical_digest(result)
+    # P3 B3-19: bind the issued digest to the caller-supplied include_shared
+    # opt-in inside the store (outside the result body).
+    store._register_issued_result(
+        result["result_digest"],
+        include_shared=include_shared_flag,
+        project_id=project,
+        task_id=result["task_id"],
+        evaluated_at=result["evaluated_at"],
+        mode=mode,
+        status=status,
+    )
     return result
 
 
@@ -328,8 +348,15 @@ def validate_evaluation_result(
     result: Mapping[str, Any],
     *,
     at: str | None = None,
+    include_shared: bool | None = None,
 ) -> dict[str, Any]:
-    """Re-check an evaluation result against the current store state (fail-closed)."""
+    """Re-check an evaluation result against the current store state (fail-closed).
+
+    ``include_shared`` (optional) is an external binding for the shared-preference
+    opt-in: when supplied it must be a literal bool equal to the result's own flag.
+    When omitted, a result claiming ``include_shared=True`` is accepted only if its
+    digest was issued by this store with the opt-in (see ``evaluate_candidates``).
+    """
     if not isinstance(result, Mapping) or result.get("schema") != EVAL_SCHEMA:
         return _early_invalid()
     project_id = result.get("project_id")
@@ -372,6 +399,20 @@ def validate_evaluation_result(
         add_reason(CODE_RESULT_INVALID)
     if not isinstance(approved_flag, bool) or not isinstance(include_shared_value, bool):
         add_reason(CODE_RESULT_INVALID)
+    # P3 B3-19: do not trust the result's self-reported include_shared opt-in.
+    if include_shared is not None:
+        if include_shared is not True and include_shared is not False:
+            add_reason(CODE_RESULT_INVALID)
+        elif include_shared_value is not include_shared:
+            add_reason(CODE_RESULT_INVALID)
+    elif include_shared_value is True:
+        receipt = (
+            store._issued_results.get(digest)
+            if digest_ok and isinstance(digest, str)
+            else None
+        )
+        if not isinstance(receipt, Mapping) or receipt.get("include_shared") is not True:
+            add_reason(CODE_RESULT_INVALID)
     if (
         result.get("stop_locked") is not True
         or result.get("cost_krw") != 0
@@ -385,18 +426,25 @@ def validate_evaluation_result(
     except ValidationError:
         add_reason(CODE_RESULT_INVALID)
     evaluated_at = result.get("evaluated_at")
+    evaluated_dt: datetime | None = None
     try:
         if not isinstance(evaluated_at, str) or not evaluated_at:
             raise ValidationError("EVALUATED_AT_INVALID")
         schema.validate_expires_at(evaluated_at)
-    except ValidationError:
+        evaluated_dt = datetime.fromisoformat(evaluated_at)
+    except (ValidationError, ValueError):
+        evaluated_dt = None
         add_reason(CODE_RESULT_INVALID)
     origins = result.get("data_origins")
-    if not isinstance(origins, list) or any(origin not in schema.DATA_ORIGINS for origin in origins):
+    if not isinstance(origins, list) or any(
+        not isinstance(origin, str) or origin not in schema.DATA_ORIGINS
+        for origin in origins
+    ):
         add_reason(CODE_RESULT_INVALID)
     excluded = result.get("excluded")
     if not isinstance(excluded, list) or any(
         not isinstance(item, Mapping)
+        or set(item.keys()) != {"record_id", "reason"}
         or not isinstance(item.get("record_id"), str)
         or not isinstance(item.get("reason"), str)
         for item in excluded
@@ -407,6 +455,8 @@ def validate_evaluation_result(
     applied_entries: list[dict[str, Any]] = []
     applied_versions: dict[str, int] = {}
     seen_ids: set[str] = set()
+    applied_origins: set[str] = set()
+    evaluated_lower_bounds: list[datetime] = []
     for entry in applied_raw:
         if not isinstance(entry, Mapping):
             add_reason(CODE_RESULT_INVALID)
@@ -439,6 +489,14 @@ def validate_evaluation_result(
             blocked.append(record_id)
             add_reason(CODE_DELETED)
             continue
+        applied_origins.add(record["data_origin"])
+        try:
+            # P3 B3-18: evaluated_at cannot predate the applied record's
+            # creation or last change (it did not exist in that shape yet).
+            evaluated_lower_bounds.append(datetime.fromisoformat(record["created_at"]))
+            evaluated_lower_bounds.append(datetime.fromisoformat(record["updated_at"]))
+        except (TypeError, ValueError):
+            pass
         if (
             record["domain"] != entry["domain"]
             or record["option_id"] != entry["option_id"]
@@ -496,14 +554,17 @@ def validate_evaluation_result(
             if approved_flag is not False or applied_raw:
                 add_reason(CODE_RESULT_INVALID)
 
-    # 4b) APPLICABLE results must list exactly the preferences the live store
-    # would apply at evaluated_at (blocks silently dropping an applied entry).
+    approval = store.project_approval(project_id)
+
+    # 4b) Recompute the store's application context at evaluated_at once: it is
+    # the reference for the applied list, the excluded list, data_origins and
+    # the time bounds (never the result body alone).
+    live_context: dict[str, Any] | None = None
     if (
-        mode == MODE_WITH_PREFERENCES
-        and status == "APPLICABLE"
-        and isinstance(include_shared_value, bool)
+        isinstance(include_shared_value, bool)
         and isinstance(task_id_value, str)
         and isinstance(evaluated_at, str)
+        and evaluated_dt is not None
     ):
         try:
             live_context = store.active_for_application(
@@ -514,6 +575,58 @@ def validate_evaluation_result(
             )
         except ValidationError:
             live_context = None
+
+    # P3 B3-16: data_origins must equal the provenance set of applied records.
+    if (
+        isinstance(origins, list)
+        and all(isinstance(origin, str) and origin in schema.DATA_ORIGINS for origin in origins)
+        and origins != sorted(applied_origins)
+    ):
+        add_reason(CODE_RESULT_INVALID)
+
+    # P3 B3-17: excluded must equal the records the store excludes at evaluated_at.
+    if (
+        isinstance(excluded, list)
+        and all(
+            isinstance(item, Mapping)
+            and set(item.keys()) == {"record_id", "reason"}
+            and isinstance(item.get("record_id"), str)
+            and isinstance(item.get("reason"), str)
+            for item in excluded
+        )
+    ):
+        actual_excluded = [(item["record_id"], item["reason"]) for item in excluded]
+        if mode == MODE_BASELINE:
+            expected_excluded: list[tuple[str, str]] = []
+        elif live_context is not None:
+            expected_excluded = [
+                (item["record_id"], item["reason"]) for item in live_context["excluded"]
+            ]
+        else:
+            expected_excluded = []
+            add_reason(CODE_RESULT_INVALID)
+        if actual_excluded != expected_excluded:
+            add_reason(CODE_RESULT_INVALID)
+
+    # P3 B3-18: evaluated_at sanity bounds (past: applied records' creation/last
+    # change; future: small clock-skew allowance past the verification time).
+    # A later approval decision does not invalidate an old result: the existing
+    # contract re-allows a revoked-then-approved result (probe ae66b38 C-08).
+    if evaluated_dt is not None:
+        if any(evaluated_dt < bound for bound in evaluated_lower_bounds):
+            add_reason(CODE_RESULT_INVALID)
+        try:
+            when_dt = datetime.fromisoformat(when)
+        except ValueError:
+            when_dt = None
+        if when_dt is not None and evaluated_dt > when_dt + timedelta(
+            seconds=MAX_EVAL_FUTURE_SKEW_SECONDS
+        ):
+            add_reason(CODE_RESULT_INVALID)
+
+    # 4c) APPLICABLE results must list exactly the preferences the live store
+    # would apply at evaluated_at (blocks silently dropping an applied entry).
+    if mode == MODE_WITH_PREFERENCES and status == "APPLICABLE":
         if live_context is None or live_context["status"] != "APPLICABLE":
             add_reason(CODE_RESULT_INVALID)
         else:
@@ -614,7 +727,6 @@ def validate_evaluation_result(
         if not _rows_equal(expected_rows, rows):
             add_reason(CODE_RESULT_INVALID)
 
-    approval = store.project_approval(project_id)
     if applied_entries and not approval["approved"]:
         add_reason(CODE_APPROVAL_REVOKED)
     return {
@@ -638,9 +750,10 @@ def apply_evaluation_result(
     result: Mapping[str, Any],
     *,
     at: str | None = None,
+    include_shared: bool | None = None,
 ) -> dict[str, Any]:
     """Apply a previously computed evaluation, or block it fail-closed."""
-    check = validate_evaluation_result(store, result, at=at)
+    check = validate_evaluation_result(store, result, at=at, include_shared=include_shared)
     if not check["valid"]:
         return {
             "schema": APPLY_SCHEMA,

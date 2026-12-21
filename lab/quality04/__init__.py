@@ -20,7 +20,7 @@ __all__ = [
     "synthetic",
 ]
 
-SCHEMA_VERSION = "quality-04-preference-profile/1"
+SCHEMA_VERSION = schema.SCHEMA_VERSION
 
 SAFETY = {
     "stop_locked": True,

@@ -30,6 +30,8 @@ from .schema import (
     CONFIRMED,
     DATA_ORIGINS,
     HYPOTHESIS,
+    LEGACY_RECORD_SCHEMAS,
+    LEGACY_SCHEMA_VERSIONS,
     ORIGIN_SYNTHETIC,
     ORIGIN_USER,
     RECORD_SCHEMA,
@@ -500,6 +502,59 @@ def _validate_tombstone_payload(key: Any, item: Any) -> dict[str, Any]:
     return copy.deepcopy(dict(item))
 
 
+# Immutable provenance keys added to history snapshots in schema /2.
+_LEGACY_SNAPSHOT_META_KEYS = ("record_id", "project_id", "data_origin", "synthetic")
+
+
+def _migrate_legacy_payload(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Upgrade a /1 payload (6a105e6 format) to the current /2 shape (O-04).
+
+    A /1 payload has history snapshots without the provenance meta keys
+    (record_id·project_id·data_origin·synthetic) and project approvals without
+    a decision history.  Those facts are immutable per record, so the meta keys
+    are copied from the record itself and a single decision entry is derived
+    from the current approval fields.  The upgraded payload then goes through
+    the same strict /2 validation, so tampered /1 payloads still fail closed.
+    """
+    migrated = copy.deepcopy(dict(data))
+    migrated["schema"] = SCHEMA_VERSION
+    records = migrated.get("records")
+    if isinstance(records, list):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if record.get("schema") in LEGACY_RECORD_SCHEMAS:
+                record["schema"] = RECORD_SCHEMA
+            history = record.get("history")
+            if not isinstance(history, list):
+                continue
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                snapshot = entry.get("snapshot")
+                if not isinstance(snapshot, dict):
+                    continue
+                for key in _LEGACY_SNAPSHOT_META_KEYS:
+                    if key not in snapshot and key in record:
+                        snapshot[key] = record[key]
+    approvals = migrated.get("project_approvals")
+    if isinstance(approvals, dict):
+        for item in approvals.values():
+            if not isinstance(item, dict) or "history" in item:
+                continue
+            decided_at = item.get("decided_at")
+            if isinstance(decided_at, str) and decided_at:
+                item["history"] = [
+                    {
+                        "seq": 1,
+                        "approved": item.get("approved"),
+                        "decided_at": decided_at,
+                        "note": item.get("note", ""),
+                    }
+                ]
+    return migrated
+
+
 class PreferenceStore:
     """In-memory (JSON-serializable) explicit preference store."""
 
@@ -509,6 +564,35 @@ class PreferenceStore:
         self._project_approvals: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self._clock = clock
+        # Ephemeral receipt ledger binding issued evaluation digests to the
+        # caller-supplied include_shared opt-in (P3 B3-19).  Deliberately not
+        # part of to_dict/to_json: the store payload stays unchanged after an
+        # evaluation, and cross-instance validation must pass include_shared
+        # explicitly.
+        self._issued_results: dict[str, dict[str, Any]] = {}
+
+    def _register_issued_result(
+        self,
+        digest: str,
+        *,
+        include_shared: bool,
+        project_id: str,
+        task_id: str,
+        evaluated_at: str,
+        mode: str,
+        status: str,
+    ) -> None:
+        """Bind a freshly evaluated result digest to its external opt-in flag."""
+        if len(self._issued_results) >= schema.MAX_RECORDS_PER_STORE:
+            self._issued_results.pop(next(iter(self._issued_results)), None)
+        self._issued_results[digest] = {
+            "include_shared": include_shared,
+            "project_id": project_id,
+            "task_id": task_id,
+            "evaluated_at": evaluated_at,
+            "mode": mode,
+            "status": status,
+        }
 
     # -- helpers ---------------------------------------------------------
     def _at(self, at: str | None) -> str:
@@ -1022,7 +1106,11 @@ class PreferenceStore:
             data = json.loads(payload)
         except (TypeError, ValueError) as exc:
             raise ValidationError("STORE_PAYLOAD_INVALID: not valid JSON") from exc
-        if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
+        if not isinstance(data, dict):
+            raise ValidationError("STORE_PAYLOAD_INVALID: schema mismatch")
+        if data.get("schema") in LEGACY_SCHEMA_VERSIONS:
+            data = _migrate_legacy_payload(data)
+        if data.get("schema") != SCHEMA_VERSION:
             raise ValidationError("STORE_PAYLOAD_INVALID: schema mismatch")
         for key in ("records", "tombstones", "project_approvals", "sequence"):
             if key not in data:
