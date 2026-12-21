@@ -158,6 +158,11 @@ _PLACEHOLDER_REQUEST_PREFIXES = frozenset(
         "추천좀", "선택좀", "골라서", "임의로", "아무거나",
     }
 )
+# Filler/verb-stem words that may be combined in a request prefix (P3 E5-03):
+# "아무거나 대충 추천해주세요" → 대충+추천, "아무거나 좀 정해줘" → 좀+정.
+_REQUEST_FILLER_WORDS = frozenset(
+    word for word in _PLACEHOLDER_REQUEST_PREFIXES if word
+)
 _PLACEHOLDER_NOMINAL_TAILS = (
     "입니다", "이에요", "예요", "이야", "이다", "습니다", "음", "함", "임", "다",
 )
@@ -204,13 +209,26 @@ _ADDRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[가-힣]{2,8}[ \t]+[가-힣]{1,8}(?:군|구)[ \t]+[가-힣]{1,8}(?:읍|면)"),
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*번길[ \t]*\d{1,4}"),
 )
-# Bare road-name + number forms (P3 C3-09 · E4-03 · E4-04).  A number that is
-# directly followed by a Hangul counter ("2개"·"3배"·"45도"·"5분") is prose,
-# not a building number, so the trailing boundary rules out noun + 로 particle
-# sentences such as "차례로 2개 배치" or "결과로 3개의 시안 비교".
+# Bare road-name + number forms (P3 C3-09 · E4-03 · E4-04 · A5-05).  A number
+# that is directly followed by a Hangul counter ("2개"·"3배"·"45도"·"5분") is
+# prose, not a building number, so the trailing boundary rules out noun + 로
+# particle sentences such as "차례로 2개 배치" or "결과로 3개의 시안 비교".
+# Spaced counters ("무작위로 2 개"·"도구로 3 가지") and range hyphens
+# ("무작위로 2-3개") are handled by the same trailing boundary: a counter word
+# after optional spaces/tabs (optionally with a following particle) and a
+# half-open range ("2-3"/"2 - 3"/"2~3") both reject a match, even after the
+# optional "-\d{1,4}" group backtracks to the leading number.
+_BARE_ROAD_COUNTER = (
+    r"(?:개|가지|장|번|회|분|초|도|배|단계|등분|차선|시간|코스|명|곳|줄|건|층|쪽|권|"
+    r"잔|병|마리|대|인분|퍼센트|프로|살|채|켤레)"
+)
+_BARE_ROAD_COUNTER_TAIL = (
+    r"(?:을|를|이|가|은|는|의|에|로|으로|만|도|과|와|씩|째|쯤|가량|짜리)?"
+)
 _BARE_ROAD_RE = re.compile(
     r"(?<![가-힣])([가-힣]{1,10}(?:로|길))[ \t]*(\d{1,4}(?:-\d{1,4})?)"
-    r"(?![0-9A-Za-z가-힣]|\.\d)"
+    r"(?![0-9A-Za-z가-힣]|\.\d|[ \t]*[-~][ \t]*\d"
+    r"|[ \t]+" + _BARE_ROAD_COUNTER + _BARE_ROAD_COUNTER_TAIL + r"(?![가-힣]))"
 )
 # Road-name block form: road name + ga-block number + building number (E4-03).
 _ROAD_BLOCK_RE = re.compile(
@@ -232,6 +250,9 @@ _ROAD_NAME_STOPWORDS = frozenset(
         "반영으로", "실행으로", "처리로", "저장으로", "출력으로", "입력으로",
         "말로", "글로", "한글로", "영어로", "국어로", "숫자로", "문자로", "코드로",
         "파일로", "이미지로", "텍스트로", "예를", "무엇으로", "어디로", "누구로",
+        # P3 A5-05: common nouns/adverbs ending in 로/길 that are not road names.
+        "무작위로", "도구로", "재료로", "회로", "도로", "먼길", "산길", "등굣길",
+        "별개로", "단위로",
     }
 )
 # Separator unification for PII scanning: dash-like chars, middle dots and slashes
@@ -338,6 +359,30 @@ def _is_placeholder_core(core: str) -> bool:
     return False
 
 
+def _is_placeholder_request_prefix(prefix: str) -> bool:
+    """Return True when ``prefix`` is built only from filler/verb-stem words.
+
+    P3 E5-03: combinations such as 대충+추천, 좀+정, 맘대로+정 or
+    마음대로+추천 (e.g. "아무거나 대충 추천해주세요", "아무거나 좀 정해줘")
+    must be recognised as request fillers, not content.
+    """
+    if prefix in _PLACEHOLDER_REQUEST_PREFIXES or _is_placeholder_core(prefix):
+        return True
+    if not prefix:
+        return False
+    size = len(prefix)
+    reachable = [False] * (size + 1)
+    reachable[0] = True
+    for start in range(size):
+        if not reachable[start]:
+            continue
+        for end in range(start + 1, size + 1):
+            piece = prefix[start:end]
+            if piece in _REQUEST_FILLER_WORDS or _is_placeholder_core(piece):
+                reachable[end] = True
+    return reachable[size]
+
+
 def _is_placeholder_request_tail(rest: str) -> bool:
     """Return True when the text after a placeholder stem is a filler request.
 
@@ -352,7 +397,7 @@ def _is_placeholder_request_tail(rest: str) -> bool:
             return True
         if rest.endswith(ending):
             prefix = rest[: -len(ending)]
-            if prefix in _PLACEHOLDER_REQUEST_PREFIXES or _is_placeholder_core(prefix):
+            if _is_placeholder_request_prefix(prefix):
                 return True
     return False
 

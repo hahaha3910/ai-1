@@ -2605,6 +2605,218 @@ class ResidualP3E404RoadBoundsTests(unittest.TestCase):
         self.assertIn(evaluation.CODE_RESULT_INVALID, check2["reasons"])
 
 
+class ResidualP3ZeroTests(unittest.TestCase):
+    """Regression tests for PKL3-RP-072 residual P3 (A5-05·B5-04·E5-03·O5-03)."""
+
+    @staticmethod
+    def _refinalize(tampered: dict) -> dict:
+        tampered["rows"] = sorted(
+            tampered["rows"],
+            key=lambda row: (-float(row["final_score"]), row["candidate_id"]),
+        )
+        for index, row in enumerate(tampered["rows"], 1):
+            row["rank"] = index
+        tampered["ranking"] = [row["candidate_id"] for row in tampered["rows"]]
+        tampered["recommendation"] = tampered["ranking"][0] if tampered["ranking"] else ""
+        tampered["result_digest"] = evaluation._canonical_digest(tampered)
+        return tampered
+
+    # --- A5-05: spaced counters and range hyphens after a noun + 로 particle ---
+    def test_spaced_counter_and_range_prose_not_flagged_as_road_address(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        prose = [
+            "무작위로 2 개 배치",
+            "도구로 3 가지 비교",
+            "재료로 2 장 준비",
+            "회로 3 번 반복",
+            "도로 2 차선",
+            "먼길 2 시간",
+            "별개로 2 개 준비",
+            "단위로 2 개 측정",
+            "무작위로 2-3개 배치",
+            "신호로 2-3개 전송",
+            "도구로 2-3개 비교",
+            # No stopword covers these nouns, so the trailing boundary itself
+            # (spaced counter / range / tilde) must reject the road match.
+            "마무리로 2 개 배치",
+            "마무리로 2 개를 배치",
+            "마무리로 2-3개 배치",
+            "마무리로 2 - 3 개 배치",
+            "마무리로 2 ~ 3개 배치",
+            "요약길 2 시간 일정",
+            "예시길 2 차선 비교",
+            # Attached counter prose stays clean.
+            "무작위로 2개 배치",
+            "도구로 3가지 비교",
+            "종로 2개",
+        ]
+        for value in prose:
+            with self.subTest(prose=value):
+                self.assertEqual(schema.detect_personal_data(value), [])
+                self.assertEqual(schema.validate_reason_text(value), value)
+                result = schema.build_example_request("video", _context(purpose=value))
+                self.assertEqual(result["context"]["purpose"], value)
+
+    def test_real_road_addresses_still_detected_after_prose_boundary(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        addresses = [
+            joined("종로 ", "10"),
+            joined("종로 ", "123-4"),
+            joined("종로3가 ", "12"),
+            joined("강남대로 ", "123"),
+            joined("세종로 ", "1"),
+            joined("테헤란로 ", "152"),
+            joined("을지로 ", "100"),
+            joined("퇴계로 ", "100"),
+            joined("명동길 ", "23"),
+            joined("반포대로 ", "5"),
+            joined("남대문로 ", "5"),
+            joined("기장대로 ", "123"),
+            joined("부산 기장군 ", "기장대로 123"),
+            joined("서울 강남구 ", "테헤란로 152"),
+            joined("해운대구 ", "센텀중앙로 90"),
+            joined("을지로3가 ", "5"),
+            joined("종로5가 ", "10"),
+            joined("테헤란로 ", "152-3"),
+            joined("강남대로 ", "123번길 45"),
+            joined("테헤란로", "152"),
+            joined("강남구테헤란로 ", "152"),
+            joined("주소는 테헤란로 ", "152 입니다"),
+        ]
+        for value in addresses:
+            with self.subTest(address=value):
+                self.assertIn("address", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError) as caught:
+                    schema.validate_reason_text(value)
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+
+    # --- B5-04: absolute evaluated_at floor for projects with no history ---
+    def test_storeless_project_rejects_pre_epoch_evaluated_at(self):
+        self.assertEqual(evaluation.MIN_EVALUATED_AT, "2026-01-01T00:00:00+09:00")
+        store = PreferenceStore()
+        awaiting = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        baseline = evaluation.evaluate_candidates(
+            PreferenceStore(), PROJECT_A, _candidates(), at=T1, use_preferences=False
+        )
+        self.assertEqual(awaiting["status"], "AWAITING_APPROVAL")
+        self.assertEqual(baseline["status"], "BASELINE")
+        for label, result in (("AWAITING_APPROVAL", awaiting), ("BASELINE", baseline)):
+            active_store = store if label == "AWAITING_APPROVAL" else PreferenceStore()
+            self.assertTrue(
+                evaluation.validate_evaluation_result(active_store, result, at=T1)["valid"],
+                label,
+            )
+            for past in (
+                "2019-01-01T00:00:00+09:00",
+                "2020-01-01T09:00:00+09:00",
+                "2025-12-31T23:59:59+09:00",
+            ):
+                with self.subTest(case=label, evaluated_at=past):
+                    tampered = copy.deepcopy(result)
+                    tampered["evaluated_at"] = past
+                    check = evaluation.validate_evaluation_result(
+                        active_store, self._refinalize(tampered), at=T1
+                    )
+                    self.assertFalse(check["valid"])
+                    self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+            with self.subTest(case=label, floor="exact"):
+                at_floor = copy.deepcopy(result)
+                at_floor["evaluated_at"] = evaluation.MIN_EVALUATED_AT
+                self.assertTrue(
+                    evaluation.validate_evaluation_result(
+                        active_store, self._refinalize(at_floor), at=T1
+                    )["valid"]
+                )
+            with self.subTest(case=label, skew="300s"):
+                skewed = copy.deepcopy(result)
+                skewed["evaluated_at"] = T2
+                self.assertTrue(
+                    evaluation.validate_evaluation_result(
+                        active_store, self._refinalize(skewed), at=T1
+                    )["valid"]
+                )
+            with self.subTest(case=label, skew="301s"):
+                skewed = copy.deepcopy(result)
+                skewed["evaluated_at"] = "2026-12-21T10:10:01+09:00"
+                check = evaluation.validate_evaluation_result(
+                    active_store, self._refinalize(skewed), at=T1
+                )
+                self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+
+    # --- E5-03: request placeholder with combined filler prefix + complex ending ---
+    def test_residual_request_placeholders_with_complex_endings_rejected(self):
+        residual = [
+            "아무거나 대충 추천해주세요",
+            "아무거나 좀 정해줘",
+            "아무거나 대충 선택해주세요",
+            "아무거나 맘대로 정해줘",
+            "아무거나 좀 추천해줘",
+            "아무거나 마음대로 추천해줘",
+            "아무거나 아무렇게나 추천해줘",
+            "아무거나 대강 정해줘",
+        ]
+        for value in residual:
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(subject=value))
+                self.assertIn("EXAMPLE_FIELD_NOT_CONCRETE", str(caught.exception))
+        concrete = [
+            "테스트 화면을 처음 보는 사용자", "기타 연주하는 사람", "상관없는 화면 구성",
+            "적당히 큰 글자", "아무거나 해도 되는 디자인", "아무거나 좋아하는 사용자",
+            "아무거나 선택 가능한 화면", "적당히 해도 되는 구성", "아무거나 추천하는 사람",
+            "아무거나 해주는 앱", "아무거나 골랐을 때 보이는 화면", "적당히 어두운 배경",
+            "아무거나 해도 무방한 단순한 카드", "아무거나 입력 가능한 검색창",
+            "그냥 단순한 카드", "빨리 이해되는 화면", "좀 더 큰 글자",
+            "대충 그린 와이어프레임", "얼른 알아보는 안내판", "아무거나 그냥 두면 되는 화면",
+            "아무거나 대충 그린 초안", "아무거나 좀 더 큰 글자", "아무거나 골라 담는 화면",
+            "아무거나 해보는 사람", "아무거나 맘대로 만드는 앱", "아무거나 빨리 끝나는 화면",
+        ]
+        for value in concrete:
+            with self.subTest(concrete=value):
+                result = schema.build_example_request("video", _context(subject=value))
+                self.assertEqual(result["context"]["subject"], value)
+
+    # --- O5-03: empty string at is a caller error, only None means omitted ---
+    def test_empty_string_at_fails_closed_while_none_uses_store_clock(self):
+        store = PreferenceStore(clock=lambda: T1)
+        record = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertTrue(evaluation.validate_evaluation_result(store, result)["valid"])
+        self.assertTrue(evaluation.validate_evaluation_result(store, result, at=None)["valid"])
+        for bad_at in ("", 0, False, [], {}):
+            with self.subTest(at=repr(bad_at)):
+                check = evaluation.validate_evaluation_result(store, result, at=bad_at)
+                self.assertFalse(check["valid"])
+                self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+                applied = evaluation.apply_evaluation_result(store, result, at=bad_at)
+                self.assertFalse(applied["applied"])
+                self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+        # An expiring record must still report RESULT_INVALID for at="", not EXPIRED.
+        expiring = PreferenceStore(clock=lambda: T1)
+        expiring.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", expires_at=T3, at=T0,
+        )
+        expiring.approve_project(PROJECT_A, at=T0)
+        expiring_result = evaluation.evaluate_candidates(
+            expiring, PROJECT_A, _candidates(), at=T1
+        )
+        check = evaluation.validate_evaluation_result(expiring, expiring_result, at="")
+        self.assertFalse(check["valid"])
+        self.assertEqual(check["reasons"], [evaluation.CODE_RESULT_INVALID])
+        applied = evaluation.apply_evaluation_result(expiring, expiring_result, at="")
+        self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+        self.assertTrue(evaluation.validate_evaluation_result(expiring, expiring_result)["valid"])
+
+
 class DocAndChangelogTests(unittest.TestCase):
     def test_document_exists_with_required_sections(self):
         self.assertTrue(DOC_PATH.exists(), "docs/QUALITY_04_PREFERENCE_PROFILE.md missing")

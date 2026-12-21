@@ -35,6 +35,11 @@ AVOID_WEIGHT = -15
 # P3 B3-18: a result may not claim an evaluated_at far ahead of the
 # verification reference time (allows small clock skew only).
 MAX_EVAL_FUTURE_SKEW_SECONDS = 300
+# P3 B5-04: service-epoch floor for evaluated_at.  QUALITY-04 was introduced in
+# December 2026; a result claiming an evaluation before this floor is malformed.
+# It covers projects that have no records and no approval history yet, where the
+# project-specific floor (earliest record/approval) has nothing to anchor to.
+MIN_EVALUATED_AT = "2026-01-01T00:00:00+09:00"
 
 MODE_BASELINE = "baseline"
 MODE_WITH_PREFERENCES = "with_preferences"
@@ -374,13 +379,19 @@ def validate_evaluation_result(
 
     # With no explicit ``at`` the check uses the current time (never the result's
     # evaluated_at), so expired preferences fail closed at apply time.
-    when = at if at else store._at(None)
+    # P3 O5-03: an explicitly supplied empty/non-string ``at`` is a caller error,
+    # not "omitted"; only ``None`` falls back to the store clock.
+    at_invalid = at is not None and (not isinstance(at, str) or not at)
+    when = store._at(None) if at is None else at
     reasons: list[str] = []
     blocked: list[str] = []
 
     def add_reason(code: str) -> None:
         if code not in reasons:
             reasons.append(code)
+
+    if at_invalid:
+        add_reason(CODE_RESULT_INVALID)
 
     # 1) Result integrity: digest + structural consistency (blocks stripped results).
     digest = result.get("result_digest")
@@ -515,7 +526,7 @@ def validate_evaluation_result(
             blocked.append(record_id)
             add_reason(CODE_UNCONFIRMED)
             continue
-        if store._is_expired(record, when):
+        if not at_invalid and store._is_expired(record, when):
             blocked.append(record_id)
             add_reason(CODE_EXPIRED)
             continue
@@ -615,6 +626,8 @@ def validate_evaluation_result(
     # A later approval decision does not invalidate an old result: the existing
     # contract re-allows a revoked-then-approved result (probe ae66b38 C-08).
     if evaluated_dt is not None:
+        if evaluated_dt < datetime.fromisoformat(MIN_EVALUATED_AT):
+            add_reason(CODE_RESULT_INVALID)
         if any(evaluated_dt < bound for bound in evaluated_lower_bounds):
             add_reason(CODE_RESULT_INVALID)
         if not applied_entries:
