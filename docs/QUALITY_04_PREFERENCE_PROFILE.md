@@ -56,7 +56,7 @@
 
 ### 2.3 개인정보 차단
 
-선택형 입력만 받으므로 자유 텍스트는 `reason_text`와 예시 요청 5필드뿐이며, 저장 전 NFKC 정규화 후 이메일·전화번호·주민번호 모양·URL·긴 토큰·`@멘션` 패턴을 검사해 `PERSONAL_DATA_BLOCKED`로 거부한다. 사적인 대화 원문 수집·추론 기능은 아예 없다(`inference_allowed = False`).
+선택형 입력만 받으므로 자유 텍스트는 `reason_text`와 예시 요청 5필드뿐이며, 저장 전 NFKC 정규화와 제로폭·형식 문자(`Cf`) 제거, 제어문자 공백 접기 후 다음 패턴을 검사해 `PERSONAL_DATA_BLOCKED`로 거부한다 — 이메일(전각·한글 인접·제로폭 분리 포함), 휴대전화(하이픈·공백·괄호·5자리 꼬리·제로폭 분리 포함), 국내 유선전화(`02`·지역번호·`070`), 국제전화(`+`·`00` 국가번호, `+82` 휴대전화 포함), 주민등록번호 모양(외국인 포함 뒷자리 5~8), 계좌 모양(하이픈 묶음 10~16자리·연속 10~16자리·은행 키워드 인접), 주소 모양(행정구역·도로명+동·호 조합), `http`/`https`/`hxxp`/`fxp`·`www.` URL, 32자 이상 토큰(소문자 snake_case라도 숫자가 섞이면 차단), `@멘션`. 소문자 영문·밑줄만으로 된 32자 이상 식별자(합성 보고서 점검 이름 등)는 오탐 예외로 둔다. 사적인 대화 원문 수집·추론 기능은 아예 없다(`inference_allowed = False`).
 
 ## 3. 입력 양식
 
@@ -86,6 +86,9 @@
 - **철회(`withdraw`)**: 즉시 `active=False`, `withdrawn=True`, `withdrawn_at` 기록, `version`+1. 철회된 레코드는 수정·재확인·재철회 불가.
 - **삭제(`delete`)**: 레코드를 제거하고 내용 없는 tombstone(`record_id`, `deleted_at`, `last_version`, `history_entries`)만 남긴다.
 - **즉시 반영 차단**: 평가 결과는 사용한 `record_id`와 `version`을 기억한다. 적용 직전에 `validate_evaluation_result`가 저장소 상태를 다시 확인해 철회(`PREFERENCE_WITHDRAWN`)·삭제(`PREFERENCE_DELETED`)·수정(`PREFERENCE_REVISED`)·만료(`PREFERENCE_EXPIRED`)·미확인(`PREFERENCE_UNCONFIRMED`)·승인 철회(`PROJECT_APPROVAL_REVOKED`)면 `apply_evaluation_result`를 `applied=false`로 차단한다.
+- **만료 판정 기준**: `validate_evaluation_result`/`apply_evaluation_result`에서 `at`을 생략하면 결과의 `evaluated_at`이 아니라 **현재 시각**(`PreferenceStore(clock=...)` 주입 또는 시스템 시각)으로 TTL을 판정한다.
+- **결과 무결성**: `evaluate_candidates` 결과에 `result_digest`(정렬 JSON의 SHA-256)를 붙인다. `validate_evaluation_result`는 다이제스트, `mode`/`status`/`approved`/`applied_preferences`/`preference_versions` 정합, `rows`의 점수·보정·일치 목록, `ranking`/`recommendation` 재계산을 확인하고 불일치 시 `RESULT_INVALID`로 차단한다(`applied_preferences`를 비워 철회를 우회하는 변조 차단).
+- **직렬화 재검증(`from_json`)**: 레코드 필수 키·타입·선택지 유효성, `confirmation`·`user_confirmed`·`confirmed_at` 일관성, `withdrawn`·`active`·`withdrawn_at` 일관성, `version`≥1과 이력 버전 연속(`1..version`), 첫 `create`/`confirm`/`revise`/`withdraw` 전이와 `changed_fields`, 최종 스냅샷=현재 레코드, `synthetic` 플래그, 승인 레코드의 불리언 `approved`·시각·note, tombstone 구조를 다시 검사한다. 불일치·필수 키 누락·손상된 `expires_at`은 `ValidationError`(`STORE_PAYLOAD_INVALID`)로 거부한다. 유효하지 않은 `confirmation` 값의 레코드는 적재하지 않아 평가에서 제외한다(fail-closed).
 
 ## 5. 프로젝트 / 작업 격리
 
@@ -187,10 +190,10 @@ python3 -m lab.quality04.cli --verify
 
 ## 9. 테스트 (실측)
 
-- `python3 -m unittest tests.test_quality04_preference` — **107/107 OK** (스키마/양식/예시 요청, 기록·확인·수정·철회·삭제, 프로젝트·작업 격리, 승인 게이트, 평가·즉시 차단, 직렬화, 합성 3회 비교, CLI, AST 안전 경계, 문서·체인지로그)
+- `python3 -m unittest tests.test_quality04_preference` — **124/124 OK** (스키마/양식/예시 요청, 기록·확인·수정·철회·삭제, 프로젝트·작업 격리, 승인 게이트, 평가·즉시 차단, 직렬화, 합성 3회 비교, CLI, AST 안전 경계, 문서·체인지로그 + `P2P3HardeningRegressionTests` 17건)
 - `python3 -m unittest tests.test_security` — **2/2 OK** (비밀값 스캔 0건)
-- 전체 `python3 -m unittest discover -s tests` — **752/752 OK** (기준선 645 + 신규 107)
-- `python3 -m pytest` — **752 passed, 93 subtests passed**
+- 전체 `python3 -m unittest discover -s tests` — **769/769 OK** (기준선 645 + 신규 124)
+- `python3 -m pytest` — **769 passed, 147 subtests passed**
 - `python3 -m lab.quality04.cli --verify` — **6/6 OK**
 
 ## 10. 미검증 / 남은 것 (정직)
@@ -201,3 +204,23 @@ python3 -m lab.quality04.cli --verify
 - 점수 가중치(+10/−15)는 합성 비교용 결정적 규칙이며 실제 사용자 만족도로 보정·검증되지 않았다.
 - `TASK 198` 담당(`vooy-1`)과 그 상태(`OPEN`)·원본 기록은 수정하지 않았다.
 - 실제 배포·`main` 병합·STOP 해제·외부 호출은 하지 않았다.
+
+## 11. P2·P3 보강 패치 (PKL3-RP-067 대응)
+
+피클 3 독립 검증 보고(PKL3-RP-067, CONDITIONAL)의 P2 4계열(프로브 6항목)과 P3 6항목을 모두 보강했다. `ae66b38` 위의 후속 커밋이며 `main@0bddb7a`·TASK 198·0원·`STOP=TRUE`는 그대로다.
+
+| ID | 항목 | 보강 내용 |
+| --- | --- | --- |
+| P2 F-01 | `from_json` 상태 재검증 | 레코드 필수 키·타입·선택지 유효성, `confirmation`·`user_confirmed`·`confirmed_at`, `withdrawn`·`active`·`withdrawn_at`, `version`≥1·이력 버전 연속(1..version), 첫 `create`/`confirm`/`revise`/`withdraw` 전이와 `changed_fields`, 최종 스냅샷=현재 레코드, `synthetic` 플래그, 승인 레코드 `approved` 불리언·시각·note를 재검증. 불일치·키 누락·손상된 `expires_at`은 `ValidationError`. 유효하지 않은 `confirmation` 문자열은 레코드를 적재하지 않아 평가에서 제외(fail-closed). |
+| P2 F-02 | `at` 생략 시 TTL 기준 | 기본 시각을 `evaluated_at`이 아니라 저장소 현재 시각(`store._at(None)`, `clock` 주입 가능)으로 변경 → 만료 취향은 `PREFERENCE_EXPIRED`로 차단. |
+| P2 F-03 | 평가 결과 무결성 | `result_digest`(정렬 JSON SHA-256) + `mode`/`status`/`approved`/`applied_preferences`/`preference_versions` 정합 + `rows`·`ranking`·`recommendation` 재계산 대조. 불일치나 `applied_preferences`를 비운 변조는 `RESULT_INVALID`. |
+| P2 F-04 | 개인정보 패턴 확장 | 유선·국제·괄호·5자리 꼬리 전화, 외국인 포함 RRN 뒷자리 5~8, 계좌 모양(하이픈 묶음 10~16자리·연속 10~16자리·은행 키워드), 주소 모양(행정구역·도로명·동·호), `www.`·`hxxp`·`fxp` URL, 숫자가 섞인 32자 이상 소문자 snake_case 토큰, 제로폭(`Cf`) 제거 정규화. 합성 보고서 점검 이름 같은 소문자 영문·밑줄 식별자와 정상 문맥 오탐 0건 회귀 확인. |
+| P3 F-05 | 필수 키 누락 | `from_json`이 `KeyError` 대신 `ValidationError`로 거부. |
+| P3 F-06 | 불리언 엄격성 | `approve_project(approved="yes"/"false"/"0"/1/0/None)`은 승인으로 처리하지 않으며(`approved is True`만 승인, 나머지는 `approved=False`), `from_json`의 비불리언 `approved`는 `ValidationError`. `user_confirmed`는 기존처럼 불리언만 허용. |
+| P3 F-07 | 식별자 앵커 | `record_id`·`candidate_id`·`project_id`·`task_id` 정규식을 `\A...\Z` + `fullmatch`로 바꿔 후행 개행·공백·제어문자 우회 차단. |
+| P3 F-08 | 자리표시 변형 | 구두점·조사/어미(`아무거나요`, `미정입니다`), `테스트용`, `TBD!`, 반복(`없음 없음`)을 정규화 후 판정해 `EXAMPLE_FIELD_NOT_CONCRETE`로 거부. |
+
+- 보강 회귀 테스트: `tests/test_quality04_preference.py`의 `P2P3HardeningRegressionTests` 17건 추가(총 124건).
+- 피클 3 원본 `probe_quality04_ae66b38.py`(무수정, sha256 `a6c5e18f…517d`) 실행 결과 **59/59 PASS**(보강 전 47/59).
+- 테스트 실측: `tests.test_quality04_preference` 124/124 OK · 전체 `unittest discover` 769/769 OK · `pytest` 769 passed(147 subtests) · `tests.test_security` 2/2 OK · `cli --verify` 6/6 OK.
+- `origin/main@0bddb7a` 무변경, TASK 198 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지.

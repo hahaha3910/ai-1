@@ -49,10 +49,59 @@ EXCLUDE_TASK_SCOPE = "TASK_SCOPE_MISMATCH"
 EXCLUDE_SHARED = "SHARED_OPT_IN_REQUIRED"
 EXCLUDE_AWAITING_APPROVAL = "AWAITING_PROJECT_APPROVAL"
 
-_RECORD_ID_RE = re.compile(r"^pref-[0-9a-f]{12}$")
+_RECORD_ID_RE = re.compile(r"\Apref-[0-9a-f]{12}\Z")
 _REVISABLE_FIELDS = frozenset(
     {"option_id", "polarity", "reason_code", "reason_text", "expires_at", "task_id"}
 )
+_SNAPSHOT_KEYS = (
+    "domain",
+    "option_id",
+    "polarity",
+    "reason_code",
+    "reason_text",
+    "task_id",
+    "confirmation",
+    "expires_at",
+    "active",
+    "withdrawn",
+    "withdrawn_at",
+    "shared",
+)
+_RECORD_REQUIRED_KEYS = (
+    "schema",
+    "record_id",
+    "project_id",
+    "task_id",
+    "domain",
+    "option_id",
+    "polarity",
+    "reason_code",
+    "reason_text",
+    "confirmation",
+    "confirmed_at",
+    "data_origin",
+    "synthetic",
+    "user_confirmed",
+    "created_at",
+    "updated_at",
+    "version",
+    "active",
+    "withdrawn",
+    "withdrawn_at",
+    "expires_at",
+    "shared",
+    "history",
+)
+_HISTORY_REQUIRED_KEYS = ("version", "action", "at", "snapshot")
+_APPROVAL_REQUIRED_KEYS = ("project_id", "approved", "approved_at", "decided_at", "note")
+_TOMBSTONE_REQUIRED_KEYS = (
+    "record_id",
+    "project_id",
+    "deleted_at",
+    "last_version",
+    "history_entries",
+)
+_HISTORY_ACTIONS = ("create", "confirm", "revise", "withdraw")
 
 
 class PreferenceStateError(ConflictError):
@@ -96,6 +145,305 @@ def _snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _payload_error(message: str) -> ValidationError:
+    return ValidationError(f"STORE_PAYLOAD_INVALID: {message}")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_iso_payload(value: Any, field: str) -> datetime:
+    try:
+        return _parse_iso(value, field)
+    except ValidationError as exc:
+        raise _payload_error(f"{field} must be an ISO-8601 timestamp with timezone") from exc
+
+
+def _validate_snapshot_payload(snapshot: Any, domain: str, shared: bool) -> Mapping[str, Any]:
+    if not isinstance(snapshot, Mapping):
+        raise _payload_error("history snapshot must be an object")
+    if any(key not in snapshot for key in _SNAPSHOT_KEYS):
+        raise _payload_error("history snapshot missing field")
+    if snapshot["domain"] != domain:
+        raise _payload_error("snapshot domain mismatch")
+    schema.validate_option(domain, snapshot["option_id"])
+    schema.validate_polarity(snapshot["polarity"])
+    schema.validate_reason_code(snapshot["reason_code"])
+    snap_reason = snapshot["reason_text"]
+    if not isinstance(snap_reason, str) or schema.validate_reason_text(snap_reason) != snap_reason:
+        raise _payload_error("snapshot reason_text invalid")
+    snap_task = snapshot["task_id"]
+    if not isinstance(snap_task, str):
+        raise _payload_error("snapshot task_id invalid")
+    schema.validate_task_id(snap_task)
+    if snapshot["confirmation"] not in (CONFIRMED, HYPOTHESIS):
+        raise _payload_error("snapshot confirmation invalid")
+    snap_expiry = snapshot["expires_at"]
+    if not isinstance(snap_expiry, str):
+        raise _payload_error("snapshot expires_at invalid")
+    schema.validate_expires_at(snap_expiry)
+    snap_active = snapshot["active"]
+    snap_withdrawn = snapshot["withdrawn"]
+    snap_withdrawn_at = snapshot["withdrawn_at"]
+    if not isinstance(snap_active, bool) or not isinstance(snap_withdrawn, bool):
+        raise _payload_error("snapshot active/withdrawn invalid")
+    if snap_withdrawn == snap_active:
+        raise _payload_error("snapshot active/withdrawn inconsistent")
+    if not isinstance(snap_withdrawn_at, str):
+        raise _payload_error("snapshot withdrawn_at invalid")
+    if snap_withdrawn:
+        _parse_iso_payload(snap_withdrawn_at, "snapshot.withdrawn_at")
+    elif snap_withdrawn_at != "":
+        raise _payload_error("snapshot withdrawn_at must be empty")
+    if not isinstance(snapshot["shared"], bool) or snapshot["shared"] != shared:
+        raise _payload_error("snapshot shared mismatch")
+    return snapshot
+
+
+def _validate_record_payload(record: Any) -> dict[str, Any] | None:
+    """Re-validate a serialized record; return None to drop an unrecognized state."""
+    if not isinstance(record, Mapping):
+        raise _payload_error("record must be an object")
+    missing = [key for key in _RECORD_REQUIRED_KEYS if key not in record]
+    if missing:
+        raise _payload_error("missing record field(s): " + ",".join(missing))
+    if record["schema"] != RECORD_SCHEMA:
+        raise _payload_error("record schema mismatch")
+    record_id = record["record_id"]
+    if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
+        raise _payload_error("bad record_id")
+    schema.validate_project_id(record["project_id"])
+    task_id = record["task_id"]
+    if not isinstance(task_id, str):
+        raise _payload_error("task_id must be a string")
+    schema.validate_task_id(task_id)
+    domain = schema.validate_domain(record["domain"])
+    schema.validate_option(domain, record["option_id"])
+    schema.validate_polarity(record["polarity"])
+    schema.validate_reason_code(record["reason_code"])
+    reason_text = record["reason_text"]
+    if not isinstance(reason_text, str) or schema.validate_reason_text(reason_text) != reason_text:
+        raise _payload_error("reason_text invalid")
+    expires_at = record["expires_at"]
+    if not isinstance(expires_at, str):
+        raise _payload_error("expires_at must be a string")
+    schema.validate_expires_at(expires_at)
+    data_origin = record["data_origin"]
+    if data_origin not in DATA_ORIGINS:
+        raise _payload_error("bad data_origin")
+    if not isinstance(record["synthetic"], bool) or record["synthetic"] != (
+        data_origin == ORIGIN_SYNTHETIC
+    ):
+        raise _payload_error("synthetic flag mismatch")
+    if not isinstance(record["shared"], bool):
+        raise _payload_error("shared must be boolean")
+
+    confirmation = record["confirmation"]
+    if confirmation not in (CONFIRMED, HYPOTHESIS):
+        # Unrecognized confirmation states can never be applied; drop fail-closed.
+        return None
+    user_confirmed = record["user_confirmed"]
+    if not isinstance(user_confirmed, bool) or user_confirmed != (confirmation == CONFIRMED):
+        raise _payload_error("confirmation/user_confirmed mismatch")
+    confirmed_at = record["confirmed_at"]
+    if not isinstance(confirmed_at, str):
+        raise _payload_error("confirmed_at must be a string")
+    if confirmation == CONFIRMED:
+        if not confirmed_at:
+            raise _payload_error("confirmed_at required")
+        _parse_iso_payload(confirmed_at, "confirmed_at")
+    elif confirmed_at != "":
+        raise _payload_error("confirmed_at must be empty for HYPOTHESIS")
+
+    created_at = record["created_at"]
+    updated_at = record["updated_at"]
+    if not isinstance(created_at, str) or not isinstance(updated_at, str):
+        raise _payload_error("timestamps must be strings")
+    created_dt = _parse_iso_payload(created_at, "created_at")
+    updated_dt = _parse_iso_payload(updated_at, "updated_at")
+    if updated_dt < created_dt:
+        raise _payload_error("updated_at precedes created_at")
+
+    version = record["version"]
+    if not _is_int(version) or version < 1:
+        raise _payload_error("version must be a positive integer")
+    active = record["active"]
+    withdrawn = record["withdrawn"]
+    if not isinstance(active, bool) or not isinstance(withdrawn, bool):
+        raise _payload_error("active/withdrawn must be boolean")
+    if withdrawn == active:
+        raise _payload_error("active/withdrawn inconsistent")
+    withdrawn_at = record["withdrawn_at"]
+    if not isinstance(withdrawn_at, str):
+        raise _payload_error("withdrawn_at must be a string")
+    if withdrawn:
+        if not withdrawn_at:
+            raise _payload_error("withdrawn_at required")
+        _parse_iso_payload(withdrawn_at, "withdrawn_at")
+    elif withdrawn_at != "":
+        raise _payload_error("withdrawn_at must be empty when active")
+
+    history = record["history"]
+    if not isinstance(history, list) or not history:
+        raise _payload_error("history must be a non-empty list")
+    if len(history) != version:
+        raise _payload_error("history length must equal version")
+
+    prev_at_dt: datetime | None = None
+    prev_snapshot: Mapping[str, Any] | None = None
+    expected_confirmed_at = ""
+    for index, entry in enumerate(history, 1):
+        if not isinstance(entry, Mapping):
+            raise _payload_error("history entry must be an object")
+        missing_entry = [key for key in _HISTORY_REQUIRED_KEYS if key not in entry]
+        if missing_entry:
+            raise _payload_error("history entry missing field(s): " + ",".join(missing_entry))
+        entry_version = entry["version"]
+        if not _is_int(entry_version) or entry_version != index:
+            raise _payload_error("history version sequence invalid")
+        action = entry["action"]
+        if action not in _HISTORY_ACTIONS:
+            raise _payload_error("history action invalid")
+        if index == 1 and action != "create":
+            raise _payload_error("first history action must be create")
+        if index > 1 and action == "create":
+            raise _payload_error("create action only allowed once")
+        entry_at = entry["at"]
+        if not isinstance(entry_at, str):
+            raise _payload_error("history at must be a string")
+        entry_dt = _parse_iso_payload(entry_at, "history.at")
+        if prev_at_dt is not None and entry_dt < prev_at_dt:
+            raise _payload_error("history timestamps must not go backwards")
+        prev_at_dt = entry_dt
+        if index == 1 and entry_at != created_at:
+            raise _payload_error("create history time mismatch")
+        if index == len(history) and entry_at != updated_at:
+            raise _payload_error("last history time mismatch")
+
+        snapshot = _validate_snapshot_payload(entry["snapshot"], record["domain"], record["shared"])
+        snap_active = snapshot["active"]
+        snap_withdrawn = snapshot["withdrawn"]
+        snap_conf = snapshot["confirmation"]
+
+        if index == 1:
+            if snap_active is not True or snap_withdrawn is not False or snapshot["withdrawn_at"] != "":
+                raise _payload_error("create snapshot must be active")
+        else:
+            if prev_snapshot is None:
+                raise _payload_error("history missing previous snapshot")
+            if prev_snapshot["withdrawn"]:
+                raise _payload_error("history entries after withdraw")
+            if snapshot["domain"] != prev_snapshot["domain"] or snapshot["shared"] != prev_snapshot["shared"]:
+                raise _payload_error("immutable snapshot field changed")
+            if action == "confirm":
+                if prev_snapshot["confirmation"] != HYPOTHESIS or snap_conf != CONFIRMED:
+                    raise _payload_error("confirm must promote HYPOTHESIS to CONFIRMED")
+                if snap_active is not True or snap_withdrawn is not False or snapshot["withdrawn_at"] != "":
+                    raise _payload_error("cannot confirm inactive record")
+                for key in _SNAPSHOT_KEYS:
+                    if key != "confirmation" and snapshot[key] != prev_snapshot[key]:
+                        raise _payload_error("confirm changed non-confirmation field")
+            elif action == "revise":
+                if snap_active is not True or snap_withdrawn is not False or snapshot["withdrawn_at"] != "":
+                    raise _payload_error("cannot revise inactive record")
+                expected_changed = sorted(
+                    key for key in _REVISABLE_FIELDS if snapshot[key] != prev_snapshot[key]
+                )
+                if entry.get("changed_fields") != expected_changed or not expected_changed:
+                    raise _payload_error("revise changed_fields mismatch")
+                for key in _SNAPSHOT_KEYS:
+                    if key in _REVISABLE_FIELDS or key == "confirmation":
+                        continue
+                    if snapshot[key] != prev_snapshot[key]:
+                        raise _payload_error("revise changed non-revisable field")
+            elif action == "withdraw":
+                if snap_active is not False or snap_withdrawn is not True:
+                    raise _payload_error("withdraw must deactivate record")
+                if snapshot["withdrawn_at"] != entry_at:
+                    raise _payload_error("withdraw snapshot time mismatch")
+                for key in _SNAPSHOT_KEYS:
+                    if key in ("active", "withdrawn", "withdrawn_at"):
+                        continue
+                    if snapshot[key] != prev_snapshot[key]:
+                        raise _payload_error("withdraw changed non-state field")
+                if index != len(history):
+                    raise _payload_error("history entries after withdraw")
+                optional_reason = entry.get("reason_code")
+                if optional_reason not in (None, ""):
+                    schema.validate_reason_code(optional_reason)
+        prev_snapshot = snapshot
+        if action in ("create", "confirm", "revise"):
+            expected_confirmed_at = entry_at if snap_conf == CONFIRMED else ""
+
+    if prev_snapshot is None:
+        raise _payload_error("history empty")
+    if withdrawn and history[-1]["action"] != "withdraw":
+        raise _payload_error("withdrawn record must end with withdraw")
+    if not withdrawn and history[-1]["action"] == "withdraw":
+        raise _payload_error("withdraw state mismatch")
+    if prev_snapshot["confirmation"] != confirmation:
+        raise _payload_error("final snapshot confirmation mismatch")
+    final_snapshot = {key: prev_snapshot[key] for key in _SNAPSHOT_KEYS}
+    if final_snapshot != _snapshot(record):
+        raise _payload_error("final snapshot mismatch")
+    if confirmed_at != expected_confirmed_at:
+        raise _payload_error("confirmed_at mismatch")
+    return copy.deepcopy(dict(record))
+
+
+def _validate_approval_payload(key: Any, item: Any) -> dict[str, Any]:
+    if not isinstance(key, str):
+        raise _payload_error("approval key must be a string")
+    schema.validate_project_id(key)
+    if not isinstance(item, Mapping):
+        raise _payload_error("approval must be an object")
+    if any(required not in item for required in _APPROVAL_REQUIRED_KEYS):
+        raise _payload_error("approval missing field")
+    if item["project_id"] != key:
+        raise _payload_error("approval project_id mismatch")
+    approved = item["approved"]
+    if not isinstance(approved, bool):
+        raise _payload_error("approval approved must be boolean")
+    approved_at = item["approved_at"]
+    decided_at = item["decided_at"]
+    note = item["note"]
+    if not isinstance(approved_at, str) or not isinstance(decided_at, str) or not isinstance(note, str):
+        raise _payload_error("approval fields must be strings")
+    if not decided_at:
+        raise _payload_error("approval decided_at required")
+    _parse_iso_payload(decided_at, "decided_at")
+    if approved:
+        if not approved_at:
+            raise _payload_error("approved_at required")
+        _parse_iso_payload(approved_at, "approved_at")
+        if approved_at != decided_at:
+            raise _payload_error("approved_at must equal decided_at")
+    elif approved_at != "":
+        raise _payload_error("approved_at must be empty when not approved")
+    if schema.validate_reason_text(note) != note:
+        raise _payload_error("approval note is not normalized")
+    return copy.deepcopy(dict(item))
+
+
+def _validate_tombstone_payload(key: Any, item: Any) -> dict[str, Any]:
+    if not isinstance(key, str) or not _RECORD_ID_RE.fullmatch(key):
+        raise _payload_error("bad tombstone key")
+    if not isinstance(item, Mapping):
+        raise _payload_error("malformed tombstone")
+    if any(required not in item for required in _TOMBSTONE_REQUIRED_KEYS):
+        raise _payload_error("tombstone missing field")
+    if item["record_id"] != key:
+        raise _payload_error("tombstone record_id mismatch")
+    schema.validate_project_id(item["project_id"])
+    _parse_iso_payload(item["deleted_at"], "deleted_at")
+    if not _is_int(item["last_version"]) or item["last_version"] < 1:
+        raise _payload_error("tombstone last_version invalid")
+    if not _is_int(item["history_entries"]) or item["history_entries"] < 1:
+        raise _payload_error("tombstone history_entries invalid")
+    return copy.deepcopy(dict(item))
+
+
 class PreferenceStore:
     """In-memory (JSON-serializable) explicit preference store."""
 
@@ -114,7 +462,7 @@ class PreferenceStore:
 
     def _require(self, record_id: Any, project_id: Any) -> dict[str, Any]:
         project = schema.validate_project_id(project_id)
-        if not isinstance(record_id, str) or not _RECORD_ID_RE.match(record_id):
+        if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
             raise NotFoundError("PREFERENCE_NOT_FOUND")
         record = self._records.get(record_id)
         # Cross-project access is indistinguishable from a missing record.
@@ -178,10 +526,12 @@ class PreferenceStore:
         project = schema.validate_project_id(project_id)
         when = self._at(at)
         clean_note = schema.validate_reason_text(note)
+        # Only a literal boolean True approves; any non-boolean value is fail-closed (not approved).
+        approved_flag = approved is True
         record = {
             "project_id": project,
-            "approved": bool(approved),
-            "approved_at": when if approved else "",
+            "approved": approved_flag,
+            "approved_at": when if approved_flag else "",
             "decided_at": when,
             "note": clean_note,
         }
@@ -255,7 +605,7 @@ class PreferenceStore:
                 f"{project}|{task}|{dom}|{option}|{pol}|{when}"
             )
         else:
-            if not isinstance(record_id, str) or not _RECORD_ID_RE.match(record_id):
+            if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
                 raise ValidationError("RECORD_ID_INVALID: expected pref-<12 hex>")
             if record_id in self._records or record_id in self._tombstones:
                 raise ConflictError("RECORD_ID_DUPLICATE")
@@ -606,36 +956,37 @@ class PreferenceStore:
             raise ValidationError("STORE_PAYLOAD_INVALID: not valid JSON") from exc
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
             raise ValidationError("STORE_PAYLOAD_INVALID: schema mismatch")
-        store = cls(clock=clock)
-        records = data.get("records")
-        tombstones = data.get("tombstones")
-        approvals = data.get("project_approvals")
-        sequence = data.get("sequence")
+        for key in ("records", "tombstones", "project_approvals", "sequence"):
+            if key not in data:
+                raise ValidationError(f"STORE_PAYLOAD_INVALID: missing section {key}")
+        records = data["records"]
+        tombstones = data["tombstones"]
+        approvals = data["project_approvals"]
+        sequence = data["sequence"]
         if (
             not isinstance(records, list)
             or not isinstance(tombstones, dict)
             or not isinstance(approvals, dict)
+            or isinstance(sequence, bool)
             or not isinstance(sequence, int)
             or sequence < 0
         ):
             raise ValidationError("STORE_PAYLOAD_INVALID: malformed sections")
+        store = cls(clock=clock)
         for record in records:
-            if not isinstance(record, dict) or record.get("schema") != RECORD_SCHEMA:
-                raise ValidationError("STORE_PAYLOAD_INVALID: record schema mismatch")
-            record_id = record.get("record_id")
-            if not isinstance(record_id, str) or not _RECORD_ID_RE.match(record_id):
-                raise ValidationError("STORE_PAYLOAD_INVALID: bad record_id")
-            schema.validate_project_id(record.get("project_id"))
+            validated = _validate_record_payload(record)
+            if validated is None:
+                continue
+            record_id = validated["record_id"]
             if record_id in store._records:
                 raise ValidationError("STORE_PAYLOAD_INVALID: duplicate record_id")
-            store._records[record_id] = copy.deepcopy(record)
+            store._records[record_id] = validated
         for key, item in tombstones.items():
-            if not isinstance(item, dict) or item.get("record_id") != key:
-                raise ValidationError("STORE_PAYLOAD_INVALID: malformed tombstone")
-            store._tombstones[key] = copy.deepcopy(item)
+            store._tombstones[key] = _validate_tombstone_payload(key, item)
         for key, item in approvals.items():
-            if not isinstance(item, dict) or item.get("project_id") != key:
-                raise ValidationError("STORE_PAYLOAD_INVALID: malformed approval")
-            store._project_approvals[key] = copy.deepcopy(item)
+            store._project_approvals[key] = _validate_approval_payload(key, item)
+        for record_id in store._records:
+            if record_id in store._tombstones:
+                raise ValidationError("STORE_PAYLOAD_INVALID: record and tombstone overlap")
         store._seq = sequence
         return store

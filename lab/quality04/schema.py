@@ -113,35 +113,111 @@ EXAMPLE_FIELD_MAX_CHARS = 120
 _PLACEHOLDER_VALUES = frozenset(
     {"", "-", "없음", "아무거나", "적당히", "기타", "n/a", "tbd", "미정", "추후", "상관없음"}
 )
+_PLACEHOLDER_EXTRA_BASES = frozenset({"na", "tba", "none", "null", "테스트", "test"})
+_PLACEHOLDER_SUFFIXES = (
+    "입니다", "이에요", "예요", "이야", "이다", "으로", "용", "임", "함", "요", "로",
+)
 
 REASON_TEXT_MAX_CHARS = 120
-PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
+PROJECT_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{1,31}\Z")
 _TASK_ID_RE = PROJECT_ID_RE
 
 MAX_RECORDS_PER_STORE = 5000
 
 # --- personal data guard (explicit selections only; no personal info stored) ---
+_SEP = r"[ \t.\-)]"
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("phone", re.compile(r"(?<!\d)01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}(?!\d)")),
-    ("rrn", re.compile(r"(?<!\d)\d{6}[-\s]?[1-4]\d{6}(?!\d)")),
-    ("url", re.compile(r"https?://", re.IGNORECASE)),
+    ("phone", re.compile(r"(?<!\d)01[016789]" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4,5}(?!\d)")),
+    ("phone", re.compile(r"(?<!\d)0(?:2|[3-6]\d|70)" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])(?:\+|00)[ \t]?82" + _SEP + r"{0,2}0?\d{1,2}" + _SEP + r"{1,2}\d{3,4}" + _SEP + r"{1,2}\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])\+\d{1,3}[ \t.\-]\d{2,4}[ \t.\-]\d{3,4}[ \t.\-]\d{3,4}(?!\d)")),
+    ("rrn", re.compile(r"(?<!\d)\d{6}[ \t\-]?[1-8]\d{6}(?!\d)")),
+    ("url", re.compile(r"(?:https?|hxxps?|fxp)://", re.IGNORECASE)),
+    ("url", re.compile(r"\bwww\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", re.IGNORECASE)),
     ("long_token", re.compile(r"\b[A-Za-z0-9_-]{32,}\b")),
     ("mention", re.compile(r"(?<!\w)@(?!(?:staticmethod|classmethod|property)\b)[A-Za-z0-9_]{2,}")),
+)
+_ACCOUNT_GROUP_RE = re.compile(r"(?<![\d-])\d{2,6}(?:-\d{2,6}){1,4}(?![\d-])")
+_ACCOUNT_DIGITS_RE = re.compile(r"(?<!\d)\d{10,16}(?!\d)")
+_ACCOUNT_BANK_RE = re.compile(
+    r"(?:은행|뱅크|계좌(?:번호)?|예금주|농협|신협|수협|축협|새마을금고|우체국|국민은행|신한은행|"
+    r"우리은행|하나은행|기업은행|부산은행|대구은행|경남은행|광주은행|전북은행|제주은행|아이엠뱅크)"
+    r"[ \t:]*[\d-]{6,}"
+)
+_ADDRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[가-힣]{1,10}(?:특별시|광역시|도)[ \t]+[가-힣]{1,10}(?:시|군|구)"),
+    re.compile(r"[가-힣]{2,10}시[ \t]+[가-힣]{1,10}(?:구|군)(?=$|[ \t,])"),
+    re.compile(r"\d{1,4}[ \t]*동[ \t]*\d{1,4}[ \t]*호"),
+    re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*[,，(][ \t]*\d{1,4}[ \t]*동"),
 )
 
 
 def _normalize_text(value: Any) -> str:
-    """NFKC-normalize and collapse whitespace/control characters."""
+    """NFKC-normalize, drop zero-width format chars, collapse whitespace/control chars."""
     text = unicodedata.normalize("NFKC", str(value))
     cleaned = []
     for ch in text:
         category = unicodedata.category(ch)
-        if category in {"Cc", "Cf"} or ch in {"\u00a0", "\u3000"}:
+        if category == "Cf":
+            # Zero-width / format characters would otherwise split digit groups.
+            continue
+        if category == "Cc" or ch in {"\u00a0", "\u3000"}:
             cleaned.append(" ")
         else:
             cleaned.append(ch)
     return " ".join("".join(cleaned).split())
+
+
+def _strip_marks(text: str) -> str:
+    """Drop punctuation, symbols, spaces and control marks for placeholder checks."""
+    return "".join(
+        ch for ch in text if unicodedata.category(ch)[0] not in {"P", "S", "Z", "C"}
+    )
+
+
+def _placeholder_bases() -> frozenset[str]:
+    bases = set(_PLACEHOLDER_EXTRA_BASES)
+    for value in _PLACEHOLDER_VALUES:
+        core = _strip_marks(unicodedata.normalize("NFKC", value).casefold())
+        if core:
+            bases.add(core)
+    return frozenset(bases)
+
+
+_PLACEHOLDER_BASES = _placeholder_bases()
+
+
+def is_placeholder_value(value: Any) -> bool:
+    """Return True for placeholders incl. punctuation, particle and repetition variants."""
+    if not isinstance(value, str):
+        return False
+    folded = unicodedata.normalize("NFKC", value).casefold()
+    if folded.strip() in _PLACEHOLDER_VALUES:
+        return True
+    core = _strip_marks(folded)
+    if not core:
+        return True
+    for base in _PLACEHOLDER_BASES:
+        if core == base:
+            return True
+        for suffix in _PLACEHOLDER_SUFFIXES:
+            if core == base + suffix:
+                return True
+        if len(base) >= 2 and len(core) % len(base) == 0 and core == base * (len(core) // len(base)):
+            return True
+    return False
+
+
+def _looks_like_account(norm: str) -> bool:
+    for match in _ACCOUNT_GROUP_RE.finditer(norm):
+        groups = match.group(0).split("-")
+        total = sum(len(group) for group in groups)
+        if len(groups) >= 2 and 10 <= total <= 16:
+            return True
+    if _ACCOUNT_DIGITS_RE.search(norm):
+        return True
+    return bool(_ACCOUNT_BANK_RE.search(norm))
 
 
 def detect_personal_data(text: Any) -> list[str]:
@@ -149,36 +225,45 @@ def detect_personal_data(text: Any) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
     norm = _normalize_text(text)
-    hits = []
+    hits: list[str] = []
     for name, pattern in _PII_PATTERNS:
         for match in pattern.finditer(norm):
             token = match.group(0)
-            # Same exception as the repository secret scan: long lowercase
-            # snake_case identifiers (code names) are not opaque tokens.
-            if name == "long_token" and "_" in token and token == token.lower():
+            # Long lowercase snake_case identifiers without digits (report keys,
+            # check names) are code names, not opaque secret tokens.
+            if (
+                name == "long_token"
+                and "_" in token
+                and token == token.lower()
+                and not any(ch.isdigit() for ch in token)
+            ):
                 continue
             if name not in hits:
                 hits.append(name)
             break
+    if "account" not in hits and _looks_like_account(norm):
+        hits.append("account")
+    if "address" not in hits and any(pattern.search(norm) for pattern in _ADDRESS_PATTERNS):
+        hits.append("address")
     return hits
 
 
 def validate_project_id(project_id: Any) -> str:
-    if not isinstance(project_id, str) or not PROJECT_ID_RE.match(project_id.strip()):
+    if not isinstance(project_id, str) or not PROJECT_ID_RE.fullmatch(project_id):
         raise ValidationError(
             "PROJECT_ID_INVALID: project_id must be a 2-32 char lowercase slug"
         )
-    return project_id.strip()
+    return project_id
 
 
 def validate_task_id(task_id: Any) -> str:
     if task_id in (None, ""):
         return ""
-    if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id.strip()):
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
         raise ValidationError(
             "TASK_ID_INVALID: task_id must be empty or a 2-32 char lowercase slug"
         )
-    return task_id.strip()
+    return task_id
 
 
 def validate_domain(domain: Any) -> str:
@@ -190,7 +275,7 @@ def validate_domain(domain: Any) -> str:
 def validate_option(domain: str, option_id: Any) -> str:
     validate_domain(domain)
     allowed = {key for key, _ in OPTION_SETS[domain]}
-    if option_id not in allowed:
+    if not isinstance(option_id, str) or option_id not in allowed:
         raise ValidationError(
             f"OPTION_INVALID: {option_id!r} is not an option of domain {domain}"
         )
@@ -198,14 +283,14 @@ def validate_option(domain: str, option_id: Any) -> str:
 
 
 def validate_polarity(polarity: Any) -> str:
-    if polarity not in POLARITIES:
+    if not isinstance(polarity, str) or polarity not in POLARITIES:
         raise ValidationError(f"POLARITY_INVALID: {polarity!r} must be prefer or avoid")
     return polarity
 
 
 def validate_reason_code(code: Any) -> str:
     allowed = {key for key, _ in REASON_CODES}
-    if code not in allowed:
+    if not isinstance(code, str) or code not in allowed:
         raise ValidationError(f"REASON_CODE_INVALID: {code!r}")
     return code
 
@@ -329,7 +414,7 @@ def validate_example_field(name: str, label: str, value: Any) -> str:
     if not isinstance(value, str):
         raise ValidationError(f"EXAMPLE_FIELD_MISSING: {name}({label}) is required")
     normalized = _normalize_text(value)
-    if normalized.casefold() in _PLACEHOLDER_VALUES:
+    if is_placeholder_value(normalized):
         raise ValidationError(
             f"EXAMPLE_FIELD_NOT_CONCRETE: {name}({label}) needs a concrete value"
         )

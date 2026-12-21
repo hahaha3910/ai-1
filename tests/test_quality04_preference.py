@@ -881,12 +881,12 @@ class ApprovalApplicationTests(unittest.TestCase):
         self.store.approve_project(PROJECT_A, at=T1)
         payload = json.loads(self.store.to_json())
         payload["records"][0]["expires_at"] = "not-a-date"
-        tampered = PreferenceStore.from_json(json.dumps(payload))
-        ctx = tampered.active_for_application(PROJECT_A, at=T2)
-        self.assertTrue(
-            any(e["record_id"] == self.confirmed["record_id"] and e["reason"] == "EXPIRED"
-                for e in ctx["excluded"])
-        )
+        # P2/F-01: from_json re-validates records and rejects a malformed expiry.
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+        # Defense in depth: the expiry predicate itself stays fail-closed.
+        record = self.store.get(self.confirmed["record_id"], project_id=PROJECT_A)
+        self.assertTrue(PreferenceStore._is_expired({**record, "expires_at": "not-a-date"}, T2))
 
     def test_withdrawn_preference_excluded(self):
         self.store.approve_project(PROJECT_A, at=T1)
@@ -1510,6 +1510,306 @@ class SafetyBoundaryTests(unittest.TestCase):
 
     def report_safe(self):
         return synthetic.run_synthetic_evaluation()["summary"]
+
+
+class P2P3HardeningRegressionTests(unittest.TestCase):
+    """Regression tests for PKL3-RP-067 P2 (F-01~F-04) and P3 (F-05~F-08) findings."""
+
+    def _store_with_record(self, *, user_confirmed=True, **record_kwargs):
+        store = PreferenceStore()
+        kwargs = dict(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="structured_grid",
+            polarity="prefer",
+            user_confirmed=user_confirmed,
+            at=T0,
+        )
+        kwargs.update(record_kwargs)
+        record = store.record_selection(**kwargs)
+        store.approve_project(PROJECT_A, at=T0)
+        return store, record
+
+    # --- F-01: from_json state re-validation ---
+    def test_from_json_blocks_hypothesis_promotion_tamper(self):
+        store, record = self._store_with_record(user_confirmed=False)
+        payload = json.loads(store.to_json())
+        payload["records"][0].update(
+            {"confirmation": schema.CONFIRMED, "user_confirmed": True, "confirmed_at": T1}
+        )
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    def test_from_json_blocks_withdraw_revival_tamper(self):
+        store, record = self._store_with_record()
+        store.withdraw(record["record_id"], project_id=PROJECT_A, at=T1)
+        payload = json.loads(store.to_json())
+        payload["records"][0].update({"withdrawn": False, "active": True, "withdrawn_at": ""})
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    def test_from_json_blocks_version_rollback_and_snapshot_tamper(self):
+        store, record = self._store_with_record()
+        store.revise(record["record_id"], project_id=PROJECT_A,
+                     changes={"option_id": "soft_muted"}, at=T1)
+        payload = json.loads(store.to_json())
+        rolled = json.loads(json.dumps(payload))
+        rolled["records"][0]["version"] = 1
+        rolled["records"][0]["option_id"] = "structured_grid"
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(rolled))
+        # Editing the live record without updating its history snapshot is rejected too.
+        snap = json.loads(json.dumps(payload))
+        snap["records"][0]["option_id"] = "clean_minimal"
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(snap))
+        # Editing the latest history snapshot to contradict the live record is rejected too.
+        snap = json.loads(json.dumps(payload))
+        snap["records"][0]["history"][1]["snapshot"]["option_id"] = "clean_minimal"
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(snap))
+        # Editing a past history snapshot into an impossible state is rejected.
+        past = json.loads(json.dumps(payload))
+        past["records"][0]["history"][0]["snapshot"]["active"] = False
+        past["records"][0]["history"][0]["snapshot"]["withdrawn"] = True
+        past["records"][0]["history"][0]["snapshot"]["withdrawn_at"] = T0
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(past))
+
+    def test_from_json_rejects_inconsistent_flags(self):
+        store, record = self._store_with_record()
+        base = json.loads(store.to_json())
+        for mutate in (
+            lambda r: r.update({"active": True, "withdrawn": True}),
+            lambda r: r.update({"synthetic": True}),
+            lambda r: r.update({"shared": "yes"}),
+            lambda r: r.update({"version": 0}),
+            lambda r: r.update({"version": "1"}),
+            lambda r: r.update({"domain": "design_style", "option_id": "not-an-option"}),
+        ):
+            with self.subTest(mutate=mutate):
+                payload = json.loads(json.dumps(base))
+                mutate(payload["records"][0])
+                with self.assertRaises(ValidationError):
+                    PreferenceStore.from_json(json.dumps(payload))
+
+    def test_from_json_drops_unrecognized_confirmation_fail_closed(self):
+        for bad in ("confirmed", "TRUE", "", None, ["CONFIRMED"], "MAYBE"):
+            with self.subTest(bad=repr(bad)):
+                store, _ = self._store_with_record()
+                payload = json.loads(store.to_json())
+                payload["records"][0]["confirmation"] = bad
+                restored = PreferenceStore.from_json(json.dumps(payload))
+                res = evaluation.evaluate_candidates(restored, PROJECT_A, _candidates(), at=T1)
+                self.assertEqual(res["status"], "EMPTY")
+                self.assertEqual(res["applied_preferences"], [])
+
+    # --- F-02: TTL check uses current time when at is omitted ---
+    def test_apply_without_at_uses_current_time_for_ttl(self):
+        now = {"t": T2}
+        store = PreferenceStore(clock=lambda: now["t"])
+        record = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", expires_at=T3, at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertTrue(evaluation.validate_evaluation_result(store, result)["valid"])
+        now["t"] = T3
+        blocked = evaluation.apply_evaluation_result(store, result)
+        self.assertFalse(blocked["applied"])
+        self.assertEqual(blocked["code"], evaluation.CODE_EXPIRED)
+        self.assertEqual(blocked["blocked_record_ids"], [record["record_id"]])
+
+    # --- F-03: evaluation result integrity ---
+    def test_stripped_applied_preferences_result_is_rejected(self):
+        store, record = self._store_with_record()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        store.withdraw(record["record_id"], project_id=PROJECT_A, at=T2)
+        stripped = json.loads(json.dumps(result))
+        stripped["applied_preferences"] = []
+        stripped["preference_versions"] = {}
+        applied = evaluation.apply_evaluation_result(store, stripped, at=T2)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+        # Even if a tamperer recomputes the digest, mode/status/rows consistency blocks it.
+        stripped["result_digest"] = evaluation._canonical_digest(stripped)
+        applied2 = evaluation.apply_evaluation_result(store, stripped, at=T2)
+        self.assertFalse(applied2["applied"])
+        self.assertEqual(applied2["code"], evaluation.CODE_RESULT_INVALID)
+
+    def test_tampered_result_fields_are_rejected(self):
+        store, _record = self._store_with_record()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        cases = {
+            "ranking": lambda r: r.update({"ranking": ["cand-one", "cand-two"]}),
+            "version_map": lambda r: r["preference_versions"].update(
+                {next(iter(r["preference_versions"])): 2}
+            ),
+            "row_score": lambda r: r["rows"][0].update({"final_score": 99.0}),
+            "mode": lambda r: r.update({"status": "EMPTY"}),
+            "digest": lambda r: r.update({"result_digest": "0" * 64}),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                tampered = json.loads(json.dumps(result))
+                mutate(tampered)
+                check = evaluation.validate_evaluation_result(store, tampered, at=T1)
+                self.assertFalse(check["valid"])
+                self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+                applied = evaluation.apply_evaluation_result(store, tampered, at=T1)
+                self.assertFalse(applied["applied"])
+
+    # --- F-04: expanded personal-data coverage ---
+    def test_personal_data_variants_are_blocked(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        zwsp = "\u200b"
+        variants = {
+            "mobile_zwsp": joined("010", "-", "12", zwsp, "34", "-", "5678"),
+            "mobile_paren": joined("010", ")", "1234", "-", "5678"),
+            "mobile_5tail": joined("010", "-", "1234", "-", "56789"),
+            "landline_051": joined("051", "-", "123", "-", "4567"),
+            "landline_02": joined("02", "-", "123", "-", "4567"),
+            "intl_mobile": joined("+", "82", "-", "10", "-", "1234", "-", "5678"),
+            "rrn_foreign": joined("900101", "-", "5234567"),
+            "account_a": joined("000", "-", "111", "-", "222333"),
+            "account_b": joined("1234", "-", "56", "-", "789012"),
+            "address": joined("테스트시 가상구 예시로 12", ", ", "101동 202호"),
+            "url_www": joined("www", ".", "example", ".test"),
+            "url_hxxp": joined("hxxp", "://", "example", ".test"),
+            "snake_token": joined("sk_live_", "abcdef0123456789", "abcdef0123"),
+        }
+        for name, value in variants.items():
+            with self.subTest(kind=name):
+                self.assertTrue(schema.detect_personal_data(value), name)
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(purpose=value))
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+                with self.assertRaises(ValidationError):
+                    schema.validate_reason_text(value)
+
+    def test_personal_data_clean_text_has_no_false_positives(self):
+        self.assertEqual(schema.detect_personal_data(_context()["purpose"]), [])
+        self.assertEqual(schema.detect_personal_data("awaiting_approval_blocks_application"), [])
+        self.assertEqual(schema.detect_personal_data("2026-12-21T10:00:00+09:00"), [])
+        for value in _context().values():
+            schema.build_example_request("ui", _context(situation=value))
+
+    def test_from_json_roundtrip_after_all_transitions(self):
+        store = PreferenceStore()
+        hyp = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", user_confirmed=False, at=T0, expires_at=T3,
+        )
+        other = store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="bullet_first",
+            polarity="prefer", at=T0,
+        )
+        gone = store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="large_type",
+            polarity="prefer", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T1, note="합성 승인")
+        store.confirm_hypothesis(hyp["record_id"], project_id=PROJECT_A, at=T1)
+        store.revise(hyp["record_id"], project_id=PROJECT_A,
+                     changes={"option_id": "soft_muted"}, at=T2)
+        store.revise(other["record_id"], project_id=PROJECT_A,
+                     changes={"polarity": "avoid"}, at=T2, user_confirmed=False)
+        store.confirm_hypothesis(other["record_id"], project_id=PROJECT_A, at=T2)
+        store.withdraw(gone["record_id"], project_id=PROJECT_A, at=T3, reason_code="clarity")
+        store.revoke_project_approval(PROJECT_A, at=T3, note="보류")
+        store.delete(gone["record_id"], project_id=PROJECT_A, at=T3)
+        payload = store.to_json()
+        restored = PreferenceStore.from_json(payload)
+        self.assertEqual(restored.to_json(), payload)
+        self.assertEqual(restored.to_dict(), store.to_dict())
+
+    # --- F-05: missing required keys reject with domain exception ---
+    def test_from_json_missing_keys_raise_validation_error(self):
+        store, _record = self._store_with_record()
+        base = json.loads(store.to_json())
+        for key in ("confirmation", "history", "version", "project_id", "active"):
+            with self.subTest(key=key):
+                payload = json.loads(json.dumps(base))
+                del payload["records"][0][key]
+                with self.assertRaises(ValidationError):
+                    PreferenceStore.from_json(json.dumps(payload))
+        for key in ("approved", "decided_at"):
+            with self.subTest(approval_key=key):
+                payload = json.loads(json.dumps(base))
+                del payload["project_approvals"][PROJECT_A][key]
+                with self.assertRaises(ValidationError):
+                    PreferenceStore.from_json(json.dumps(payload))
+
+    # --- F-06: strict boolean approval / confirmation ---
+    def test_approve_project_rejects_non_boolean_without_approving(self):
+        for value in ("false", "0", "yes", 1, 0, None):
+            with self.subTest(value=repr(value)):
+                store = PreferenceStore()
+                record = store.approve_project(PROJECT_A, approved=value, at=T0)  # type: ignore[arg-type]
+                self.assertIs(record["approved"], False)
+                self.assertEqual(record["approved_at"], "")
+                ctx = store.active_for_application(PROJECT_A, at=T1)
+                self.assertEqual(ctx["status"], "AWAITING_APPROVAL")
+        store = PreferenceStore()
+        self.assertIs(store.approve_project(PROJECT_A, approved=True, at=T0)["approved"], True)
+
+    def test_from_json_rejects_non_boolean_approval(self):
+        store, _record = self._store_with_record()
+        payload = json.loads(store.to_json())
+        payload["project_approvals"][PROJECT_A]["approved"] = "yes"
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    # --- F-07: strict identifier anchors (no trailing newline/whitespace) ---
+    def test_identifiers_reject_trailing_newline_and_whitespace(self):
+        store = PreferenceStore()
+        with self.assertRaises(ValidationError):
+            store.record_selection(
+                project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+                polarity="prefer", record_id="pref-0123456789ab\n", at=T0,
+            )
+        with self.assertRaises(ValidationError):
+            evaluation.validate_candidate({"candidate_id": "cand-a\n", "base_score": 1, "attributes": {}})
+        for bad in (PROJECT_A + "\n", " " + PROJECT_A, PROJECT_A + " ", PROJECT_A + "\r"):
+            with self.subTest(project=repr(bad)):
+                with self.assertRaises(ValidationError):
+                    schema.validate_project_id(bad)
+        with self.assertRaises(ValidationError):
+            schema.validate_task_id("task-one\n")
+
+    # --- F-08: placeholder variants ---
+    def test_placeholder_variants_are_rejected(self):
+        for value in ("아무거나.", "아무거나요", "적당히!!", "없음 없음", "미정입니다", "테스트용", "TBD!"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(subject=value))
+                self.assertIn("EXAMPLE_FIELD_NOT_CONCRETE", str(caught.exception))
+        # Concrete values that merely contain similar syllables still pass.
+        concrete = schema.build_example_request("video", _context(subject="테스트 화면을 처음 보는 사용자"))
+        self.assertEqual(concrete["context"]["subject"], "테스트 화면을 처음 보는 사용자")
+
+    def test_cli_blocks_expanded_pii_and_placeholder_variant(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        code, payload = _run_cli([
+            "--example", "--media", "text", "--situation", _context()["situation"],
+            "--subject", _context()["subject"], "--usage", _context()["usage"],
+            "--purpose", joined("051", "-", "123", "-", "4567"),
+            "--application", _context()["application"],
+        ])
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["code"], "PERSONAL_DATA_BLOCKED")
+        code2, payload2 = _run_cli([
+            "--example", "--media", "text", "--situation", _context()["situation"],
+            "--subject", "미정입니다", "--usage", _context()["usage"],
+            "--purpose", _context()["purpose"], "--application", _context()["application"],
+        ])
+        self.assertEqual(code2, 2)
+        self.assertEqual(payload2["code"], "EXAMPLE_FIELD_NOT_CONCRETE")
 
 
 class DocAndChangelogTests(unittest.TestCase):

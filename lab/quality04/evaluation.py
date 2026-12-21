@@ -14,6 +14,8 @@ expired preference blocks that result immediately.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Iterable, Mapping
 
@@ -24,6 +26,7 @@ from .profile import PreferenceStore
 
 EVAL_SCHEMA = "quality-04-evaluation/1"
 APPLY_SCHEMA = "quality-04-apply-result/1"
+CHECK_SCHEMA = "quality-04-evaluation-check/1"
 
 PREFER_WEIGHT = 10
 AVOID_WEIGHT = -15
@@ -42,7 +45,9 @@ CODE_EXPIRED = "PREFERENCE_EXPIRED"
 CODE_UNCONFIRMED = "PREFERENCE_UNCONFIRMED"
 CODE_APPROVAL_REVOKED = "PROJECT_APPROVAL_REVOKED"
 
-_CANDIDATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_CANDIDATE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
+_RECORD_ID_RE = re.compile(r"\Apref-[0-9a-f]{12}\Z")
+_VALID_STATUSES = (STATUS_BASELINE, "AWAITING_APPROVAL", "EMPTY", "APPLICABLE")
 
 _CODE_PRECEDENCE = (
     CODE_WITHDRAWN,
@@ -55,11 +60,28 @@ _CODE_PRECEDENCE = (
 )
 
 
+def _canonical_digest(result: Mapping[str, Any]) -> str:
+    """SHA-256 of the canonical result body (tamper-evident, offline)."""
+    payload = {key: value for key, value in result.items() if key != "result_digest"}
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _early_invalid() -> dict[str, Any]:
+    return {
+        "schema": CHECK_SCHEMA,
+        "valid": False,
+        "reasons": [CODE_RESULT_INVALID],
+        "blocked_record_ids": [],
+        "checked": 0,
+    }
+
+
 def validate_candidate(candidate: Any) -> dict[str, Any]:
     if not isinstance(candidate, Mapping):
         raise ValidationError("CANDIDATE_INVALID: mapping required")
     candidate_id = candidate.get("candidate_id")
-    if not isinstance(candidate_id, str) or not _CANDIDATE_ID_RE.match(candidate_id):
+    if not isinstance(candidate_id, str) or not _CANDIDATE_ID_RE.fullmatch(candidate_id):
         raise ValidationError("CANDIDATE_ID_INVALID: lowercase slug required")
     base = candidate.get("base_score")
     if isinstance(base, bool) or not isinstance(base, (int, float)):
@@ -174,7 +196,7 @@ def evaluate_candidates(
     ordered = _rank_rows(rows)
     ranking = [row["candidate_id"] for row in ordered]
     data_origins = sorted({item["data_origin"] for item in context["items"]})
-    return {
+    result: dict[str, Any] = {
         "schema": EVAL_SCHEMA,
         "project_id": project,
         "task_id": schema.validate_task_id(task_id) if task_id else "",
@@ -193,6 +215,35 @@ def evaluate_candidates(
         "cost_krw": 0,
         "network_calls": 0,
     }
+    result["result_digest"] = _canonical_digest(result)
+    return result
+
+
+def _row_adjustment_ok(
+    row: Mapping[str, Any], applied_lookup: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    matched_prefer = row["matched_prefer"]
+    matched_avoid = row["matched_avoid"]
+    if float(row["adjustment"]) != float(
+        PREFER_WEIGHT * len(matched_prefer) + AVOID_WEIGHT * len(matched_avoid)
+    ):
+        return False
+    if float(row["final_score"]) != round(float(row["base_score"]) + float(row["adjustment"]), 2):
+        return False
+    for bucket, polarity in ((matched_prefer, "prefer"), (matched_avoid, "avoid")):
+        for match in bucket:
+            if not isinstance(match, Mapping):
+                return False
+            record_id = match.get("record_id")
+            ref = applied_lookup.get(record_id) if isinstance(record_id, str) else None
+            if (
+                ref is None
+                or ref.get("polarity") != polarity
+                or ref.get("domain") != match.get("domain")
+                or ref.get("option_id") != match.get("option_id")
+            ):
+                return False
+    return True
 
 
 def validate_evaluation_result(
@@ -201,81 +252,232 @@ def validate_evaluation_result(
     *,
     at: str | None = None,
 ) -> dict[str, Any]:
-    """Re-check an evaluation result against the current store state."""
+    """Re-check an evaluation result against the current store state (fail-closed)."""
     if not isinstance(result, Mapping) or result.get("schema") != EVAL_SCHEMA:
-        return {
-            "schema": "quality-04-evaluation-check/1",
-            "valid": False,
-            "reasons": [CODE_RESULT_INVALID],
-            "blocked_record_ids": [],
-            "checked": 0,
-        }
+        return _early_invalid()
     project_id = result.get("project_id")
     try:
-        schema.validate_project_id(project_id)
+        if schema.validate_project_id(project_id) != project_id:
+            return _early_invalid()
     except ValidationError:
-        return {
-            "schema": "quality-04-evaluation-check/1",
-            "valid": False,
-            "reasons": [CODE_RESULT_INVALID],
-            "blocked_record_ids": [],
-            "checked": 0,
-        }
-    applied = result.get("applied_preferences") or []
-    if not isinstance(applied, list):
-        return {
-            "schema": "quality-04-evaluation-check/1",
-            "valid": False,
-            "reasons": [CODE_RESULT_INVALID],
-            "blocked_record_ids": [],
-            "checked": 0,
-        }
-    when = at if at else result.get("evaluated_at") or store._at(None)
+        return _early_invalid()
+    applied_raw = result.get("applied_preferences")
+    if not isinstance(applied_raw, list):
+        return _early_invalid()
+    preference_versions = result.get("preference_versions")
+    if not isinstance(preference_versions, Mapping):
+        return _early_invalid()
+
+    # With no explicit ``at`` the check uses the current time (never the result's
+    # evaluated_at), so expired preferences fail closed at apply time.
+    when = at if at else store._at(None)
     reasons: list[str] = []
     blocked: list[str] = []
-    for entry in applied:
-        if not isinstance(entry, Mapping) or not isinstance(entry.get("record_id"), str):
-            if CODE_RESULT_INVALID not in reasons:
-                reasons.append(CODE_RESULT_INVALID)
+
+    def add_reason(code: str) -> None:
+        if code not in reasons:
+            reasons.append(code)
+
+    # 1) Result integrity: digest + structural consistency (blocks stripped results).
+    digest = result.get("result_digest")
+    try:
+        digest_ok = isinstance(digest, str) and digest == _canonical_digest(result)
+    except (TypeError, ValueError):
+        digest_ok = False
+    if not digest_ok:
+        add_reason(CODE_RESULT_INVALID)
+
+    mode = result.get("mode")
+    status = result.get("status")
+    approved_flag = result.get("approved")
+    if mode not in (MODE_BASELINE, MODE_WITH_PREFERENCES) or status not in _VALID_STATUSES:
+        add_reason(CODE_RESULT_INVALID)
+    if not isinstance(approved_flag, bool):
+        add_reason(CODE_RESULT_INVALID)
+    if (
+        result.get("stop_locked") is not True
+        or result.get("cost_krw") != 0
+        or result.get("network_calls") != 0
+    ):
+        add_reason(CODE_RESULT_INVALID)
+    task_id_value = result.get("task_id")
+    try:
+        if not isinstance(task_id_value, str) or schema.validate_task_id(task_id_value) != task_id_value:
+            add_reason(CODE_RESULT_INVALID)
+    except ValidationError:
+        add_reason(CODE_RESULT_INVALID)
+    evaluated_at = result.get("evaluated_at")
+    try:
+        if not isinstance(evaluated_at, str) or not evaluated_at:
+            raise ValidationError("EVALUATED_AT_INVALID")
+        schema.validate_expires_at(evaluated_at)
+    except ValidationError:
+        add_reason(CODE_RESULT_INVALID)
+    origins = result.get("data_origins")
+    if not isinstance(origins, list) or any(origin not in schema.DATA_ORIGINS for origin in origins):
+        add_reason(CODE_RESULT_INVALID)
+    excluded = result.get("excluded")
+    if not isinstance(excluded, list) or any(
+        not isinstance(item, Mapping)
+        or not isinstance(item.get("record_id"), str)
+        or not isinstance(item.get("reason"), str)
+        for item in excluded
+    ):
+        add_reason(CODE_RESULT_INVALID)
+
+    # 2) Re-check each applied preference against the live store.
+    applied_entries: list[dict[str, Any]] = []
+    applied_versions: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    for entry in applied_raw:
+        if not isinstance(entry, Mapping):
+            add_reason(CODE_RESULT_INVALID)
             continue
-        record_id = entry["record_id"]
+        record_id = entry.get("record_id")
+        if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
+            add_reason(CODE_RESULT_INVALID)
+            continue
+        version = entry.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            add_reason(CODE_RESULT_INVALID)
+            continue
+        try:
+            schema.validate_domain(entry.get("domain"))
+            schema.validate_option(entry.get("domain"), entry.get("option_id"))
+            schema.validate_polarity(entry.get("polarity"))
+        except ValidationError:
+            add_reason(CODE_RESULT_INVALID)
+            continue
+        if record_id in seen_ids:
+            add_reason(CODE_RESULT_INVALID)
+            continue
+        seen_ids.add(record_id)
+        applied_versions[record_id] = version
+        applied_entries.append(dict(entry))
+
         try:
             record = store.get(record_id, project_id=project_id)
         except NotFoundError:
             blocked.append(record_id)
-            if CODE_DELETED not in reasons:
-                reasons.append(CODE_DELETED)
+            add_reason(CODE_DELETED)
             continue
         if record["withdrawn"] or not record["active"]:
             blocked.append(record_id)
-            if CODE_WITHDRAWN not in reasons:
-                reasons.append(CODE_WITHDRAWN)
+            add_reason(CODE_WITHDRAWN)
             continue
-        if record["version"] != entry.get("version"):
+        if record["version"] != version:
             blocked.append(record_id)
-            if CODE_REVISED not in reasons:
-                reasons.append(CODE_REVISED)
+            add_reason(CODE_REVISED)
             continue
         if record["confirmation"] != schema.CONFIRMED:
             blocked.append(record_id)
-            if CODE_UNCONFIRMED not in reasons:
-                reasons.append(CODE_UNCONFIRMED)
+            add_reason(CODE_UNCONFIRMED)
             continue
         if store._is_expired(record, when):
             blocked.append(record_id)
-            if CODE_EXPIRED not in reasons:
-                reasons.append(CODE_EXPIRED)
+            add_reason(CODE_EXPIRED)
             continue
+
+    # 3) applied_preferences <-> preference_versions consistency.
+    versions_valid = all(
+        isinstance(key, str)
+        and _RECORD_ID_RE.fullmatch(key)
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 1
+        for key, value in preference_versions.items()
+    )
+    if (
+        not versions_valid
+        or set(preference_versions.keys()) != set(applied_versions)
+        or any(preference_versions[key] != value for key, value in applied_versions.items())
+        or len(applied_entries) != len(applied_raw)
+    ):
+        add_reason(CODE_RESULT_INVALID)
+
+    # 4) mode / status / approval / applied consistency.
+    if mode == MODE_BASELINE:
+        if status != STATUS_BASELINE or applied_raw or preference_versions:
+            add_reason(CODE_RESULT_INVALID)
+    elif mode == MODE_WITH_PREFERENCES:
+        if status == STATUS_BASELINE:
+            add_reason(CODE_RESULT_INVALID)
+        elif status == "APPLICABLE":
+            if approved_flag is not True or not applied_raw:
+                add_reason(CODE_RESULT_INVALID)
+        elif status == "EMPTY":
+            if approved_flag is not True or applied_raw:
+                add_reason(CODE_RESULT_INVALID)
+        elif status == "AWAITING_APPROVAL":
+            if approved_flag is not False or applied_raw:
+                add_reason(CODE_RESULT_INVALID)
+
+    # 5) Rows / ranking / recommendation must match the applied preferences.
+    rows = result.get("rows")
+    ranking = result.get("ranking")
+    recommendation = result.get("recommendation")
+    if not isinstance(rows, list) or not rows or not isinstance(ranking, list):
+        add_reason(CODE_RESULT_INVALID)
+    else:
+        applied_lookup = {entry["record_id"]: entry for entry in applied_entries}
+        row_lookup: dict[str, Mapping[str, Any]] = {}
+        rows_ok = True
+        for row in rows:
+            if not isinstance(row, Mapping):
+                rows_ok = False
+                continue
+            candidate_id = row.get("candidate_id")
+            if not isinstance(candidate_id, str) or not _CANDIDATE_ID_RE.fullmatch(candidate_id):
+                rows_ok = False
+                continue
+            if candidate_id in row_lookup:
+                rows_ok = False
+                continue
+            base_score = row.get("base_score")
+            adjustment = row.get("adjustment")
+            final_score = row.get("final_score")
+            rank = row.get("rank")
+            if (
+                isinstance(base_score, bool)
+                or not isinstance(base_score, (int, float))
+                or not 0 <= float(base_score) <= 100
+                or isinstance(adjustment, bool)
+                or not isinstance(adjustment, (int, float))
+                or isinstance(final_score, bool)
+                or not isinstance(final_score, (int, float))
+                or not isinstance(rank, int)
+                or isinstance(rank, bool)
+                or not isinstance(row.get("matched_prefer"), list)
+                or not isinstance(row.get("matched_avoid"), list)
+            ):
+                rows_ok = False
+                continue
+            row_lookup[candidate_id] = row
+            if not _row_adjustment_ok(row, applied_lookup):
+                rows_ok = False
+        if not rows_ok or len(row_lookup) != len(rows):
+            add_reason(CODE_RESULT_INVALID)
+        else:
+            ordered_ids = sorted(
+                row_lookup, key=lambda cid: (-float(row_lookup[cid]["final_score"]), cid)
+            )
+            if ranking != ordered_ids or [row.get("candidate_id") for row in rows] != ranking:
+                add_reason(CODE_RESULT_INVALID)
+            if [row.get("rank") for row in rows] != list(range(1, len(rows) + 1)):
+                add_reason(CODE_RESULT_INVALID)
+            expected_recommendation = ranking[0] if ranking else ""
+            if recommendation != expected_recommendation:
+                add_reason(CODE_RESULT_INVALID)
+
     approval = store.project_approval(project_id)
-    if applied and not approval["approved"]:
-        if CODE_APPROVAL_REVOKED not in reasons:
-            reasons.append(CODE_APPROVAL_REVOKED)
+    if applied_entries and not approval["approved"]:
+        add_reason(CODE_APPROVAL_REVOKED)
     return {
-        "schema": "quality-04-evaluation-check/1",
+        "schema": CHECK_SCHEMA,
         "valid": not reasons,
         "reasons": reasons,
         "blocked_record_ids": sorted(set(blocked)),
-        "checked": len(applied),
+        "checked": len(applied_raw),
     }
 
 
