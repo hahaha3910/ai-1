@@ -65,10 +65,14 @@ AGENT_HEADER = ["agent_id", "display_name", "role", "connection_type", "is_conne
 # Same eight rules as SENSITIVE_PATTERNS in command-center-mobile/app.js.
 # The app blocks import when any of them matches the snapshot text.
 # JS `\b` is ASCII-only ([A-Za-z0-9_]); Python's `\b` treats Korean as a word character,
-# so the two `\b` rules are written here with equivalent ASCII lookarounds.
+# so the two `\b` rules are written here with an equivalent ASCII JS-word-boundary
+# translation. JS `\b` holds on either side of a word char, so the end boundary must be
+# after a word char (`(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])`); a trailing `-` is NOT a boundary
+# (PKL3-RP-080 N-01: '0' + '-' * 42 is not a long-token match in app.js).
 # JS `\s` also includes U+FEFF (and excludes \x1c-\x1f/\x85), so phone separators use the
 # same explicit JS whitespace class as the exporter.
 JS_SPACE_CLASS = r" \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+JS_WORD_BOUNDARY = r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))"
 APP_JS_PATTERNS = {
     "api-key": r"AIza[0-9A-Za-z_\-]{16,}",
     "github-token": r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}",
@@ -77,7 +81,7 @@ APP_JS_PATTERNS = {
     "slack-token": r"xox[baprs]-[0-9A-Za-z\-]{10,}",
     "email": r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
     "phone-kr": r"(?<![A-Za-z0-9_])01[016789][\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}(?![A-Za-z0-9_])",
-    "long-token": r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_])",
+    "long-token": JS_WORD_BOUNDARY + r"(?=[A-Za-z0-9_\-]{32,}" + JS_WORD_BOUNDARY + r")(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}" + JS_WORD_BOUNDARY,
 }
 
 DANGEROUS_KEYS = {"__proto__", "constructor", "prototype"}
@@ -158,6 +162,33 @@ def _app_scan(text: str) -> list[str]:
             if match.group(0):
                 hits.append(kind)
     return sorted(set(hits))
+
+
+def _app_scan_findings(text: str) -> list[tuple[str, str]]:
+    """(kind, maskPreview) 목록 — app.js scanSensitiveText와 같은 순서·형식."""
+    out: list[tuple[str, str]] = []
+    for kind, source in APP_JS_PATTERNS.items():
+        for match in re.finditer(source, text):
+            token = match.group(0)
+            if not token:
+                continue
+            preview = "••••" if len(token) <= 4 else token[:4] + "••••••"
+            out.append((kind, preview))
+            if len(out) >= 20:
+                return out
+    return out
+
+
+def _exporter_scan_findings(text: str) -> list[tuple[str, str]]:
+    """scan_sensitive_text를 app.js 8종과 같은 형식으로. app.js에 없는 api-key-sk는 뺀다."""
+    out: list[tuple[str, str]] = []
+    for finding in exporter.scan_sensitive_text(text):
+        if finding["kind"] not in APP_JS_PATTERNS:
+            continue
+        token = text[finding["start"]:finding["start"] + finding["length"]]
+        preview = "••••" if len(token) <= 4 else token[:4] + "••••••"
+        out.append((finding["kind"], preview))
+    return out
 
 
 def _walk_keys(value) -> set[str]:
@@ -380,8 +411,94 @@ class RedactionTests(unittest.TestCase):
         rules = dict(exporter._APP_PARITY_RULES)
         self.assertIn("(?<![A-Za-z0-9_])", rules["phone-kr"].pattern)
         self.assertIn("(?![A-Za-z0-9_])", rules["phone-kr"].pattern)
-        self.assertIn("(?<![A-Za-z0-9_])", rules["long-token"].pattern)
+        # PKL3-RP-080 N-01: long-token 끝 경계는 반드시 단어문자 뒤여야 한다(하이픈 끝 제외).
+        self.assertIn("(?<=[A-Za-z0-9_])", rules["long-token"].pattern)
         self.assertIn("(?![A-Za-z0-9_])", rules["long-token"].pattern)
+        self.assertNotIn("(?=[A-Za-z0-9_\\-]{32,}(?![A-Za-z0-9_]))", rules["long-token"].pattern)
+        self.assertIn("(?<=[A-Za-z0-9_])", exporter._LONG_TOKEN_RE.pattern)
+
+    def test_long_token_boundary_parity_with_app_js_on_hyphen_edges(self):
+        hex32 = "0123456789abcdef0123456789abcdef"
+        # 앱(app.js)이 잡지 않는 모양 — 익스포터도 잡지 않아야 한다(과탐·과마스킹 0).
+        for text in (
+            "0" + "-" * 42,
+            "1" + "-" * 42,
+            hex32[:-1] + "-",  # 단어문자 31자 + 하이픈 → 경계 없음
+            "aB3" + "-" * 42,
+        ):
+            self.assertEqual(_app_scan_findings(text), [], repr(text))
+            self.assertEqual(_exporter_scan_findings(text), [], repr(text))
+            redacted, count = exporter.redact_text(text)
+            self.assertEqual(redacted, text, repr(text))
+            self.assertEqual(count, 0, repr(text))
+        # 단어문자에서 끝나는 부분이 있으면 앱과 같이 그 부분까지만 마스킹하고 하이픈은 남긴다.
+        lowent_dash = "A" * 30 + "1234" + "-" * 42
+        self.assertEqual(_app_scan_findings(lowent_dash), _exporter_scan_findings(lowent_dash))
+        redacted, count = exporter.redact_text(lowent_dash)
+        self.assertEqual(redacted, "[REDACTED]" + "-" * 42)
+        self.assertEqual(count, 1)
+        # 앱과 같은 스팬·횟수: 32자 뒤 하이픈은 경계에서 끝나 하이픈은 남는다.
+        redacted, count = exporter.redact_text(hex32 + "-")
+        self.assertEqual(redacted, "[REDACTED]-")
+        self.assertEqual(count, 1)
+        self.assertEqual(_app_scan_findings(hex32 + "-"), _exporter_scan_findings(hex32 + "-"))
+        # 앞 하이픈은 앱과 같이 단어문자에서 시작한다('-0123…' → '0123…'부터).
+        self.assertEqual(_app_scan_findings("-" + hex32), _exporter_scan_findings("-" + hex32))
+        self.assertEqual(_exporter_scan_findings("-" + hex32), [("long-token", hex32[:4] + "••••••")])
+        # 기존 마스킹은 유지.
+        snap, out_text = _export_text([_task_row(id="T-HYPHEN", instruction="0" + "-" * 42)])
+        self.assertIn("0" + "-" * 42, out_text)
+        self.assertEqual(snap["meta"]["redactedCount"], 0)
+
+    def test_long_token_structured_parity_fuzz_matches_app_rules(self):
+        # PKL3-RP-080 N-01 재현용 구조화 퍼지 1,200건(고정 시드).
+        import random
+
+        rng = random.Random(20261222)
+        body_chars = "abcdefACDEF0159___--- 0"
+        pre_ctx = ["", "값", "a", "0", "_", "-", " ", ".", "(", "가나", "!", "/", ":", "—", "\t", "Z9_"]
+        post_ctx = ["", "값", "a", "0", "_", "-", " ", ".", ")", "가나", "?", "/", ":", "—", "9Z_", "-x", "-1"]
+
+        def body(n: int, ensure_digit: bool = True) -> str:
+            chars = [rng.choice(body_chars) for _ in range(n)]
+            if ensure_digit and not any(c.isdigit() for c in chars):
+                chars[rng.randrange(n)] = rng.choice("0123456789")
+            return "".join(chars)
+
+        def shape(i: int) -> str:
+            kind = i % 8
+            pre, post = rng.choice(pre_ctx), rng.choice(post_ctx)
+            if kind == 0:
+                core = body(rng.randint(28, 40))
+            elif kind == 1:
+                core = rng.choice("01") + "-" * rng.randint(30, 50)
+            elif kind == 2:
+                core = body(rng.randint(20, 35)) + "-" * rng.randint(1, 15)
+            elif kind == 3:
+                core = "-" * rng.randint(1, 15) + body(rng.randint(20, 35))
+            elif kind == 4:
+                core = body(rng.randint(15, 20)) + rng.choice([" ", "", "\t", "-", "--", " - ", "_", "__"]) + body(rng.randint(15, 20))
+            elif kind == 5:
+                core = "aB3-" * rng.randint(4, 12)
+            elif kind == 6:
+                core = body(rng.randint(31, 33), ensure_digit=False)
+            else:
+                core = "".join(rng.choice("0123456789") for _ in range(rng.randint(30, 40))) + "-" * rng.randint(0, 8)
+            return pre + core + post
+
+        from collections import Counter
+
+        py_only = app_only = 0
+        for i in range(1200):
+            text = shape(i)
+            py = Counter(_exporter_scan_findings(text))
+            app = Counter(_app_scan_findings(text))
+            py_only += sum((py - app).values())
+            app_only += sum((app - py).values())
+            # 같은 스팬·횟수(순서 포함)여야 한다.
+            self.assertEqual(py, app, f"case {i}: {text!r}")
+        self.assertEqual(py_only, 0)
+        self.assertEqual(app_only, 0)
 
     def test_korean_adjacent_sk_key_and_bearer_are_redacted(self):
         secrets = _secret_values()
@@ -644,6 +761,41 @@ class TimeAndStaleTests(unittest.TestCase):
         self.assertEqual(exporter.normalize_status("BLOCKED: 승인 대기"), "BLOCKED")
         self.assertEqual(exporter.normalize_status("DONE_1"), "DONE_1")
 
+    def test_status_normalization_space_hyphen_and_alias_annotations(self):
+        # PKL3-RP-080 N-02: 공백/하이픈 뒤 ASCII 영숫자 주석·INPROGRESS 별칭 주석.
+        for value in (
+            "DONE - KST", "DONE-KST", "DONE 2026-12-20", "DONE 1/2", "done - kst",
+            "DONE KST", "DONE  -  KST", "DONE\t-\tKST", "DONE-2026-12-20", "DONE 2026-12-20 17:04 KST",
+        ):
+            self.assertEqual(exporter.normalize_status(value), "DONE", value)
+        for value in (
+            "INPROGRESS (2/3)", "inprogress (2/3)", "IN-PROGRESS (2/3)", "IN PROGRESS (2/3)",
+            "INPROGRESS-2/3", "INPROGRESS 2/3", "IN_PROGRESS 2/3", "IN_PROGRESS-2/3", "IN  PROGRESS",
+        ):
+            self.assertEqual(exporter.normalize_status(value), "IN_PROGRESS", value)
+        self.assertEqual(exporter.normalize_status("OPEN 1/2"), "OPEN")
+        self.assertEqual(exporter.normalize_status("OPEN - 대기"), "OPEN")
+        self.assertEqual(exporter.normalize_status("BLOCKED-KST"), "BLOCKED")
+
+    def test_status_normalization_preserves_non_targets(self):
+        # 기존 비대상은 그대로 OTHER/원문으로 남는다.
+        for value, expected in (
+            ("DONE_1", "DONE_1"),
+            ("DONEBY", "DONEBY"),
+            ("DONEKST", "DONEKST"),
+            ("DONE_BY_USER", "DONE_BY_USER"),
+            ("OPEN_1", "OPEN_1"),
+            ("OPENED", "OPENED"),
+            ("IN_PROGRESS_1", "IN_PROGRESS_1"),
+            ("INPROGRESS_2", "INPROGRESS_2"),
+            ("보류", "보류"),
+            ("CANCELLED", "CANCELLED"),
+        ):
+            self.assertEqual(exporter.normalize_status(value), expected, value)
+        # 기존 관대한 접기(관찰 항목)는 유지.
+        self.assertEqual(exporter.normalize_status("DONE?"), "DONE")
+        self.assertEqual(exporter.normalize_status("OPEN!"), "OPEN")
+
 
 class AggregationTests(unittest.TestCase):
     def test_agent_task_counts_states_and_last_activity(self):
@@ -748,6 +900,31 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual({t["status"] for t in snap["tasks"]}, {"DONE", "OPEN"})
         self.assertEqual({a["id"]: a["state"] for a in snap["agents"]}["agent-a"], "waiting")
         self.assertEqual(_app_scan(text), [])
+
+    def test_space_hyphen_and_alias_status_annotations_are_aggregated(self):
+        # PKL3-RP-080 N-02: 'DONE - KST'·'DONE-KST'·'DONE 2026-12-20'·'DONE 1/2'·'INPROGRESS (2/3)'
+        task_rows = [
+            _task_row(id="T-N1", status="DONE - KST", to_ai="agent-a"),
+            _task_row(id="T-N2", status="DONE-KST", to_ai="agent-a"),
+            _task_row(id="T-N3", status="DONE 2026-12-20", to_ai="agent-a"),
+            _task_row(id="T-N4", status="DONE 1/2", to_ai="agent-b"),
+            _task_row(id="T-N5", status="INPROGRESS (2/3)", to_ai="agent-b"),
+            _task_row(id="T-N6", status="DONE_1", to_ai="agent-b"),
+        ]
+        snap, text = _export_text(task_rows, None)
+        self.assertEqual(
+            snap["aggregates"]["tasks"]["byStatus"],
+            {"OPEN": 0, "IN_PROGRESS": 1, "BLOCKED": 0, "DONE": 4, "OTHER": 1},
+        )
+        agents = {a["id"]: a for a in snap["aggregates"]["agents"]}
+        self.assertEqual(agents["agent-a"]["counts"], {"OPEN": 0, "IN_PROGRESS": 0, "BLOCKED": 0, "DONE": 3})
+        self.assertEqual(agents["agent-b"]["counts"], {"OPEN": 0, "IN_PROGRESS": 1, "BLOCKED": 0, "DONE": 1})
+        stored = {t["id"]: t["status"] for t in snap["tasks"]}
+        self.assertEqual(stored["T-N1"], "DONE")
+        self.assertEqual(stored["T-N5"], "IN_PROGRESS")
+        self.assertEqual(stored["T-N6"], "DONE_1")
+        self.assertEqual(_app_scan(text), [])
+        self.assertEqual(exporter.scan_sensitive_text(text), [])
 
     def test_agent_cap_30_applies_to_agents_and_aggregates(self):
         task_rows = [_task_row(id=f"T-{i:02d}", status="OPEN", to_ai=f"agent-{i:02d}") for i in range(35)]
@@ -1278,6 +1455,11 @@ class DocumentationTests(unittest.TestCase):
             "131,072",
             "서로게이트",
             "ASCII",
+            "N-01",
+            "N-02",
+            "DONE - KST",
+            "INPROGRESS (2/3)",
+            "(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])",
         ):
             self.assertIn(keyword, text, keyword)
         self.assertNotRegex(text, r"https?://")

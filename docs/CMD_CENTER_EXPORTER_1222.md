@@ -5,6 +5,7 @@
 - 구현: `tools/export_command_center_snapshot.py` · 테스트: `tests/test_cmd_center_exporter.py`
 - 대상 앱: `command-center-mobile/` (기존 파일은 수정하지 않음)
 - 보강: `PKL3-RP-078` 지적 해소 — P2 `F-01`(Python `\b` vs JS `\b`), P3 `F-02`(상태 주석 정규화)·`F-03`(미포착 예외 3경로)·`F-04`(agents 30명 상한), 관찰 `E-24`(이메일 정규식 O(n²))
+- 보강2: `PKL3-RP-080` 비차단 P3 2건 마감 — `N-01`(`long-token` JS `\b` 후행 경계 완전 패리티)·`N-02`(상태 정규화 공백/하이픈·`INPROGRESS` 별칭 보완)
 
 ## 목표와 경계
 
@@ -176,10 +177,14 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 
 ## 집계 규칙
 
-- **상태 정규화**: 앞뒤 공백·대소문자·`-`/공백을 다듬고, `INPROGRESS`·`IN-PROGRESS`·`in progress`는
-  `IN_PROGRESS`로 본다. 뒤에 괄호·대시·콜론 주석이 붙은 값은 선행 토큰(`[A-Z_]+`)이
-  `OPEN`/`IN_PROGRESS`/`BLOCKED`/`DONE`일 때만 그 정규 상태로 접는다(`DONE (시각)` → `DONE`).
-  그 밖의 미지 상태(`DONE_1`, `보류` 등)는 원문을 유지한다.
+- **상태 정규화**: 앞뒤 공백·대소문자를 다듬고, 원문의 선행 상태 토큰
+  (`OPEN`/`IN_PROGRESS`/`INPROGRESS`/`BLOCKED`/`DONE`)을 먼저 분리해 뒤에 주석이 붙은 값도
+  그 정규 상태로 접는다. 토큰 바로 뒤가 공백·하이픈·괄호·대시·콜론 등 단어문자
+  (`[A-Za-z0-9_]`)가 아니면 주석이 ASCII 영숫자여도 접는다(`DONE (시각)`·`DONE — 검증 완료`·
+  `DONE - KST`·`DONE-KST`·`DONE 2026-12-20`·`DONE 1/2` → `DONE`). `INPROGRESS`·`IN-PROGRESS`·
+  `IN PROGRESS`·`in progress` 별칭과 그 주석형(`INPROGRESS (2/3)` 등)은 `IN_PROGRESS`로 본다.
+  반대로 토큰 바로 뒤가 단어문자면 다른 낱말이므로 접지 않는다 — 미지 상태(`DONE_1`,
+  `DONEBY`, `DONEKST`, `DONE_BY_USER`, `CANCELLED`, `보류` 등)는 원문을 유지한다(`OTHER` 집계).
 - **AI별 상태 건수**: `to_ai`가 그 AI인 TASK의 `status`를 `OPEN` / `IN_PROGRESS` / `BLOCKED` /
   `DONE`으로 세어 `agents[].task_counts`와 `aggregates.agents[].counts`에 기록한다.
 - **AI 상태(`state`)**: `IN_PROGRESS`가 있으면 `working`, 없고 `BLOCKED`가 있으면 `blocked`,
@@ -206,7 +211,12 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
    - 32자+ 고엔트로피 토큰(섀넌 엔트로피 3.0 이상)과, 앱이 차단하는 32자+ 숫자 포함 토큰
    - **경계 규칙**: JS 정규식의 `\b`는 ASCII 단어문자(`[A-Za-z0-9_]`) 기준이다. Python `\b`는
      한글을 단어문자로 보아 경계가 달라지므로(`토큰sk-...`·`값AAAA...1234` 같은 한영 혼합),
-     비밀·토큰 경계는 JS `\b`와 동치인 `(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])`로 통일했다.
+     비밀·토큰 경계는 JS `\b`와 동치인 ASCII lookaround로 통일했다. `\b`는 '단어문자 앞'뿐 아니라
+     '단어문자 뒤'도 경계라서, `long-token`의 후행은 반드시 단어문자 뒤에서 끝난다
+     (`(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])`). 그래서 클래스 안의 `-`로 끝나는 런은 경계가 아니다 —
+     `'0' + '-'*42`, 31자+`-` 같은 값은 `app.js`와 똑같이 매치하지 않고 마스킹하지 않는다
+     (`'0'*32 + '-'`는 32자만 마스킹하고 `-`는 남긴다). 32자+ 고엔트로피 규칙과 앱 패리티
+     `long-token` 규칙 모두 숫자([0-9])가 있는 텍스트에만 적용한다(숫자가 없으면 매치 불가).
      휴대폰 구분자 공백도 JS `\s`와 같은 문자 집합(JS는 U+FEFF를 포함하고 Python `\s`는 제외)을 쓴다.
    - **이메일 성능**: `@`가 없는 필드는 이메일 규칙을 건너뛴다. 선행 경계 고정 + 로컬파트
      상한 64자(64자 초과 로컬파트는 별도 분기로 끝까지 마스킹) + possessive 수량자로 긴 필드의

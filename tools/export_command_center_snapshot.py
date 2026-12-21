@@ -52,12 +52,17 @@ NOT_AGENT_IDS = frozenset({"", "all", "user", "none", "-"})
 STATUS_ORDER = ("OPEN", "IN_PROGRESS", "BLOCKED", "DONE")
 UNASSIGNED_TRACK = "UNASSIGNED"
 MIN_TOKEN_ENTROPY = 3.0
+_ASCII_DIGIT_RE = re.compile(r"[0-9]")
 
 # JS 정규식의 `\b`는 ASCII 단어문자([A-Za-z0-9_]) 기준이다. Python의 `\b`는 유니코드
 # `\w`(한글 포함) 기준이라 '토큰sk-...'처럼 한글에 붙은 비밀이나 토큰에서 경계가 사라진다.
 # 그래서 비밀/토큰 경계는 JS `\b`와 동치인 ASCII lookaround로 통일한다.
 _ASCII_WORD_START = r"(?<![A-Za-z0-9_])"
 _ASCII_WORD_END = r"(?![A-Za-z0-9_])"
+# JS `\b`를 그대로 옮긴 경계. `\b`는 '단어문자 앞'뿐 아니라 '단어문자 뒤'(다음이 단어문자가
+# 아닐 때)도 경계라서, 앞/뒤 어느 쪽이든 한쪽은 반드시 [A-Za-z0-9_]다. 특히 후행은
+# `-`(단어문자가 아님) 뒤에서도 경계가 성립해 버리므로, 끝은 단어문자 뒤여야 한다.
+_JS_WORD_BOUNDARY = r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))"
 
 # JS RegExp `\s`의 공백 문자 집합. JS는 U+FEFF를 공백으로 보고 \x1c~\x1f·\x85는 빼므로
 # Python `\s`와 다르다. 휴대폰 구분자가 U+FEFF여도 앱과 같은 결과가 나오게 명시한다.
@@ -127,12 +132,15 @@ _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # 32자 이상 토큰. 앱의 long-token 규칙과 같은 문자 집합을 쓰되, 여기서는 엔트로피를 본다.
+# 경계는 앱의 JS `\b`(long-token)와 같게 잡는다: 하이픈으로 끝나는 런은 하이픈 전
+# 단어문자에서 끝나야 하고(`0`+`-`*42 같은 런은 매치 자체가 없다), 매치는 단어문자 앞에서 시작한다.
 _LONG_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])"
-    r"(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-]))"
-    r"(?=[A-Za-z0-9_\-]*[0-9])"
-    r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
-    r"[A-Za-z0-9_\-]{32,}"
+    + r"(?=[A-Za-z0-9_\-]{32,}" + _JS_WORD_BOUNDARY + r")"
+    + r"(?=[A-Za-z0-9_\-]*[0-9])"
+    + r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
+    + r"[A-Za-z0-9_\-]{32,}"
+    + _JS_WORD_BOUNDARY
 )
 
 # 직렬화된 최종 JSON에 대해 앱(app.js)의 scanSensitiveText와 같은 규칙으로 한 번 더 훑는다.
@@ -157,12 +165,15 @@ _APP_PARITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "long-token",
+        # app.js: \b(?=[A-Za-z0-9_\-]{32,}\b)(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}\b
+        # JS `\b`를 그대로 옮긴다. `(?![A-Za-z0-9_])`만 쓰면 클래스 안의 `-` 끝도 경계로
+        # 인정해 '0'+'-'*42 같은 런을 앱과 달리 과탐·과마스킹한다(PKL3-RP-080 N-01).
         re.compile(
-            _ASCII_WORD_START
-            + r"(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_]))"
-            r"(?=[A-Za-z0-9_\-]*[0-9])"
-            r"[A-Za-z0-9_\-]{32,}"
-            + _ASCII_WORD_END
+            _JS_WORD_BOUNDARY
+            + r"(?=[A-Za-z0-9_\-]{32,}" + _JS_WORD_BOUNDARY + r")"
+            + r"(?=[A-Za-z0-9_\-]*[0-9])"
+            + r"[A-Za-z0-9_\-]{32,}"
+            + _JS_WORD_BOUNDARY
         ),
     ),
 )
@@ -190,6 +201,10 @@ def shannon_entropy(text: str) -> float:
 
 
 def _redact_long_tokens(text: str) -> tuple[str, int]:
+    # long-token 규칙은 숫자([0-9])가 있는 런만 잡는다. 숫자가 없는 긴 필드에서
+    # 하이픈·단어문자 교대 런을 훑지 않도록 빠른 탈출을 둔다(결과는 동일).
+    if not _ASCII_DIGIT_RE.search(text):
+        return text, 0
     count = 0
 
     def _repl(match: re.Match[str]) -> str:
@@ -219,8 +234,11 @@ def redact_text(value: Any) -> tuple[str, int]:
         total += n
     text, n = _redact_long_tokens(text)
     total += n
+    has_digit = _ASCII_DIGIT_RE.search(text) is not None
     for kind, pattern in _APP_PARITY_RULES:
         if kind == "email" and "@" not in text:
+            continue
+        if kind == "long-token" and not has_digit:
             continue
         text, n = pattern.subn(REDACTED, text)
         total += n
@@ -230,8 +248,11 @@ def redact_text(value: Any) -> tuple[str, int]:
 def _sweep_text(text: str) -> tuple[str, int]:
     """직렬화된 JSON 전체에 앱과 동일한 규칙을 적용한다(앱 차단 패턴 0 보장)."""
     total = 0
+    has_digit = _ASCII_DIGIT_RE.search(text) is not None
     for kind, pattern in _APP_PARITY_RULES:
         if kind == "email" and "@" not in text:
+            continue
+        if kind == "long-token" and not has_digit:
             continue
         text, n = pattern.subn(REDACTED, text)
         total += n
@@ -242,8 +263,11 @@ def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
     """앱과 같은 규칙으로 남은 민감정보 패턴을 찾는다. 원문은 담지 않는다."""
     src = _to_text(text)
     findings: list[dict[str, Any]] = []
+    has_digit = _ASCII_DIGIT_RE.search(src) is not None
     for kind, pattern in _APP_PARITY_RULES:
         if kind == "email" and "@" not in src:
+            continue
+        if kind == "long-token" and not has_digit:
             continue
         for match in pattern.finditer(src):
             token = match.group(0)
@@ -542,19 +566,40 @@ def _pick(row: Mapping[str, Any], aliases: Sequence[str]) -> Any:
     return ""
 
 
+_STATUS_ALIASES = {
+    "IN_PROGRESS": "IN_PROGRESS",
+    "IN-PROGRESS": "IN_PROGRESS",
+    "IN PROGRESS": "IN_PROGRESS",
+    "INPROGRESS": "IN_PROGRESS",
+    "BLOCKED": "BLOCKED",
+    "DONE": "DONE",
+    "OPEN": "OPEN",
+}
+# 원문의 선행 상태 토큰. 뒤에 공백·하이픈·괄호·대시·콜론 같은 주석이 오면 그 주석이 무엇이든
+# (ASCII 영숫자 주석이어도) 정규 상태로 접는다. 단, 토큰 바로 뒤가 단어문자([A-Za-z0-9_])면
+# 다른 낱말이므로 접지 않는다('DONEBY', 'DONE_1', 'OPENED' 보존 = PKL3-RP-080 N-02).
+_LEADING_STATUS_RE = re.compile(
+    r"^(IN_PROGRESS|IN-PROGRESS|IN PROGRESS|INPROGRESS|BLOCKED|DONE|OPEN)(?=$|[^A-Za-z0-9_])"
+)
+
+
 def normalize_status(value: Any) -> str:
     raw = _to_text(value).strip().upper()
-    raw = re.sub(r"[\s\-]+", "_", raw).strip("_")
-    if raw == "INPROGRESS":
-        return "IN_PROGRESS"
-    # 'DONE (2026-12-20 17:04 KST)', 'DONE — 검증 완료'처럼 상태 뒤에 주석이 붙으면
-    # 선행 토큰이 정규 상태(OPEN/IN_PROGRESS/BLOCKED/DONE)일 때만 그 값으로 접는다.
-    leading = re.match(r"([A-Z_]+)(?![A-Za-z0-9_])", raw)
+    # 1) 선행 토큰 선분리 + INPROGRESS 별칭 선처리.
+    #    'DONE - KST'·'DONE-KST'·'DONE 2026-12-20'·'DONE 1/2'·'INPROGRESS (2/3)' → 정규 상태.
+    leading = _LEADING_STATUS_RE.match(raw)
+    if leading:
+        return _STATUS_ALIASES[leading.group(1)]
+    # 2) 기존 정규화(공백·하이픈 → '_')와 선행 토큰 접기. 미지 상태는 원문을 유지한다.
+    norm = re.sub(r"[\s\-]+", "_", raw).strip("_")
+    if norm in _STATUS_ALIASES:
+        return _STATUS_ALIASES[norm]
+    leading = re.match(r"([A-Z_]+)(?![A-Za-z0-9_])", norm)
     if leading:
         token = leading.group(1).strip("_")
         if token in STATUS_ORDER:
             return token
-    return raw
+    return norm
 
 
 # ---------------------------------------------------------------------------
