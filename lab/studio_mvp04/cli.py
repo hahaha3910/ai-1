@@ -31,7 +31,7 @@ from . import policy as P
 from . import slot_sync as S
 
 CLI_SCHEMA = "studio-mvp-04-cli/1"
-CLI_VERSION = "0.7.12"
+CLI_VERSION = "0.7.13"
 NETWORK_ENABLED = False
 REAL_PC_CONTROL = False
 

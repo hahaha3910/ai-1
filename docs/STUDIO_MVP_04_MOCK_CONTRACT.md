@@ -284,9 +284,9 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 
 | 파일 | 주요 공개 객체 |
 |---|---|
-| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types`, `normalize_scan_text`, `SLOT_CONTRACT_VERSION`, `SUPPORT_MATRIX`, `STATE_LABELS`, `MANUAL_FALLBACKS`, `TOOL_CORE_FIELDS`, `tool_core_rows` |
+| `lab/studio_mvp04/contracts.py` | `ADAPTER_SCHEMA`, `STATE_ORDER`, `STATES`, `TRANSITIONS`, `TOOLS`, `INVARIANTS`, `ManualHandoff`, `validate_manual_handoff`, `support_matrix`, `contract_summary`, `get_tool`, `scan_sensitive_types`, `normalize_scan_text`, `find_forbidden_instruction`, `SLOT_CONTRACT_VERSION`, `SUPPORT_MATRIX`, `STATE_LABELS`, `MANUAL_FALLBACKS`, `TOOL_CORE_FIELDS`, `tool_core_rows` |
 | `lab/studio_mvp04/policy.py` | `normalize_context`, `evaluate_gate`, `transition_state`, `create_registry`, `clamp_budget_to_zero`, `normalize_operation`, `ApprovalRecord`, `ApprovalLedger`, `evaluate_with_approval`, `StudioMvp04Policy`, `PolicyViolation` |
-| `lab/studio_mvp04/mock_adapters.py` | `ToolAdapter`, `MockRequest`, `MockResult`, `BaseMockAdapter`, 4종 MOCK 어댑터, `MockAdapterRegistry`, `create_default_registry`, `detect_sub_cost_fields` |
+| `lab/studio_mvp04/mock_adapters.py` | `ToolAdapter`, `MockRequest`, `MockResult`, `BaseMockAdapter`, 4종 MOCK 어댑터, `MockAdapterRegistry`, `create_default_registry`, `detect_sub_cost_fields`, `SUB_COST_MAX_DEPTH` |
 | `lab/studio_mvp04/slot_sync.py` | `BUILTIN_SLOT_SNAPSHOT`, `builtin_slot_snapshot`, `extract_js_literal`, `parse_slot_js_literals`, `read_js_text`, `verify_slot_contract`, `verify_slot_contract_from_file`, `summarize_report`, `render_report_text`, `SlotSyncError` |
 | `lab/studio_mvp04/cli.py` | `main`, `build_parser`, `build_matrix_report`, `render_matrix_text`, `run_simulate`, `run_handoff`, `verify_contract`, `run_slot_sync`, `CliUsageError`, `NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False` |
 | `tests/test_studio_mvp04_mock.py` | 계약·컨텍스트·게이트·전이·승인/철회·어댑터·수동 인계·소스 안전 스캔 단위 테스트 |
@@ -296,9 +296,9 @@ SIMULATED ──▶ APPROVAL_REQUIRED | UNCONNECTED
 
 ## 10. 검증 실측
 
-- 신규 테스트: `python3 -m unittest tests.test_studio_mvp04_mock -v` → **167/167 OK** (기존 153 + P3 보강 14)
+- 신규 테스트: `python3 -m unittest tests.test_studio_mvp04_mock -v` → **171/171 OK** (기존 167 + RP-061 잔여 P3 보강 4)
 - CLI·슬롯 대조 테스트: `python3 -m unittest tests.test_studio_mvp04_cli -v` → **78/78 OK**
-- 전체 테스트: `python3 -m unittest discover -s tests` → **890/890 OK** (876 + P3 보강 14)
+- 전체 테스트: `python3 -m unittest discover -s tests` → **894/894 OK** (890 + RP-061 잔여 P3 보강 4)
 - 비밀 스캔: `python3 -m unittest tests.test_security -v` → **2/2 OK**
 - 소스 안전 스캔(테스트 내): 패키지 6개 모듈의 import는 허용 표준 라이브러리뿐이며
   (`argparse`·`json`은 CLI 용도로만 허용, `socket`·`urllib`·`subprocess`·`os`·`sys`·`ctypes`·`shutil`
@@ -405,4 +405,21 @@ transitions, supportRows, checkCount, passedCount, failedCount}`. 불일치·파
 - 참고 `N-01`(40자 hex git SHA 과차단): 예외를 두면 40자 hex 모양 토큰(`a1b2` 반복 10번 등)이 우회 경로가 되어 H-15가 다시 뚫리므로 예외를 두지 않는다(과차단 유지). `N-02`(Python이 JS보다 넓게 수용하는 정규화 입도)는 기존과 동일하다.
 - 독립 프로브 재실측(원본 무수정): 98항목 **85 PASS · 2 FAIL · 11 GAP** → **94 PASS · 2 FAIL · 2 GAP**. 잔여 2 GAP 은 `S-16`/`S-17`(`G-01`/`G-01b`)이며, 프로브의 `F-08`/`F-09`/`A-13`/`A-14`/`Z-06`/`Z-09` 가 같은 입력에 대해 `SIMULATED_OK` 를 요구하므로 원시 레지스트리 잠금 해제는 슬롯 계약과 양립할 수 없어, 파사드 경유 잠금(`stop_locked=True`)으로 해소했다. FAIL 2건(`E-01`·`E-02`)은 708b51f 기준으로 작성된 프로브가 769b2dc의 `cli.py`(`argparse`·`json`)·`slot_sync.py`(`open` 파일 읽기)를 보수 목록 밖으로 판정하는 사전 존재 편차(보완 전후 동일)다.
 - 프로브 실행 환경: 프로브 `ready()` 가 실제 시계로 `expires=2026-12-21T13:00:00+09:00` 을 검사해 13:00 KST 이후 실행 시 A-14 준비 단계에서 중단되므로, 프로브 원본은 두고 `PYTHONPATH` 의 `sitecustomize.py` 로 `datetime.now()` 만 2026-12-21 12:55 KST(03:55 UTC)에 고정해 보완 전후를 같은 조건으로 비교했다.
+
+---
+
+## 15. PKL3-RP-061 잔여 P3 3건 보강 (`G-01R`·`G-04R`·`G-05R` + `N-04`, 0.7.13)
+
+피클 3 독립 재검증(`PKL3-RP-061`, `4da6deb` 재검증)에서 종합 `PASS` 를 받으면서 보고된 비차단 잔여 P3 3건과 참고 1건을 보완했다. 슬롯 문자열·5상태 라벨·`manualFallback`·핵심 6필드·순수 `evaluate_gate`/`transition_state`(게이트 1,232 · 전이 1,728)는 무변경이다.
+
+| ID | 프로브 | 보완 내용 | 구현 위치 |
+| --- | --- | --- | --- |
+| `G-01R` | G-01R | `BaseMockAdapter`·`MockAdapterRegistry` 의 `stop_locked` 를 `_stop_locked` 저장 + 읽기 전용 property + `__setattr__` `AttributeError` 차단으로 만들었다. 파사드(`StudioMvp04Policy.adapter()/adapters()`)가 돌려준 어댑터는 생성 후 `stop_locked=False`·`_stop_locked=False` 대입이 불가능하고, 대입 시도 뒤에도 `STOP_ACTIVE`·시뮬레이션 0을 유지한다. 원시 `create_default_registry(ledger)`(`stop_locked=False`)는 계약 시험 하네스로 유지된다. | `mock_adapters.py` |
+| `G-04R` | G-04R | `evaluate_with_approval` 에서 `operation` 을 생략(`None`)했는데 원장 레코드에 작업이 이미 바인딩(`record.operation != ""`)되어 있으면 불일치로 보고 승인을 인정하지 않는다(fail-closed → `APPROVAL_REQUIRED`). 작업 미지정(`operation=""`, 바인딩 전) 승인은 기존처럼 `operation` 생략 판정을 허용하고, 원장 단독 `effective(id, tool_id=...)` 하위 호환도 유지한다. | `policy.py` |
+| `G-05R` | G-05R | `detect_sub_cost_fields` 가 깊이 `SUB_COST_MAX_DEPTH(16)` 를 초과하면 빈 목록 대신 fail-closed 마커(`…(depth>16:fail-closed)`)를 돌려주어 `simulate` 가 `ZERO_COST_BLOCKED` 로 차단한다. 깊이 16 이하의 정상 요청은 그대로 허용된다. | `mock_adapters.py` |
+| `N-04` | 참고 | `find_forbidden_instruction` 로 `manualSteps` 검사에서 지시 어근 중 `진행` 이 부정 부사(`없이`·`않고`·`안 하고`·`필요 없이` 등) **바로 뒤에** 온 경우만 예외한다(예: `"로그인 없이 진행합니다"`, `"설치 없이 바로 진행합니다"`). 다른 어근(`설치`·`로그인`·`결제`·`실행`·`캡처`·`연결` 등)은 부정형 문맥이라도 계속 차단하고, `"로그인 없이 결제 진행합니다"`·`"로그인 후 진행하세요"` 처럼 어근 바로 앞이 부정 부사가 아닌 경우도 계속 차단해 H-14 우회를 막는다. | `contracts.py` |
+
+- 독립 프로브(`probe_mvp04_4da6deb.py`, 원본 무수정 sha256 `96224196…2fb6f`) 재실측: 보완 전 `4da6deb` **62항목 59 PASS · 0 FAIL · 3 GAP** (`G-01R`·`G-04R`·`G-05R`) → 보완 후 **62항목 62 PASS · 0 FAIL · 0 GAP**. 참고 `N-04` 노트는 `manualSteps=['로그인 없이 진행합니다'] → ok=True code=OK` 로 해소됐다.
+- `CLI_VERSION` `0.7.13`. 테스트: `tests.test_studio_mvp04_mock` **171/171 OK**, `tests.test_studio_mvp04_cli` **78/78 OK**, `discover -s tests` **894/894 OK**, `tests.test_security` **2/2 OK**, `--slot-sync --js` **30/30 OK**, `--verify-contract` **27/27 OK**.
+- 경계: 0원 · `STOP=TRUE` · 외부 연결/호출/인증/설치/결제/실PC 0 · `main`·`feat/studio-mvp-01-ext-1220`·`feat/d-collector-prep-1221` 무변경 · `TASK 205`(OPEN·`vooy-1`)·`QUALITY-04` 원본 무수정.
 

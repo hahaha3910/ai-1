@@ -543,6 +543,35 @@ FORBIDDEN_INSTRUCTION_PATTERN = re.compile(
     + r")"
 )
 
+# N-04: '진행' 어근 바로 앞에 부정 부사가 붙은 문장(예: "로그인 없이 진행합니다")은
+# 지시가 아니라 부정형 선언으로 보고 예외한다. 다른 어근(설치·로그인·결제·실행·캡처·연결 등)은
+# 부정형 문맥이라도 계속 차단해 H-14 금지 지시 탐지 우회를 막는다.
+_NEGATED_PROGRESS_PREFIX = re.compile(
+    r"(?:없이|없는\s*(?:상태로|채로)|않고|안\s*하고|하지\s*않고|필요\s*없이|필요없이|불필요하게)"
+    r"(?:\s*,?\s*(?:바로|그대로|즉시|먼저|계속|그냥|곧))?"
+    r"\s*,?\s*$"
+)
+_SENTENCE_BOUNDARY = re.compile(r"[\n.!?。…;]")
+
+
+def find_forbidden_instruction(text: str) -> str | None:
+    """manualSteps 문장에서 금지된 지시 문구를 찾는다(H-14). 없으면 ``None``.
+
+    N-04: 지시 어근 중 ``진행`` 이 부정 부사(``없이``·``않고``·``안 하고`` 등) **바로 뒤에**
+    온 경우만 예외로 둔다(예: "로그인 없이 진행합니다"). 문장 앞쪽에 부정 표현이 있지만
+    어근 바로 앞은 아닌 경우(예: "로그인 없이 결제 진행합니다")는 예외하지 않는다.
+    """
+    if not isinstance(text, str):
+        return None
+    for match in FORBIDDEN_INSTRUCTION_PATTERN.finditer(text):
+        matched = match.group(0)
+        if matched.startswith("진행"):
+            prefix = _SENTENCE_BOUNDARY.split(text[: match.start()])[-1]
+            if _NEGATED_PROGRESS_PREFIX.search(prefix):
+                continue
+        return matched
+    return None
+
 
 def _build_scan_translation() -> dict[int, str]:
     """유니코드 구분자·전각 문자를 ASCII로 접는 표(표준 라이브러리만 사용)."""
@@ -720,7 +749,7 @@ def validate_manual_handoff(payload: Any) -> ValidationResult:
     steps = payload.get("manualSteps")
     if isinstance(steps, (list, tuple)):
         for index, step in enumerate(steps):
-            if isinstance(step, str) and FORBIDDEN_INSTRUCTION_PATTERN.search(step):
+            if find_forbidden_instruction(step) is not None:
                 errors.append(f"manualSteps[{index}]에 금지된 지시 문구가 있습니다(설치·로그인·결제·조작 지시 금지).")
 
     if errors:
@@ -823,6 +852,7 @@ __all__ = [
     "SENSITIVE_PATTERNS",
     "CREDENTIAL_TERMS",
     "FORBIDDEN_INSTRUCTION_PATTERN",
+    "find_forbidden_instruction",
     "normalize_scan_text",
     "ManualHandoff",
     "ValidationResult",

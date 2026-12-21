@@ -634,16 +634,22 @@ def evaluate_with_approval(
     ``stop`` 기본값은 ``True`` 다. 호출자가 넘긴 승인 boolean은 받지 않으며,
     원장에 등록·비철회·비만료된 일치 승인이 있을 때만 승인으로 본다.
     G-03: 승인을 쓰려면 ``handoff_id`` 를 반드시 넘겨야 한다(생략 시 미승인).
+    G-04R: ``operation`` 을 생략했는데 원장 레코드에 이미 작업이 바인딩되어 있으면
+    작업 불일치로 보고 미승인 처리한다(fail-closed). 작업 미지정 레코드(operation="")는
+    기존처럼 ``operation`` 생략 판정을 허용한다.
     G-06: ``budget_limit_krw`` 는 0원 상한으로 clamp 한 뒤 판정한다.
     ``stop=False`` 는 슬롯 예시와 같은 순수 계약 시험 입력 전용이며, 운영
     파사드(``StudioMvp04Policy``)는 항상 ``True`` 로 고정한다.
     """
     tool = C.get_tool(tool_id)
     canonical = tool.tool_id if tool else str(tool_id)
+    record = ledger.get(approval_id) if ledger is not None else None
+    operation_bound = bool(record is not None and record.operation)
     approved = bool(
         ledger is not None
         and isinstance(handoff_id, str)
         and handoff_id.strip()
+        and not (operation is None and operation_bound)
         and ledger.effective(
             approval_id,
             tool_id=canonical,

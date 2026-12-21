@@ -62,11 +62,20 @@ def _norm_key(key: str) -> str:
     return key.strip().lower().replace("_", "").replace("-", "").replace(" ", "")
 
 
+# G-05R: 이 깊이를 넘어가면 탐지를 생략하지 않고 fail-closed 마커를 돌려주어 차단한다.
+SUB_COST_MAX_DEPTH = 16
+SUB_COST_DEPTH_MARKER = ".(depth>16:fail-closed)"
+
+
 def detect_sub_cost_fields(payload: Any, depth: int = 0, path: str = "") -> list[str]:
-    """요청에 숨어 있는 하위 비용 필드(``lineItems``·``items``·``fees``·``subCosts`` 등)를 찾는다."""
+    """요청에 숨어 있는 하위 비용 필드(``lineItems``·``items``·``fees``·``subCosts`` 등)를 찾는다.
+
+    G-05R: 중첩 깊이가 ``SUB_COST_MAX_DEPTH`` 를 넘으면 빈 목록으로 넘기지 않고
+    fail-closed 마커를 돌려주어 ``simulate`` 가 ``ZERO_COST_BLOCKED`` 로 차단하게 한다.
+    """
     found: list[str] = []
-    if depth > 16:
-        return found
+    if depth > SUB_COST_MAX_DEPTH:
+        return [f"{path or 'request'}{SUB_COST_DEPTH_MARKER}"]
     if isinstance(payload, Mapping):
         for key, value in payload.items():
             if not isinstance(key, str):
@@ -276,7 +285,9 @@ class BaseMockAdapter:
         # G-01: True면 호출자가 context.stop=False를 넘겨도 어댑터가 STOP=TRUE를 강제한다
         # (StudioMvp04Policy.adapter()/adapters() 경유 실행). 기본 레지스트리는 슬롯
         # 계약 시험용(§4-3 명시적 stop=false 조합 재현)이라 False다.
-        self.stop_locked = bool(stop_locked)
+        # G-01R: 잠금 플래그는 _stop_locked 에만 저장하고 읽기 전용 property + __setattr__
+        # 차단으로 만든다(생성 후 stop_locked 대입으로 잠금을 풀 수 없다).
+        object.__setattr__(self, "_stop_locked", bool(stop_locked))
         self._state = spec.initial_state
         self._handoff_seq = 0
         self._simulation_count = 0
@@ -286,6 +297,17 @@ class BaseMockAdapter:
         self._external_calls = 0
 
     # -- 식별/상태 ---------------------------------------------------------
+    def __setattr__(self, name: str, value: Any) -> None:
+        # G-01R: stop_locked 는 생성 후 변경할 수 없다(잠금 해제 대입 차단, fail-closed).
+        if name in ("stop_locked", "_stop_locked"):
+            raise AttributeError(f"{name}는 읽기 전용입니다(STOP=TRUE 잠금).")
+        object.__setattr__(self, name, value)
+
+    @property
+    def stop_locked(self) -> bool:
+        """G-01R: 읽기 전용 STOP 잠금 플래그(생성자에서만 설정)."""
+        return self._stop_locked
+
     @property
     def tool_id(self) -> str:
         return self.spec.tool_id
@@ -842,11 +864,21 @@ class MockAdapterRegistry:
     """4종 MOCK 어댑터 묶음. 모든 어댑터가 같은 승인 원장을 공유한다."""
 
     def __init__(self, ledger: P.ApprovalLedger | None = None, *, stop_locked: bool = False) -> None:
+        object.__setattr__(self, "_stop_locked", bool(stop_locked))
         self.ledger = ledger if ledger is not None else P.ApprovalLedger()
-        self.stop_locked = bool(stop_locked)
         self._adapters: dict[str, BaseMockAdapter] = {
-            cls.TOOL_ID: cls(ledger=self.ledger, stop_locked=self.stop_locked) for cls in ADAPTER_CLASSES
+            cls.TOOL_ID: cls(ledger=self.ledger, stop_locked=self._stop_locked) for cls in ADAPTER_CLASSES
         }
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # G-01R: 레지스트리의 stop_locked 도 생성 후 변경할 수 없다.
+        if name in ("stop_locked", "_stop_locked"):
+            raise AttributeError(f"{name}는 읽기 전용입니다(STOP=TRUE 잠금).")
+        object.__setattr__(self, name, value)
+
+    @property
+    def stop_locked(self) -> bool:
+        return self._stop_locked
 
     def __len__(self) -> int:
         return len(self._adapters)
@@ -915,6 +947,8 @@ __all__ = [
     "normalize_operation",
     "clamp_budget_to_zero",
     "SUB_COST_CONTAINER_KEYS",
+    "SUB_COST_MAX_DEPTH",
+    "SUB_COST_DEPTH_MARKER",
     "detect_sub_cost_fields",
     "MockRequest",
     "MockResult",
