@@ -59,6 +59,11 @@ MIN_TOKEN_ENTROPY = 3.0
 _ASCII_WORD_START = r"(?<![A-Za-z0-9_])"
 _ASCII_WORD_END = r"(?![A-Za-z0-9_])"
 
+# JS RegExp `\s`의 공백 문자 집합. JS는 U+FEFF를 공백으로 보고 \x1c~\x1f·\x85는 빼므로
+# Python `\s`와 다르다. 휴대폰 구분자가 U+FEFF여도 앱과 같은 결과가 나오게 명시한다.
+_JS_SPACE_CLASS = r" \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_PHONE_SEP = r"[\-" + _JS_SPACE_CLASS + r".]"
+
 # 이메일 로컬파트 상한(RFC 5321: 64자). `@`가 없는 텍스트는 이메일 규칙을 건너뛴다.
 EMAIL_LOCAL_PART_MAX = 64
 _EMAIL_LOCAL_CHARS = r"A-Za-z0-9._%+\-"
@@ -112,7 +117,11 @@ _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "phone-kr",
         re.compile(
-            _ASCII_WORD_START + r"01[016789][\-\s.]?[0-9]{3,4}[\-\s.]?[0-9]{4}" + _ASCII_WORD_END
+            _ASCII_WORD_START
+            + r"01[016789]"
+            + _PHONE_SEP + r"?[0-9]{3,4}"
+            + _PHONE_SEP + r"?[0-9]{4}"
+            + _ASCII_WORD_END
         ),
     ),
 )
@@ -139,7 +148,11 @@ _APP_PARITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "phone-kr",
         re.compile(
-            _ASCII_WORD_START + r"01[016789][\-\s.]?[0-9]{3,4}[\-\s.]?[0-9]{4}" + _ASCII_WORD_END
+            _ASCII_WORD_START
+            + r"01[016789]"
+            + _PHONE_SEP + r"?[0-9]{3,4}"
+            + _PHONE_SEP + r"?[0-9]{4}"
+            + _ASCII_WORD_END
         ),
     ),
     (

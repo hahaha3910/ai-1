@@ -66,6 +66,9 @@ AGENT_HEADER = ["agent_id", "display_name", "role", "connection_type", "is_conne
 # The app blocks import when any of them matches the snapshot text.
 # JS `\b` is ASCII-only ([A-Za-z0-9_]); Python's `\b` treats Korean as a word character,
 # so the two `\b` rules are written here with equivalent ASCII lookarounds.
+# JS `\s` also includes U+FEFF (and excludes \x1c-\x1f/\x85), so phone separators use the
+# same explicit JS whitespace class as the exporter.
+JS_SPACE_CLASS = r" \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 APP_JS_PATTERNS = {
     "api-key": r"AIza[0-9A-Za-z_\-]{16,}",
     "github-token": r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}",
@@ -73,7 +76,7 @@ APP_JS_PATTERNS = {
     "bearer": r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}",
     "slack-token": r"xox[baprs]-[0-9A-Za-z\-]{10,}",
     "email": r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-    "phone-kr": r"(?<![A-Za-z0-9_])01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}(?![A-Za-z0-9_])",
+    "phone-kr": r"(?<![A-Za-z0-9_])01[016789][\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}(?![A-Za-z0-9_])",
     "long-token": r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_])",
 }
 
@@ -412,6 +415,22 @@ class RedactionTests(unittest.TestCase):
             self.assertGreaterEqual(snap["meta"]["redactedCount"], 1, label)
             self.assertEqual(exporter.scan_sensitive_text(text), [], label)
             self.assertEqual(_app_scan(text), [], label)
+
+    def test_js_whitespace_phone_separator_is_masked(self):
+        # JS `\s`는 U+FEFF를 공백으로 보지만 Python `\s`는 보지 않는다(PKL2-RP-053 F-03-GAP).
+        cases = [
+            "010\ufeff1234\ufeff5678",
+            "010\ufeff1234-5678",
+            "010-1234\ufeff5678",
+            "연락\ufeff010-1234-5678",
+        ]
+        for phone_text in cases:
+            snap, text = _export_text([_task_row(id="T-FEFF", instruction=phone_text)])
+            self.assertNotIn("1234", text, repr(phone_text))
+            self.assertIn("[REDACTED]", text, repr(phone_text))
+            self.assertGreaterEqual(snap["meta"]["redactedCount"], 1, repr(phone_text))
+            self.assertEqual(exporter.scan_sensitive_text(text), [], repr(phone_text))
+            self.assertEqual(_app_scan(text), [], repr(phone_text))
 
     def test_email_redaction_is_linear_and_has_no_partial_leak(self):
         start = time.perf_counter()
