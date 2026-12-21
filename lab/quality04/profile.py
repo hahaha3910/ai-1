@@ -54,6 +54,10 @@ _REVISABLE_FIELDS = frozenset(
     {"option_id", "polarity", "reason_code", "reason_text", "expires_at", "task_id"}
 )
 _SNAPSHOT_KEYS = (
+    "record_id",
+    "project_id",
+    "data_origin",
+    "synthetic",
     "domain",
     "option_id",
     "polarity",
@@ -93,7 +97,8 @@ _RECORD_REQUIRED_KEYS = (
     "history",
 )
 _HISTORY_REQUIRED_KEYS = ("version", "action", "at", "snapshot")
-_APPROVAL_REQUIRED_KEYS = ("project_id", "approved", "approved_at", "decided_at", "note")
+_APPROVAL_REQUIRED_KEYS = ("project_id", "approved", "approved_at", "decided_at", "note", "history")
+_DECISION_REQUIRED_KEYS = ("seq", "approved", "decided_at", "note")
 _TOMBSTONE_REQUIRED_KEYS = (
     "record_id",
     "project_id",
@@ -130,6 +135,10 @@ def _now(clock: Callable[[], str] | None) -> str:
 
 def _snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
     return {
+        "record_id": record["record_id"],
+        "project_id": record["project_id"],
+        "data_origin": record["data_origin"],
+        "synthetic": record["synthetic"],
         "domain": record["domain"],
         "option_id": record["option_id"],
         "polarity": record["polarity"],
@@ -165,6 +174,20 @@ def _validate_snapshot_payload(snapshot: Any, domain: str, shared: bool) -> Mapp
         raise _payload_error("history snapshot must be an object")
     if any(key not in snapshot for key in _SNAPSHOT_KEYS):
         raise _payload_error("history snapshot missing field")
+    snap_record_id = snapshot["record_id"]
+    if not isinstance(snap_record_id, str) or not _RECORD_ID_RE.fullmatch(snap_record_id):
+        raise _payload_error("snapshot record_id invalid")
+    snap_project_id = snapshot["project_id"]
+    try:
+        schema.validate_project_id(snap_project_id)
+    except ValidationError as exc:
+        raise _payload_error("snapshot project_id invalid") from exc
+    snap_origin = snapshot["data_origin"]
+    if snap_origin not in DATA_ORIGINS:
+        raise _payload_error("snapshot data_origin invalid")
+    snap_synthetic = snapshot["synthetic"]
+    if not isinstance(snap_synthetic, bool) or snap_synthetic != (snap_origin == ORIGIN_SYNTHETIC):
+        raise _payload_error("snapshot synthetic flag mismatch")
     if snapshot["domain"] != domain:
         raise _payload_error("snapshot domain mismatch")
     schema.validate_option(domain, snapshot["option_id"])
@@ -423,6 +446,39 @@ def _validate_approval_payload(key: Any, item: Any) -> dict[str, Any]:
         raise _payload_error("approved_at must be empty when not approved")
     if schema.validate_reason_text(note) != note:
         raise _payload_error("approval note is not normalized")
+    history = item["history"]
+    if not isinstance(history, list) or not history:
+        raise _payload_error("approval history must be a non-empty list")
+    prev_decision_dt: datetime | None = None
+    last_decision: Mapping[str, Any] | None = None
+    for index, entry in enumerate(history, 1):
+        if not isinstance(entry, Mapping):
+            raise _payload_error("approval history entry must be an object")
+        if any(required not in entry for required in _DECISION_REQUIRED_KEYS):
+            raise _payload_error("approval history entry missing field")
+        if not _is_int(entry["seq"]) or entry["seq"] != index:
+            raise _payload_error("approval history seq invalid")
+        if not isinstance(entry["approved"], bool):
+            raise _payload_error("approval history approved must be boolean")
+        entry_decided_at = entry["decided_at"]
+        if not isinstance(entry_decided_at, str):
+            raise _payload_error("approval history decided_at must be a string")
+        entry_dt = _parse_iso_payload(entry_decided_at, "approval_history.decided_at")
+        if prev_decision_dt is not None and entry_dt < prev_decision_dt:
+            raise _payload_error("approval history timestamps must not go backwards")
+        prev_decision_dt = entry_dt
+        entry_note = entry["note"]
+        if not isinstance(entry_note, str) or schema.validate_reason_text(entry_note) != entry_note:
+            raise _payload_error("approval history note is not normalized")
+        last_decision = entry
+    if last_decision is None:
+        raise _payload_error("approval history empty")
+    if approved != last_decision["approved"]:
+        raise _payload_error("approval history approved mismatch")
+    if decided_at != last_decision["decided_at"]:
+        raise _payload_error("approval history decided_at mismatch")
+    if note != last_decision["note"]:
+        raise _payload_error("approval history note mismatch")
     return copy.deepcopy(dict(item))
 
 
@@ -528,12 +584,23 @@ class PreferenceStore:
         clean_note = schema.validate_reason_text(note)
         # Only a literal boolean True approves; any non-boolean value is fail-closed (not approved).
         approved_flag = approved is True
+        previous = self._project_approvals.get(project)
+        history = copy.deepcopy(previous["history"]) if previous else []
+        history.append(
+            {
+                "seq": len(history) + 1,
+                "approved": approved_flag,
+                "decided_at": when,
+                "note": clean_note,
+            }
+        )
         record = {
             "project_id": project,
             "approved": approved_flag,
             "approved_at": when if approved_flag else "",
             "decided_at": when,
             "note": clean_note,
+            "history": history,
         }
         self._project_approvals[project] = record
         return copy.deepcopy(record)
@@ -553,6 +620,7 @@ class PreferenceStore:
                 "approved_at": "",
                 "decided_at": "",
                 "note": "",
+                "history": [],
             }
         return copy.deepcopy(record)
 

@@ -127,6 +127,106 @@ def _rank_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ordered
 
 
+def _build_rows(
+    candidates: Iterable[Mapping[str, Any]],
+    applied: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically score cleaned candidates against validated applied entries."""
+    candidate_list = list(candidates)
+    applied_list = list(applied)
+    rows: list[dict[str, Any]] = [
+        {
+            "candidate_id": candidate["candidate_id"],
+            "base_score": candidate["base_score"],
+            "adjustment": 0,
+            "final_score": float(candidate["base_score"]),
+            "matched_prefer": [],
+            "matched_avoid": [],
+        }
+        for candidate in candidate_list
+    ]
+    by_id = {row["candidate_id"]: row for row in rows}
+    for entry in applied_list:
+        weight = PREFER_WEIGHT if entry["polarity"] == "prefer" else AVOID_WEIGHT
+        bucket = "matched_prefer" if weight > 0 else "matched_avoid"
+        for candidate in candidate_list:
+            options = candidate["attributes"].get(entry["domain"], ())
+            if entry["option_id"] in options:
+                row = by_id[candidate["candidate_id"]]
+                row["adjustment"] += weight
+                row[bucket].append(
+                    {
+                        "record_id": entry["record_id"],
+                        "domain": entry["domain"],
+                        "option_id": entry["option_id"],
+                    }
+                )
+    if applied_list:
+        for row in rows:
+            row["final_score"] = round(row["base_score"] + row["adjustment"], 2)
+    return _rank_rows(rows)
+
+
+def _candidate_snapshot(cleaned: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "candidate_id": candidate["candidate_id"],
+            "base_score": candidate["base_score"],
+            "attributes": {
+                domain: list(options) for domain, options in candidate["attributes"].items()
+            },
+        }
+        for candidate in cleaned
+    ]
+
+
+def _num_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+        return False
+    return float(left) == float(right)
+
+
+def _matches_equal(expected: list[dict[str, Any]], actual: Any) -> bool:
+    if not isinstance(actual, list) or len(expected) != len(actual):
+        return False
+    for exp, act in zip(expected, actual):
+        if not isinstance(act, Mapping) or set(act.keys()) != {"record_id", "domain", "option_id"}:
+            return False
+        if (
+            act.get("record_id") != exp["record_id"]
+            or act.get("domain") != exp["domain"]
+            or act.get("option_id") != exp["option_id"]
+        ):
+            return False
+    return True
+
+
+def _rows_equal(expected: list[dict[str, Any]], actual: Any) -> bool:
+    if not isinstance(actual, list) or len(expected) != len(actual):
+        return False
+    for exp, act in zip(expected, actual):
+        if not isinstance(act, Mapping):
+            return False
+        if act.get("candidate_id") != exp["candidate_id"]:
+            return False
+        if not _num_equal(act.get("base_score"), exp["base_score"]):
+            return False
+        if not _num_equal(act.get("adjustment"), exp["adjustment"]):
+            return False
+        if not _num_equal(act.get("final_score"), exp["final_score"]):
+            return False
+        rank = act.get("rank")
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank != exp["rank"]:
+            return False
+        if not _matches_equal(exp["matched_prefer"], act.get("matched_prefer")):
+            return False
+        if not _matches_equal(exp["matched_avoid"], act.get("matched_avoid")):
+            return False
+    return True
+
+
 def evaluate_candidates(
     store: PreferenceStore,
     project_id: str,
@@ -140,8 +240,9 @@ def evaluate_candidates(
     """Evaluate synthetic candidates with (or without) the project's preferences."""
     project = schema.validate_project_id(project_id)
     cleaned = validate_candidates(candidates)
+    include_shared_flag = include_shared is True
     context = store.active_for_application(
-        project, task_id=task_id, at=at, include_shared=include_shared
+        project, task_id=task_id, at=at, include_shared=include_shared_flag
     )
     applied: list[dict[str, Any]] = []
     excluded = list(context["excluded"])
@@ -151,23 +252,8 @@ def evaluate_candidates(
         status = STATUS_BASELINE
         excluded = []
 
-    rows: list[dict[str, Any]] = []
-    for candidate in cleaned:
-        rows.append(
-            {
-                "candidate_id": candidate["candidate_id"],
-                "base_score": candidate["base_score"],
-                "adjustment": 0,
-                "final_score": float(candidate["base_score"]),
-                "matched_prefer": [],
-                "matched_avoid": [],
-            }
-        )
-    by_id = {row["candidate_id"]: row for row in rows}
-
     if use_preferences and context["status"] == "APPLICABLE":
         for item in context["items"]:
-            weight = PREFER_WEIGHT if item["polarity"] == "prefer" else AVOID_WEIGHT
             applied.append(
                 {
                     "record_id": item["record_id"],
@@ -177,23 +263,8 @@ def evaluate_candidates(
                     "polarity": item["polarity"],
                 }
             )
-            for candidate in cleaned:
-                options = candidate["attributes"].get(item["domain"], ())
-                if item["option_id"] in options:
-                    row = by_id[candidate["candidate_id"]]
-                    row["adjustment"] += weight
-                    key = "matched_prefer" if weight > 0 else "matched_avoid"
-                    row[key].append(
-                        {
-                            "record_id": item["record_id"],
-                            "domain": item["domain"],
-                            "option_id": item["option_id"],
-                        }
-                    )
-        for row in rows:
-            row["final_score"] = round(row["base_score"] + row["adjustment"], 2)
 
-    ordered = _rank_rows(rows)
+    ordered = _build_rows(cleaned, applied)
     ranking = [row["candidate_id"] for row in ordered]
     data_origins = sorted({item["data_origin"] for item in context["items"]})
     result: dict[str, Any] = {
@@ -204,9 +275,11 @@ def evaluate_candidates(
         "mode": mode,
         "status": status,
         "approved": context["approved"],
+        "include_shared": include_shared_flag,
         "applied_preferences": applied,
         "preference_versions": {entry["record_id"]: entry["version"] for entry in applied},
         "excluded": excluded,
+        "candidates": _candidate_snapshot(cleaned),
         "rows": ordered,
         "ranking": ranking,
         "recommendation": ranking[0] if ranking else "",
@@ -230,6 +303,7 @@ def _row_adjustment_ok(
         return False
     if float(row["final_score"]) != round(float(row["base_score"]) + float(row["adjustment"]), 2):
         return False
+    seen_matches: set[str] = set()
     for bucket, polarity in ((matched_prefer, "prefer"), (matched_avoid, "avoid")):
         for match in bucket:
             if not isinstance(match, Mapping):
@@ -243,6 +317,9 @@ def _row_adjustment_ok(
                 or ref.get("option_id") != match.get("option_id")
             ):
                 return False
+            if record_id in seen_matches:
+                return False
+            seen_matches.add(record_id)
     return True
 
 
@@ -290,9 +367,10 @@ def validate_evaluation_result(
     mode = result.get("mode")
     status = result.get("status")
     approved_flag = result.get("approved")
+    include_shared_value = result.get("include_shared")
     if mode not in (MODE_BASELINE, MODE_WITH_PREFERENCES) or status not in _VALID_STATUSES:
         add_reason(CODE_RESULT_INVALID)
-    if not isinstance(approved_flag, bool):
+    if not isinstance(approved_flag, bool) or not isinstance(include_shared_value, bool):
         add_reason(CODE_RESULT_INVALID)
     if (
         result.get("stop_locked") is not True
@@ -361,6 +439,12 @@ def validate_evaluation_result(
             blocked.append(record_id)
             add_reason(CODE_DELETED)
             continue
+        if (
+            record["domain"] != entry["domain"]
+            or record["option_id"] != entry["option_id"]
+            or record["polarity"] != entry["polarity"]
+        ):
+            add_reason(CODE_RESULT_INVALID)
         if record["withdrawn"] or not record["active"]:
             blocked.append(record_id)
             add_reason(CODE_WITHDRAWN)
@@ -410,6 +494,50 @@ def validate_evaluation_result(
                 add_reason(CODE_RESULT_INVALID)
         elif status == "AWAITING_APPROVAL":
             if approved_flag is not False or applied_raw:
+                add_reason(CODE_RESULT_INVALID)
+
+    # 4b) APPLICABLE results must list exactly the preferences the live store
+    # would apply at evaluated_at (blocks silently dropping an applied entry).
+    if (
+        mode == MODE_WITH_PREFERENCES
+        and status == "APPLICABLE"
+        and isinstance(include_shared_value, bool)
+        and isinstance(task_id_value, str)
+        and isinstance(evaluated_at, str)
+    ):
+        try:
+            live_context = store.active_for_application(
+                project_id,
+                task_id=task_id_value if task_id_value else None,
+                at=evaluated_at,
+                include_shared=include_shared_value,
+            )
+        except ValidationError:
+            live_context = None
+        if live_context is None or live_context["status"] != "APPLICABLE":
+            add_reason(CODE_RESULT_INVALID)
+        else:
+            expected_entries = [
+                (
+                    item["record_id"],
+                    item["version"],
+                    item["domain"],
+                    item["option_id"],
+                    item["polarity"],
+                )
+                for item in live_context["items"]
+            ]
+            actual_entries = [
+                (
+                    entry.get("record_id"),
+                    entry.get("version"),
+                    entry.get("domain"),
+                    entry.get("option_id"),
+                    entry.get("polarity"),
+                )
+                for entry in applied_entries
+            ]
+            if expected_entries != actual_entries:
                 add_reason(CODE_RESULT_INVALID)
 
     # 5) Rows / ranking / recommendation must match the applied preferences.
@@ -468,6 +596,23 @@ def validate_evaluation_result(
             expected_recommendation = ranking[0] if ranking else ""
             if recommendation != expected_recommendation:
                 add_reason(CODE_RESULT_INVALID)
+
+    # 5b) Candidate snapshot + full deterministic re-scoring (blocks inflated,
+    # duplicated, dropped or base_score-tampered rows even with a fresh digest).
+    candidates_raw = result.get("candidates")
+    snapshot_candidates: list[dict[str, Any]] | None = None
+    if not isinstance(candidates_raw, list) or not candidates_raw:
+        add_reason(CODE_RESULT_INVALID)
+    else:
+        try:
+            snapshot_candidates = validate_candidates(candidates_raw)
+        except (ValidationError, TypeError, ValueError):
+            snapshot_candidates = None
+            add_reason(CODE_RESULT_INVALID)
+    if snapshot_candidates is not None and isinstance(rows, list) and rows:
+        expected_rows = _build_rows(snapshot_candidates, applied_entries)
+        if not _rows_equal(expected_rows, rows):
+            add_reason(CODE_RESULT_INVALID)
 
     approval = store.project_approval(project_id)
     if applied_entries and not approval["approved"]:

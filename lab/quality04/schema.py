@@ -116,6 +116,18 @@ _PLACEHOLDER_VALUES = frozenset(
 _PLACEHOLDER_EXTRA_BASES = frozenset({"na", "tba", "none", "null", "테스트", "test"})
 _PLACEHOLDER_SUFFIXES = (
     "입니다", "이에요", "예요", "이야", "이다", "으로", "용", "임", "함", "요", "로",
+    "어요", "아요", "습니다", "습니까", "네요", "군요", "지요", "다", "어", "아",
+)
+# Request-style fillers that follow a placeholder stem ("아무거나 해주세요" 등).
+_PLACEHOLDER_REQUEST_WORDS = frozenset(
+    {
+        "해주세요", "해주세여", "해줘요", "해줘", "해달라고", "해달라", "주세요", "줘요", "줘",
+        "입력해주세요", "입력해줘", "입력해요", "입력", "등등", "부탁해요", "부탁드려요", "부탁",
+        "아무거나", "적당히", "알아서",
+    }
+)
+_PLACEHOLDER_NOMINAL_TAILS = (
+    "입니다", "이에요", "예요", "이야", "이다", "습니다", "음", "함", "임", "다",
 )
 
 REASON_TEXT_MAX_CHARS = 120
@@ -126,31 +138,55 @@ MAX_RECORDS_PER_STORE = 5000
 
 # --- personal data guard (explicit selections only; no personal info stored) ---
 _SEP = r"[ \t.\-)]"
-_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+# Free-text patterns run on the NFKC/format-cleaned text as-is (URLs keep "/").
+_TEXT_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("phone", re.compile(r"(?<!\d)01[016789]" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4,5}(?!\d)")),
-    ("phone", re.compile(r"(?<!\d)0(?:2|[3-6]\d|70)" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4}(?!\d)")),
-    ("phone", re.compile(r"(?<![\d+])(?:\+|00)[ \t]?82" + _SEP + r"{0,2}0?\d{1,2}" + _SEP + r"{1,2}\d{3,4}" + _SEP + r"{1,2}\d{4}(?!\d)")),
-    ("phone", re.compile(r"(?<![\d+])\+\d{1,3}[ \t.\-]\d{2,4}[ \t.\-]\d{3,4}[ \t.\-]\d{3,4}(?!\d)")),
-    ("rrn", re.compile(r"(?<!\d)\d{6}[ \t\-]?[1-8]\d{6}(?!\d)")),
     ("url", re.compile(r"(?:https?|hxxps?|fxp)://", re.IGNORECASE)),
     ("url", re.compile(r"\bwww\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", re.IGNORECASE)),
     ("long_token", re.compile(r"\b[A-Za-z0-9_-]{32,}\b")),
     ("mention", re.compile(r"(?<!\w)@(?!(?:staticmethod|classmethod|property)\b)[A-Za-z0-9_]{2,}")),
 )
-_ACCOUNT_GROUP_RE = re.compile(r"(?<![\d-])\d{2,6}(?:-\d{2,6}){1,4}(?![\d-])")
+# Digit-separator patterns run on the separator-normalized view (dash-like chars
+# unified to "-" and spaces/tabs around hyphens removed before scanning).
+_SEP_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("phone", re.compile(r"(?<!\d)01[016789]" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4,5}(?!\d)")),
+    ("phone", re.compile(r"(?<!\d)0(?:2|[3-6]\d|70)" + _SEP + r"{0,2}\d{3,4}" + _SEP + r"{0,2}\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])(?:\+|00)[ \t]?82" + _SEP + r"{0,2}0?\d{1,2}" + _SEP + r"{1,2}\d{3,4}" + _SEP + r"{1,2}\d{4}(?!\d)")),
+    ("phone", re.compile(r"(?<![\d+])\+\d{1,3}[ \t.\-]?\(?\d{1,4}\)?(?:[ \t.\-]\d{2,4}){2,3}(?!\d)")),
+    ("rrn", re.compile(r"(?<!\d)\d{6}[ \t.\-]?[1-8]\d{6}(?!\d)")),
+)
+_ACCOUNT_GROUP_RE = re.compile(r"(?<![\d.\-])\d{2,6}(?:[-.]\d{2,6}){1,4}(?![\d.\-])")
 _ACCOUNT_DIGITS_RE = re.compile(r"(?<!\d)\d{10,16}(?!\d)")
 _ACCOUNT_BANK_RE = re.compile(
     r"(?:은행|뱅크|계좌(?:번호)?|예금주|농협|신협|수협|축협|새마을금고|우체국|국민은행|신한은행|"
     r"우리은행|하나은행|기업은행|부산은행|대구은행|경남은행|광주은행|전북은행|제주은행|아이엠뱅크)"
-    r"[ \t:]*[\d-]{6,}"
+    r"[ \t:]*\d(?:[ \t-]*\d){5,}"
 )
 _ADDRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[가-힣]{1,10}(?:특별시|광역시|도)[ \t]+[가-힣]{1,10}(?:시|군|구)"),
     re.compile(r"[가-힣]{2,10}시[ \t]+[가-힣]{1,10}(?:구|군)(?=$|[ \t,])"),
     re.compile(r"\d{1,4}[ \t]*동[ \t]*\d{1,4}[ \t]*호"),
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*[,，(][ \t]*\d{1,4}[ \t]*동"),
+    re.compile(r"[가-힣]{2,8}[ \t]+[가-힣]{1,8}(?:군|구)[ \t]+[가-힣]{1,8}(?:읍|면)"),
+    re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*번길[ \t]*\d{1,4}"),
 )
+# Separator unification for PII scanning: dash-like chars, middle dots and slashes
+# collapse to "-", then spaces/tabs around hyphens are dropped.
+_DASH_LIKE_CHARS = frozenset(
+    "/\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u00b7\u2022\u2027\u30fb\u119e"
+)
+_SPACED_HYPHEN_RE = re.compile(r"[ \t]*-[ \t]*")
+
+
+def _pii_scan_text(norm: str) -> str:
+    """Normalize dash-like separators and squash spaces around hyphens for scanning."""
+    chars = []
+    for ch in norm:
+        if ch in _DASH_LIKE_CHARS or unicodedata.category(ch) == "Pd":
+            chars.append("-")
+        else:
+            chars.append(ch)
+    return _SPACED_HYPHEN_RE.sub("-", "".join(chars))
 
 
 def _normalize_text(value: Any) -> str:
@@ -185,33 +221,59 @@ def _placeholder_bases() -> frozenset[str]:
     return frozenset(bases)
 
 
+def _placeholder_stems() -> frozenset[str]:
+    stems = set(_PLACEHOLDER_BASES)
+    for base in _PLACEHOLDER_BASES:
+        for tail in _PLACEHOLDER_NOMINAL_TAILS:
+            if base.endswith(tail) and len(base) - len(tail) >= 2:
+                stems.add(base[: -len(tail)])
+    return frozenset(stems)
+
+
 _PLACEHOLDER_BASES = _placeholder_bases()
+_PLACEHOLDER_STEMS = _placeholder_stems()
+
+
+def _is_placeholder_core(core: str) -> bool:
+    if not core:
+        return True
+    for stem in _PLACEHOLDER_STEMS:
+        if core == stem:
+            return True
+        for suffix in _PLACEHOLDER_SUFFIXES:
+            if core == stem + suffix:
+                return True
+        if len(stem) >= 2 and len(core) % len(stem) == 0 and core == stem * (len(core) // len(stem)):
+            return True
+    return False
 
 
 def is_placeholder_value(value: Any) -> bool:
-    """Return True for placeholders incl. punctuation, particle and repetition variants."""
+    """Return True for placeholders incl. punctuation, particle, request and repetition variants."""
     if not isinstance(value, str):
         return False
     folded = unicodedata.normalize("NFKC", value).casefold()
     if folded.strip() in _PLACEHOLDER_VALUES:
         return True
     core = _strip_marks(folded)
-    if not core:
+    if _is_placeholder_core(core):
         return True
-    for base in _PLACEHOLDER_BASES:
-        if core == base:
-            return True
-        for suffix in _PLACEHOLDER_SUFFIXES:
-            if core == base + suffix:
+    for stem in _PLACEHOLDER_STEMS:
+        if len(stem) >= 2 and core.startswith(stem):
+            rest = core[len(stem):]
+            if rest and (rest in _PLACEHOLDER_REQUEST_WORDS or _is_placeholder_core(rest)):
                 return True
-        if len(base) >= 2 and len(core) % len(base) == 0 and core == base * (len(core) // len(base)):
-            return True
+            for suffix in _PLACEHOLDER_SUFFIXES:
+                if rest.startswith(suffix) and len(rest) > len(suffix):
+                    tail = rest[len(suffix):]
+                    if tail in _PLACEHOLDER_REQUEST_WORDS or _is_placeholder_core(tail):
+                        return True
     return False
 
 
 def _looks_like_account(norm: str) -> bool:
     for match in _ACCOUNT_GROUP_RE.finditer(norm):
-        groups = match.group(0).split("-")
+        groups = re.split(r"[-.]", match.group(0))
         total = sum(len(group) for group in groups)
         if len(groups) >= 2 and 10 <= total <= 16:
             return True
@@ -225,8 +287,9 @@ def detect_personal_data(text: Any) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
     norm = _normalize_text(text)
+    sep_norm = _pii_scan_text(norm)
     hits: list[str] = []
-    for name, pattern in _PII_PATTERNS:
+    for name, pattern in _TEXT_PII_PATTERNS:
         for match in pattern.finditer(norm):
             token = match.group(0)
             # Long lowercase snake_case identifiers without digits (report keys,
@@ -241,9 +304,20 @@ def detect_personal_data(text: Any) -> list[str]:
             if name not in hits:
                 hits.append(name)
             break
-    if "account" not in hits and _looks_like_account(norm):
+    for name, pattern in _SEP_PII_PATTERNS:
+        if name in hits:
+            continue
+        for _match in pattern.finditer(sep_norm):
+            hits.append(name)
+            break
+    if "account" not in hits and (
+        _looks_like_account(norm) or _looks_like_account(sep_norm)
+    ):
         hits.append("account")
-    if "address" not in hits and any(pattern.search(norm) for pattern in _ADDRESS_PATTERNS):
+    if "address" not in hits and (
+        any(pattern.search(norm) for pattern in _ADDRESS_PATTERNS)
+        or any(pattern.search(sep_norm) for pattern in _ADDRESS_PATTERNS)
+    ):
         hits.append("address")
     return hits
 

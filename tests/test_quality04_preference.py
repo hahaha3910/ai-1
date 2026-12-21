@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import copy
 import io
 import json
 import unittest
@@ -1810,6 +1811,297 @@ class P2P3HardeningRegressionTests(unittest.TestCase):
         ])
         self.assertEqual(code2, 2)
         self.assertEqual(payload2["code"], "EXAMPLE_FIELD_NOT_CONCRETE")
+
+
+class ResidualP2P3HardeningTests(unittest.TestCase):
+    """Regression tests for PKL3-RP-069 residual P2 (4) and P3 (9) findings."""
+
+    def _store(self, **record_kwargs):
+        store = PreferenceStore()
+        kwargs = dict(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="clean_minimal",
+            polarity="prefer",
+            at=T0,
+        )
+        kwargs.update(record_kwargs)
+        record = store.record_selection(**kwargs)
+        store.approve_project(PROJECT_A, at=T0)
+        return store, record
+
+    @staticmethod
+    def _finalize(tampered: dict) -> dict:
+        tampered["rows"] = sorted(
+            tampered["rows"],
+            key=lambda row: (-float(row["final_score"]), row["candidate_id"]),
+        )
+        for index, row in enumerate(tampered["rows"], 1):
+            row["rank"] = index
+        tampered["ranking"] = [row["candidate_id"] for row in tampered["rows"]]
+        tampered["recommendation"] = tampered["ranking"][0]
+        tampered["result_digest"] = evaluation._canonical_digest(tampered)
+        return tampered
+
+    def _assert_invalid(self, store, tampered):
+        check = evaluation.validate_evaluation_result(store, tampered, at=T1)
+        self.assertFalse(check["valid"])
+        self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+        applied = evaluation.apply_evaluation_result(store, tampered, at=T1)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+
+    # --- F-01-R1: project_id is bound to the history snapshot ---
+    def test_from_json_rejects_project_id_move(self):
+        store, _ = self._store()
+        store.approve_project(PROJECT_B, at=T0)
+        payload = json.loads(store.to_json())
+        payload["records"][0]["project_id"] = PROJECT_B
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    # --- F-01-R3: data_origin / synthetic / record_id are bound too ---
+    def test_from_json_rejects_record_metadata_tamper(self):
+        store, _ = self._store(data_origin=schema.ORIGIN_SYNTHETIC)
+        base = json.loads(store.to_json())
+        for mutate in (
+            lambda r: r.update({"data_origin": schema.ORIGIN_USER, "synthetic": False}),
+            lambda r: r.update({"data_origin": schema.ORIGIN_USER}),
+            lambda r: r.update({"record_id": "pref-" + "a" * 12}),
+        ):
+            with self.subTest(mutate=mutate):
+                payload = json.loads(json.dumps(base))
+                mutate(payload["records"][0])
+                with self.assertRaises(ValidationError):
+                    PreferenceStore.from_json(json.dumps(payload))
+
+    # --- F-01-R2: approval decision history blocks 2-field revival ---
+    def test_from_json_rejects_revoked_approval_reactivation(self):
+        store, _ = self._store()
+        store.revoke_project_approval(PROJECT_A, at=T1, note="보류")
+        payload = json.loads(store.to_json())
+        approval = payload["project_approvals"][PROJECT_A]
+        approval["approved"] = True
+        approval["approved_at"] = approval["decided_at"]
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    def test_from_json_rejects_approval_history_tamper(self):
+        store, _ = self._store()
+        store.revoke_project_approval(PROJECT_A, at=T1, note="보류")
+        base = json.loads(store.to_json())
+        payload = json.loads(json.dumps(base))
+        del payload["project_approvals"][PROJECT_A]["history"][-1]
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+        payload = json.loads(json.dumps(base))
+        payload["project_approvals"][PROJECT_A]["history"][1]["decided_at"] = T0
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+        payload = json.loads(json.dumps(base))
+        del payload["project_approvals"][PROJECT_A]["history"]
+        with self.assertRaises(ValidationError):
+            PreferenceStore.from_json(json.dumps(payload))
+
+    def test_approval_history_roundtrip_preserves_decisions(self):
+        store, _ = self._store()
+        store.revoke_project_approval(PROJECT_A, at=T1, note="보류")
+        store.approve_project(PROJECT_A, at=T2, note="재승인")
+        payload = store.to_json()
+        restored = PreferenceStore.from_json(payload)
+        self.assertEqual(restored.to_json(), payload)
+        approval = restored.project_approval(PROJECT_A)
+        self.assertEqual([d["approved"] for d in approval["history"]], [True, False, True])
+        self.assertIs(approval["approved"], True)
+
+    # --- F-03-R1: applied entries are compared to the live store record ---
+    def test_result_rejects_applied_polarity_mismatch(self):
+        store = PreferenceStore()
+        record = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="avoid", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+        tampered = copy.deepcopy(result)
+        tampered["applied_preferences"][0]["polarity"] = "prefer"
+        for row in tampered["rows"]:
+            row["matched_prefer"] = []
+            row["matched_avoid"] = []
+            row["adjustment"] = 0
+            if row["candidate_id"] == "cand-one":
+                row["matched_prefer"] = [{
+                    "record_id": record["record_id"],
+                    "domain": "design_style",
+                    "option_id": "clean_minimal",
+                }]
+                row["adjustment"] = evaluation.PREFER_WEIGHT
+            row["final_score"] = round(row["base_score"] + row["adjustment"], 2)
+        self._assert_invalid(store, self._finalize(tampered))
+
+    def test_result_rejects_applied_option_mismatch(self):
+        store, record = self._store(option_id="structured_grid")
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+        tampered = copy.deepcopy(result)
+        tampered["applied_preferences"][0]["option_id"] = "clean_minimal"
+        for row in tampered["rows"]:
+            row["matched_prefer"] = []
+            row["matched_avoid"] = []
+            row["adjustment"] = 0
+            if row["candidate_id"] == "cand-one":
+                row["matched_prefer"] = [{
+                    "record_id": record["record_id"],
+                    "domain": "design_style",
+                    "option_id": "clean_minimal",
+                }]
+                row["adjustment"] = evaluation.PREFER_WEIGHT
+            row["final_score"] = round(row["base_score"] + row["adjustment"], 2)
+        self._assert_invalid(store, self._finalize(tampered))
+
+    # --- F-03-R2 / R3 / R4: duplicate matches, dropped matches, base_score ---
+    def test_result_rejects_duplicate_matched_entries(self):
+        store, _ = self._store()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        tampered = copy.deepcopy(result)
+        ref = {
+            "record_id": result["applied_preferences"][0]["record_id"],
+            "domain": "design_style",
+            "option_id": "clean_minimal",
+        }
+        for row in tampered["rows"]:
+            if row["candidate_id"] == "cand-two":
+                row["matched_prefer"] = [dict(ref) for _ in range(3)]
+                row["adjustment"] = evaluation.PREFER_WEIGHT * 3
+                row["final_score"] = round(row["base_score"] + row["adjustment"], 2)
+        self._assert_invalid(store, self._finalize(tampered))
+
+    def test_result_rejects_removed_match_and_base_score_tamper(self):
+        store, _ = self._store()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        removed = copy.deepcopy(result)
+        for row in removed["rows"]:
+            if row["candidate_id"] == "cand-one":
+                row["matched_prefer"] = []
+                row["adjustment"] = 0
+                row["final_score"] = float(row["base_score"])
+        self._assert_invalid(store, self._finalize(removed))
+        inflated = copy.deepcopy(result)
+        for row in inflated["rows"]:
+            if row["candidate_id"] == "cand-two":
+                row["base_score"] = 100
+                row["final_score"] = round(100 + row["adjustment"], 2)
+        self._assert_invalid(store, self._finalize(inflated))
+
+    def test_result_rejects_dropped_applied_entry_and_missing_snapshot(self):
+        store = PreferenceStore()
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="short_sentences",
+            polarity="prefer", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T0)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        self.assertEqual(len(result["applied_preferences"]), 2)
+        dropped = copy.deepcopy(result)
+        kept = dropped["applied_preferences"][0]
+        dropped["applied_preferences"] = [kept]
+        dropped["preference_versions"] = {kept["record_id"]: kept["version"]}
+        dropped["rows"] = evaluation._build_rows(
+            evaluation.validate_candidates(dropped["candidates"]),
+            dropped["applied_preferences"],
+        )
+        self._assert_invalid(store, self._finalize(dropped))
+        no_snapshot = copy.deepcopy(result)
+        del no_snapshot["candidates"]
+        no_snapshot["result_digest"] = evaluation._canonical_digest(no_snapshot)
+        self._assert_invalid(store, no_snapshot)
+
+    # --- F-04-R1 ~ R5: separator / parenthesis / bank / road-address variants ---
+    def test_personal_data_blocks_spaced_and_unicode_separators(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        variants = {
+            "spaced_hyphen_both": joined("010", " - ", "1234", " - ", "5678"),
+            "spaced_hyphen_one": joined("010", " - ", "1234", "-", "5678"),
+            "en_dash_mobile": joined("010", "\u2013", "1234", "\u2013", "5678"),
+            "em_dash_mobile": joined("010", "\u2014", "1234", "\u2014", "5678"),
+            "u2010_mobile": joined("010", "\u2010", "1234", "\u2010", "5678"),
+            "middot_mobile": joined("010", "\u00b7", "1234", "\u00b7", "5678"),
+            "slash_mobile": joined("010", "/", "1234", "/", "5678"),
+            "rrn_dot": joined("900101", ".", "1234567"),
+            "account_dots": joined("110", ".", "123", ".", "456789"),
+        }
+        for name, value in variants.items():
+            with self.subTest(kind=name):
+                self.assertTrue(schema.detect_personal_data(value), name)
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(purpose=value))
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+
+    def test_personal_data_blocks_parenthesized_international_and_bank_accounts(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        variants = {
+            "intl_paren": joined("+1 ", "(415) ", "555", "-", "2671"),
+            "bank_spaces": joined("신한은행 ", "110 ", "123 ", "456789"),
+            "account_keyword_spaces": joined("계좌 ", "110 ", "123 ", "456789"),
+        }
+        for name, value in variants.items():
+            with self.subTest(kind=name):
+                self.assertTrue(schema.detect_personal_data(value), name)
+                with self.assertRaises(ValidationError):
+                    schema.validate_reason_text(value)
+
+    def test_personal_data_blocks_road_address_variants(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        variants = {
+            "nocity": joined("부산 기장군 ", "기장읍 기장대로 123"),
+            "road_nocomma": joined("기장읍 ", "기장대로 123번길 4"),
+        }
+        for name, value in variants.items():
+            with self.subTest(kind=name):
+                self.assertIn("address", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError):
+                    schema.validate_reason_text(value)
+
+    def test_personal_data_new_patterns_keep_clean_text_clear(self):
+        for value in (
+            "연구 활동 동향 보고서",
+            "도구 화면을 고친다",
+            "바로 3개 골라 줘",
+            "이 방법으로 2번 진행",
+            "v0.7.16 릴리스",
+            "2026-12-21T10:00:00+09:00",
+            "세로 1080x1920 15초 구성",
+        ):
+            self.assertEqual(schema.detect_personal_data(value), [], value)
+
+    # --- F-08-R1: request-style placeholder variants ---
+    def test_request_style_placeholder_variants_are_rejected(self):
+        for value in (
+            "아무거나 해주세요",
+            "적당히 해줘",
+            "상관없어요",
+            "아무거나 입력",
+            "기타 등등",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(subject=value))
+                self.assertIn("EXAMPLE_FIELD_NOT_CONCRETE", str(caught.exception))
+        for value in ("테스트 화면을 처음 보는 사용자", "기타 연주하는 사람", "상관없는 화면 구성"):
+            with self.subTest(concrete=value):
+                result = schema.build_example_request("video", _context(subject=value))
+                self.assertEqual(result["context"]["subject"], value)
 
 
 class DocAndChangelogTests(unittest.TestCase):

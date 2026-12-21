@@ -54,9 +54,13 @@
 | `shared` | 교차 프로젝트 공유 명시 옵트인(기본 `False`, 기본 조회에서 제외) |
 | `history[]` | 불변 버전 이력 `{version, action, at, changed_fields?, snapshot}` — `create`/`confirm`/`revise`/`withdraw` |
 
+각 `snapshot`은 선택 값과 함께 불변 메타데이터(`record_id`, `project_id`, `data_origin`, `synthetic`)도 담는다. 그래서 `project_id` 이동, `record_id` 변경, `data_origin`·`synthetic` 뒤바꿈 같은 단일 필드 변조는 최종 스냅샷 대조에서 `STORE_PAYLOAD_INVALID`로 거부된다.
+
 ### 2.3 개인정보 차단
 
 선택형 입력만 받으므로 자유 텍스트는 `reason_text`와 예시 요청 5필드뿐이며, 저장 전 NFKC 정규화와 제로폭·형식 문자(`Cf`) 제거, 제어문자 공백 접기 후 다음 패턴을 검사해 `PERSONAL_DATA_BLOCKED`로 거부한다 — 이메일(전각·한글 인접·제로폭 분리 포함), 휴대전화(하이픈·공백·괄호·5자리 꼬리·제로폭 분리 포함), 국내 유선전화(`02`·지역번호·`070`), 국제전화(`+`·`00` 국가번호, `+82` 휴대전화 포함), 주민등록번호 모양(외국인 포함 뒷자리 5~8), 계좌 모양(하이픈 묶음 10~16자리·연속 10~16자리·은행 키워드 인접), 주소 모양(행정구역·도로명+동·호 조합), `http`/`https`/`hxxp`/`fxp`·`www.` URL, 32자 이상 토큰(소문자 snake_case라도 숫자가 섞이면 차단), `@멘션`. 소문자 영문·밑줄만으로 된 32자 이상 식별자(합성 보고서 점검 이름 등)는 오탐 예외로 둔다. 사적인 대화 원문 수집·추론 기능은 아예 없다(`inference_allowed = False`).
+
+추가로 검사 전 구분자 정규화 뷰에서 유니코드 대시류(en dash·em dash·U+2010 등)·가운뎃점·슬래시를 하이픈으로 통일하고 하이픈 둘레의 공백·탭을 제거한다. 그래서 공백 포함 하이픈(휴대전화), 비ASCII 대시·가운뎃점·슬래시(휴대전화), 점 구분 주민등록번호·계좌, 괄호 지역번호가 있는 국제전화, 은행 키워드 뒤 공백 묶음 계좌, 시 표기 없이 군/구+읍/면이 이어지는 주소나 쉼표·동 없는 도로명+번길 번호까지 차단한다. `detect_personal_data`는 URL·이메일처럼 슬래시 보존이 필요한 패턴을 원문 정규화 뷰에서, 숫자 구분자 패턴을 정규화 뷰에서 검사한다. 정상 합성 문맥·날짜·해상도·`v0.7.16` 같은 버전 표기·소문자 식별자에는 오탐이 없음을 회귀 테스트로 고정했다.
 
 ## 3. 입력 양식
 
@@ -69,7 +73,7 @@
 
 ### 3.1 예시 요청 구체화 필드
 
-영상·글·이미지·UI 예시를 요청할 때 아래 5필드를 **모두** 채워야 한다. 2자 이상 120자 이하, `아무거나`·`적당히`·`없음`·`미정` 같은 자리표시 값은 거부한다.
+영상·글·이미지·UI 예시를 요청할 때 아래 5필드를 **모두** 채워야 한다. 2자 이상 120자 이하, `아무거나`·`적당히`·`없음`·`미정` 같은 자리표시 값은 거부한다. `아무거나 해주세요`·`적당히 해줘`·`상관없어요`·`아무거나 입력`·`기타 등등` 같은 요청형·어미 변형도 `EXAMPLE_FIELD_NOT_CONCRETE`로 거부하며, `테스트 화면을 처음 보는 사용자`처럼 자리표시 어간을 포함하지만 구체적인 값은 오탐 없이 수용한다.
 
 | 필드 | 라벨 | 의미 |
 | --- | --- | --- |
@@ -87,8 +91,8 @@
 - **삭제(`delete`)**: 레코드를 제거하고 내용 없는 tombstone(`record_id`, `deleted_at`, `last_version`, `history_entries`)만 남긴다.
 - **즉시 반영 차단**: 평가 결과는 사용한 `record_id`와 `version`을 기억한다. 적용 직전에 `validate_evaluation_result`가 저장소 상태를 다시 확인해 철회(`PREFERENCE_WITHDRAWN`)·삭제(`PREFERENCE_DELETED`)·수정(`PREFERENCE_REVISED`)·만료(`PREFERENCE_EXPIRED`)·미확인(`PREFERENCE_UNCONFIRMED`)·승인 철회(`PROJECT_APPROVAL_REVOKED`)면 `apply_evaluation_result`를 `applied=false`로 차단한다.
 - **만료 판정 기준**: `validate_evaluation_result`/`apply_evaluation_result`에서 `at`을 생략하면 결과의 `evaluated_at`이 아니라 **현재 시각**(`PreferenceStore(clock=...)` 주입 또는 시스템 시각)으로 TTL을 판정한다.
-- **결과 무결성**: `evaluate_candidates` 결과에 `result_digest`(정렬 JSON의 SHA-256)를 붙인다. `validate_evaluation_result`는 다이제스트, `mode`/`status`/`approved`/`applied_preferences`/`preference_versions` 정합, `rows`의 점수·보정·일치 목록, `ranking`/`recommendation` 재계산을 확인하고 불일치 시 `RESULT_INVALID`로 차단한다(`applied_preferences`를 비워 철회를 우회하는 변조 차단).
-- **직렬화 재검증(`from_json`)**: 레코드 필수 키·타입·선택지 유효성, `confirmation`·`user_confirmed`·`confirmed_at` 일관성, `withdrawn`·`active`·`withdrawn_at` 일관성, `version`≥1과 이력 버전 연속(`1..version`), 첫 `create`/`confirm`/`revise`/`withdraw` 전이와 `changed_fields`, 최종 스냅샷=현재 레코드, `synthetic` 플래그, 승인 레코드의 불리언 `approved`·시각·note, tombstone 구조를 다시 검사한다. 불일치·필수 키 누락·손상된 `expires_at`은 `ValidationError`(`STORE_PAYLOAD_INVALID`)로 거부한다. 유효하지 않은 `confirmation` 값의 레코드는 적재하지 않아 평가에서 제외한다(fail-closed).
+- **결과 무결성**: `evaluate_candidates` 결과에 `result_digest`(정렬 JSON의 SHA-256), 후보 스냅샷(`candidates` — `candidate_id`·`base_score`·`attributes`), `include_shared`를 함께 기록한다. `validate_evaluation_result`는 다이제스트, `mode`/`status`/`approved`/`include_shared`/`applied_preferences`/`preference_versions` 정합, `applied_preferences` 각 항목의 `domain`·`option_id`·`polarity`를 저장소 레코드와 대조, `matched_prefer`/`matched_avoid`의 `record_id` 중복 금지, 후보 스냅샷으로 `rows`·`ranking`·`recommendation`·보정·일치 목록 전체를 결정적으로 재계산 대조, `APPLICABLE` 결과의 적용 목록이 `evaluated_at` 시점에 저장소가 적용 가능한 목록과 정확히 같은지 확인한다. 불일치 시 `RESULT_INVALID`로 차단한다(`applied_preferences`를 비우거나 편극·선택지를 뒤집거나 일치 항목을 복제·삭제하거나 `base_score`를 부풀리는 등 다이제스트 재계산을 동반한 변조 포함).
+- **직렬화 재검증(`from_json`)**: 레코드 필수 키·타입·선택지 유효성, `confirmation`·`user_confirmed`·`confirmed_at` 일관성, `withdrawn`·`active`·`withdrawn_at` 일관성, `version`≥1과 이력 버전 연속(`1..version`), 첫 `create`/`confirm`/`revise`/`withdraw` 전이와 `changed_fields`, 스냅샷 불변 메타데이터(`record_id`·`project_id`·`data_origin`·`synthetic`), 최종 스냅샷=현재 레코드, `synthetic` 플래그, 승인 레코드의 불리언 `approved`·시각·note와 append-only 승인 결정 이력(`seq`·`approved`·`decided_at`·`note`, 최종 결정 일치·시각 비역행), tombstone 구조를 다시 검사한다. 불일치·필수 키 누락·손상된 `expires_at`은 `ValidationError`(`STORE_PAYLOAD_INVALID`)로 거부한다. 유효하지 않은 `confirmation` 값의 레코드는 적재하지 않아 평가에서 제외한다(fail-closed).
 
 ## 5. 프로젝트 / 작업 격리
 
@@ -96,7 +100,7 @@
 - 다른 프로젝트의 `record_id`로 `get`/`revise`/`withdraw`/`delete`를 시도하면 존재 여부도 노출하지 않고 `NotFoundError`를 낸다.
 - `task_id`가 있는 레코드는 같은 `task_id`의 적용 문맥에서만 쓰인다. 프로젝트 공통(`task_id=""`) 레코드는 모든 작업에 적용된다. 작업을 지정하지 않은 적용 문맥(`task_id=None`)에는 프로젝트 공통 레코드만 들어간다.
 - `shared=True` 레코드는 `include_shared=True`를 명시하지 않으면 제외된다(기본 격리).
-- 프로젝트 승인은 프로젝트별로 독립(`approve_project` / `revoke_project_approval`).
+- 프로젝트 승인은 프로젝트별로 독립(`approve_project` / `revoke_project_approval`). 승인·철회 결정은 승인 레코드의 `history`에 append-only(`seq`·`approved`·`decided_at`·`note`)로 누적되며, `from_json`은 현재 `approved`·`approved_at`·`decided_at`·`note`가 마지막 결정과 일치하는지 확인해 철회된 승인을 2필드만 바꿔 재활성화하는 변조를 `STORE_PAYLOAD_INVALID`로 차단한다.
 
 ## 6. 적용(평가) 규칙
 
@@ -190,10 +194,10 @@ python3 -m lab.quality04.cli --verify
 
 ## 9. 테스트 (실측)
 
-- `python3 -m unittest tests.test_quality04_preference` — **124/124 OK** (스키마/양식/예시 요청, 기록·확인·수정·철회·삭제, 프로젝트·작업 격리, 승인 게이트, 평가·즉시 차단, 직렬화, 합성 3회 비교, CLI, AST 안전 경계, 문서·체인지로그 + `P2P3HardeningRegressionTests` 17건)
+- `python3 -m unittest tests.test_quality04_preference` — **139/139 OK** (스키마/양식/예시 요청, 기록·확인·수정·철회·삭제, 프로젝트·작업 격리, 승인 게이트, 평가·즉시 차단, 직렬화, 합성 3회 비교, CLI, AST 안전 경계, 문서·체인지로그 + `P2P3HardeningRegressionTests` 17건 + `ResidualP2P3HardeningTests` 15건)
 - `python3 -m unittest tests.test_security` — **2/2 OK** (비밀값 스캔 0건)
-- 전체 `python3 -m unittest discover -s tests` — **769/769 OK** (기준선 645 + 신규 124)
-- `python3 -m pytest` — **769 passed, 147 subtests passed**
+- 전체 `python3 -m unittest discover -s tests` — **784/784 OK** (기존 769 + 신규 15)
+- `python3 -m pytest` — **784 passed, 172 subtests passed**
 - `python3 -m lab.quality04.cli --verify` — **6/6 OK**
 
 ## 10. 미검증 / 남은 것 (정직)
@@ -224,3 +228,29 @@ python3 -m lab.quality04.cli --verify
 - 피클 3 원본 `probe_quality04_ae66b38.py`(무수정, sha256 `a6c5e18f…517d`) 실행 결과 **59/59 PASS**(보강 전 47/59).
 - 테스트 실측: `tests.test_quality04_preference` 124/124 OK · 전체 `unittest discover` 769/769 OK · `pytest` 769 passed(147 subtests) · `tests.test_security` 2/2 OK · `cli --verify` 6/6 OK.
 - `origin/main@0bddb7a` 무변경, TASK 198 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지.
+
+## 12. 잔여 P2·P3 최종 보강 패치 (PKL3-RP-069 대응)
+
+피클 3 독립 재검증(PKL3-RP-069, CONDITIONAL)의 잔여 P2 4항목과 P3 9항목을 모두 보강했다. `6a105e6` 위의 후속 커밋이며 `main@0bddb7a`·TASK 198·0원·`STOP=TRUE`는 그대로다.
+
+| ID | 항목 | 보강 내용 |
+| --- | --- | --- |
+| P2 F-01-R1 | `project_id` 이력 바인딩 | `history[].snapshot`에 불변 메타데이터 `record_id`·`project_id`·`data_origin`·`synthetic`을 포함하고, 최종 스냅샷=현재 레코드 및 버전 간 불변성 검사를 확장했다. `project_id`만 바꿔 레코드를 다른 프로젝트로 옮기는 단일 필드 변조는 `STORE_PAYLOAD_INVALID`로 거부된다. |
+| P2 F-01-R2 | 승인 결정 이력 | 프로젝트 승인 레코드에 append-only `history`(`seq`·`approved`·`decided_at`·`note`)를 추가하고, `approve_project`/`revoke_project_approval`마다 결정을 누적한다. `from_json`은 `seq` 연속·시각 비역행·note 정규화와 함께 현재 `approved`·`approved_at`·`decided_at`·`note`가 마지막 결정과 일치하는지 확인해, 철회된 승인을 `approved=true`+`approved_at=decided_at` 2필드만 바꿔 재활성화하는 변조를 차단한다. |
+| P2 F-03-R1 | 적용 항목↔레코드 대조 | `validate_evaluation_result`가 `applied_preferences` 각 항목의 `domain`·`option_id`·`polarity`를 저장소의 실제 레코드와 비교하고, 불일치 시 `RESULT_INVALID`로 차단한다(다이제스트 재계산을 동반해도 차단). |
+| P2 F-03-R2 | 중복 일치·후보 스냅샷 대조 | `matched_prefer`/`matched_avoid`의 `record_id` 중복을 금지하고, 결과에 후보 스냅샷 `candidates`(`candidate_id`·`base_score`·`attributes`)를 포함해 `validate_evaluation_result`가 후보 스냅샷과 적용 항목으로 `rows`·`ranking`·`recommendation`·보정·일치 목록을 통째로 결정적 재계산·대조한다. `APPLICABLE` 결과의 적용 목록이 `evaluated_at` 시점 저장소의 적용 가능 목록과 정확히 같은지도 확인한다(`include_shared`도 결과에 기록·검증). |
+| P3 F-01-R3 | 메타데이터 바인딩 | 위 F-01-R1과 같이 `data_origin`·`synthetic`·`record_id`를 이력 스냅샷에 결속해 합성 자료를 실제 사용자 데이터로 둔갑시키거나 레코드 ID를 바꾸는 변조를 차단한다. |
+| P3 F-03-R3·R4 | 과소 적용·`base_score` 변조 | 후보 스냅샷 기반 재계산 대조로 일치 항목 삭제(과소 적용)와 `base_score` 변조를 모두 `RESULT_INVALID`로 차단한다. |
+| P3 F-04-R1 | 공백 포함 하이픈 | 검사 전 구분자 정규화 뷰에서 하이픈 둘레의 공백·탭을 제거해 공백 포함 하이픈 휴대전화를 차단한다. |
+| P3 F-04-R2 | 비ASCII 구분자 | 유니코드 대시류(en dash·em dash·U+2010 등)·가운뎃점·슬래시를 하이픈으로 통일하고, 점 구분 주민등록번호·계좌도 차단한다. |
+| P3 F-04-R3 | 괄호 국제전화 | 국제전화 패턴이 괄호 지역번호 형식을 허용하도록 확장했다. |
+| P3 F-04-R4 | 은행 키워드+공백 계좌 | 은행/계좌 키워드 뒤 공백·하이픈으로 나뉜 숫자 묶음(총 6자리 이상)을 계좌로 차단한다. |
+| P3 F-04-R5 | 도로명 주소 변형 | 시 표기 없이 군/구+읍/면이 이어지는 주소와 쉼표·동 없이 도로명+번호+번길 번호가 이어지는 주소 패턴을 추가했다. |
+| P3 F-08-R1 | 요청형 자리표시 | 자리표시 어간 뒤에 요청 어미·입력 표현(`해주세요`·`해줘`·`주세요`·`입력`·`등등` 등)이 붙거나 `어요`·`습니다` 같은 높임 어미가 붙은 변형을 `EXAMPLE_FIELD_NOT_CONCRETE`로 거부한다. |
+
+- 보강 회귀 테스트: `tests/test_quality04_preference.py`의 `ResidualP2P3HardeningTests` 15건 추가(총 139건).
+- 피클 3 신규 적대적 프로브 `probe_quality04_6a105e6_extras.py`(52항목) 실행 결과 **52/52 PASS**(보강 전 39/52, 실패 13항목: P2 4·P3 9).
+- 피클 3 원본 프로브 `probe_quality04_ae66b38.py`(무수정) 실행 결과 **59/59 PASS** 유지.
+- 테스트 실측: `tests.test_quality04_preference` **139/139 OK** · 전체 `unittest discover` **784/784 OK** · `pytest` **784 passed(172 subtests)** · `tests.test_security` **2/2 OK** · `cli --verify` **6/6 OK** · `--synthetic-report` **3/3 · 28/28 · 비용 0 · 외부 호출 0 · `stop_locked=true`**.
+- `origin/main@0bddb7a` 무변경, TASK 198 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지.
+- 남은 설계 한계(O-01·O-02): 키 없는 재검증·`result_digest`는 내부 일관성만 보는 무결성 검사이므로, 저장소·결과를 통째로 일관되게 다시 쓴 위조는 탐지하지 못한다. 신뢰 경계 밖으로 저장소나 결과를 넘길 때는 키 있는 HMAC/서명이 필요하다.
