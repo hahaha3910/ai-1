@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.7.14
+> **버전 번호 통합 메모 (2026-12-22, 5대 격리 트랙 main 병합 리허설)**: 각 격리 브랜치가 독립적으로 매긴 0.7.10~0.7.20 번호가 겹쳐(0.7.10·0.7.11·0.7.12·0.7.14 각 2회) 병합 순서대로 고유 번호를 다시 매겼다 — bridge `0.7.10`~`0.7.12`(변동 없음) · QUALITY-04 구 `0.7.14`→`0.7.13`, 구 `0.7.16`~`0.7.20`→`0.7.14`~`0.7.18` · Studio 구 `0.7.10`~`0.7.14`→`0.7.19`~`0.7.23`. 코드 상수(`CLI_VERSION` `0.7.12`·`0.7.13`)와 기존 설계 문서의 구 번호 표기는 원문 유지다.
+
+## 0.7.23
 - STUDIO-MVP-01×04 격리 통합(`feat/studio-mvp-int-1221`, `4e3874e` 기준에 `2fdab09`를 `--no-ff` 병합 `26c21a3`·충돌 0) — `lab/studio_mvp04`(MOCK adapter·policy·CLI·slot_sync)와 `projects/ai-rd-lab/studio-mvp-01`(연동 슬롯) 통합 정렬, MUSE1-RP-031 `skill_cards_v2_slot.json` 통합 픽스처 편입, 비차단 메모 3건 보완, 누락 동적 수용 검증 실측. **0원 · `STOP=TRUE` 불변 · `origin/main@0bddb7a` 무변경 · 실PC/외부 전송/배포 0 · TASK 상태 무수정.**
-  - **통합**: `2fdab09`(STUDIO-MVP-04 4커밋 708b51f→769b2dc→4da6deb→2fdab09, 10파일 +7,864줄)를 `4e3874e` 기반 브랜치에 병합. `lab/studio_mvp04/{contracts,policy,mock_adapters,cli,slot_sync}.py`·`tests/test_studio_mvp04_{mock,cli}.py`·`docs/STUDIO_MVP_04_MOCK_CONTRACT.md`·CHANGELOG 0.7.10~0.7.13 유입. 기존 `studio_integrations.js` 슬롯 계약 상수·게이트/전이 의미론 무변경(`slot_sync` 30/30).
+  - **통합**: `2fdab09`(STUDIO-MVP-04 4커밋 708b51f→769b2dc→4da6deb→2fdab09, 10파일 +7,864줄)를 `4e3874e` 기반 브랜치에 병합. `lab/studio_mvp04/{contracts,policy,mock_adapters,cli,slot_sync}.py`·`tests/test_studio_mvp04_{mock,cli}.py`·`docs/STUDIO_MVP_04_MOCK_CONTRACT.md`·CHANGELOG 0.7.19~0.7.22 유입. 기존 `studio_integrations.js` 슬롯 계약 상수·게이트/전이 의미론 무변경(`slot_sync` 30/30).
   - **슬롯 픽스처**: `js_tests/fixtures/muse1_skill_cards_v2_slot_1221.raw.json`(MUSE1-RP-031 추출 원본 22,269B·sha256 `c6014a8d…` 무수정) + 통합본 `muse1_skill_cards_v2_slot_1221.json`(22,468B·sha256 `938d0af9…`, 원본 필드 전부 유지 + `syntheticOnly:true`·`effectVerified:false`·`bundleId`·`title` 추가).
   - **memo (a) bundleId/title 메타 보강**: 통합본에 `bundleId:'muse1-skill-cards-v2-slot-1221-0.2.0-draft'`·`title:'STUDIO-MVP-03 스킬 카드 6종 v0.2.0-draft (뮤즈 1 · MUSE1-RP-031)'`·`syntheticOnly:true`·`effectVerified:false` 추가 → 슬롯 UI 번들 제목에 실제 제목 표시. raw는 종전 기본값 정규화 유지(대조).
   - **memo (b) 화이트리스트 메타 정규화**: `validateSkillCardBundle` 정규화 카드 10→18키(`version`·`source`·`license`·`dependencies`·`overlapNote`·`status:'DRAFT'`·`operational:false`·`effectVerified` 추가) + 번들 메타(`version`·`effectVerified`·`note`·`evidenceRound2`·`slotCompat`, 허용 키만 타입 검증 후 복사). `status`/`operational`/`sourceLabel`은 항상 DRAFT·false·DRAFT (SYNTHETIC)로 고정, 운영 승격·민감값 차단 불변.
@@ -12,7 +14,7 @@
   - **BLOCKED(미해소·GO 아님)**: 실제 Windows PC UIA/OCR/캡처·실PC 실행(별도 승인 전 NO-GO)·Firefox/Safari/모바일(Chromium 159만 실측)·실제 LLM/외부 도구 연결(범위 밖 0). PKL2 원본 preint 스크립트(`verify_bcfe289_preint.py`)는 본 워크스페이스에 없어 재실행 불가 — 동일 목적의 동적 하네스(PKL3 65항목·E2E 234·자체 UI 39)로 대체 실측(원본 스크립트 PASS 주장 아님).
   - 상세: `docs/STUDIO_MVP_INT_1221.md`. main 병합·운영 반영·배포는 별도 승인.
 
-## 0.7.13
+## 0.7.22
 - STUDIO-MVP-04 잔여 P3 3건 보완 (`PKL3-RP-061` 독립 재검증 보고 `G-01R`·`G-04R`·`G-05R` + 참고 `N-04`, `feat/studio-mvp-04-mock-1221`, `4da6deb` 위 새 커밋). **0원 · `STOP=TRUE` 불변 · 외부 연결/호출/인증/설치/결제/실PC 0**, `origin/main@0bddb7a`·`feat/studio-mvp-01-ext-1220@4e3874e`·`feat/d-collector-prep-1221@7136664` 무수정, `TASK 205`(OPEN·`vooy-1`)·`QUALITY-04` 원본 무수정. 슬롯(`studio-mvp-01-mock-adapter/1`) 문자열·5상태 라벨·`manualFallback`·핵심 6필드·순수 `evaluate_gate`/`transition_state`(게이트 1,232·전이 1,728 정합) 무변경.
   - **`G-01R` 어댑터 `stop_locked` 읽기 전용 고정**: `BaseMockAdapter`·`MockAdapterRegistry` 의 `stop_locked` 를 `_stop_locked` 저장 + 읽기 전용 property + `__setattr__` `AttributeError` 차단으로 바꿔, `StudioMvp04Policy.adapter()/adapters()` 가 돌려준 `stop_locked=True` 어댑터에 `stop_locked=False`(또는 `_stop_locked=False`)를 대입해 잠금을 풀 수 없다. 원시 `create_default_registry(ledger)`(`stop_locked=False`)는 슬롯 계약 시험 하네스로 유지.
   - **`G-04R` `evaluate_with_approval` operation 생략 fail-closed**: `operation` 이 생략(`None`)됐는데 원장 레코드에 이미 작업이 바인딩(`record.operation`)되어 있으면 불일치로 보고 승인을 인정하지 않는다(`APPROVAL_REQUIRED`). 작업 미지정(`operation=""`) 승인의 생략 판정과 원장 단독 `effective(id, tool_id=...)` 하위 호환은 유지.
@@ -22,7 +24,7 @@
   - Tests: **+4** → `python3 -m unittest discover -s tests` **894/894 OK**, `tests.test_studio_mvp04_mock` **171/171 OK**, `tests.test_studio_mvp04_cli` **78/78 OK**, `tests.test_security` **2/2 OK**, `cli --slot-sync --js studio_integrations.js` **30/30 OK**, `cli --verify-contract` **27/27 OK**. 독립 프로브(`probe_mvp04_4da6deb.py`, 원본 무수정 sha256 `96224196…2fb6f`) 재실측: 보완 전 `4da6deb` **62항목 59 PASS·0 FAIL·3 GAP** → 보완 후 **62항목 62 PASS·0 FAIL·0 GAP**.
   - 미실행/유지: `main` 병합·운영 반영·실제 Windows PC·실연결·로그인·설치·결제·외부 전송·로컬 변환 실행 0, `STOP=TRUE`·0원 유지.
 
-## 0.7.12
+## 0.7.21
 - STUDIO-MVP-04 P3 10건 보완 패치 (`PKL3-RP-060` 교차검증 지적 `G-01`~`G-10`, `feat/studio-mvp-04-mock-1221`, `769b2dc` 위 새 커밋). **0원 · `STOP=TRUE` 불변 · 외부 연결/호출/인증/쿠키/설치/결제/실PC 조작/로컬 실행 0**, `origin/main@0bddb7a`·`feat/studio-mvp-01-ext-1220@4e3874e`·`feat/d-collector-prep-1221@7136664` 무수정, `TASK 205`(OPEN·vooy-1)·`QUALITY-04` 원본 무수정. 슬롯(`studio-mvp-01-mock-adapter/1`) 문자열·상태 라벨·`manualFallback`·핵심 6필드·순수 게이트/전이 함수(1,232+1,728케이스 정합) 무변경.
   - **`G-01`/`G-01b` 실행 계층 STOP 잠금**: `MockAdapterRegistry`/`create_default_registry(..., stop_locked=)` 추가. `StudioMvp04Policy.adapter()`/`adapters()` 가 `stop_locked=True` 어댑터를 돌려주어 호출자 `context={"stop": False}` 를 무시하고 `STOP_ACTIVE` 로 막는다. 기본 레지스트리(`stop_locked=False`)는 슬롯 §4-3의 명시적 `stop=false` 조합을 재현하는 계약 시험 하네스 전용임을 계약·문서에 명시.
   - **`G-02` 파사드 속성 우회 차단**: `StudioMvp04Policy.__setattr__` 가 `STOP_LOCKED`·`stop`·`stop_flag` 대입을 `AttributeError` 로 거부, `stop`·`stop_flag` 읽기 전용 property, `evaluate`·`transition`·`snapshot` 은 리터럴 `True` 로 잠금.
@@ -36,7 +38,7 @@
   - Tests: **+14** → `python3 -m unittest discover -s tests` **890/890 OK**, `tests.test_studio_mvp04_mock` **167/167 OK**, `tests.test_studio_mvp04_cli` **78/78 OK**, `tests.test_security` **2/2 OK**, `cli --slot-sync --js studio_integrations.js` **30/30 OK**, `cli --verify-contract` **27/27 OK**. 독립 프로브(`1-probe_mvp04_708b51f.py`, 원본 무수정, 시계 고정 환경): 보완 전 **85 PASS·2 FAIL·11 GAP** → 보완 후 **94 PASS·2 FAIL·2 GAP**(잔여 GAP `S-16`/`S-17`=G-01/01b, FAIL `E-01`/`E-02` 는 708b51f 기준 프로브의 769b2dc 사전 존재 편차로 보완 전후 동일).
   - 미실행/유지: `main` 병합·운영 반영·실제 Windows PC·실연결·로그인·설치·결제·외부 전송·로컬 변환 실행 0, `STOP=TRUE`·0원 유지.
 
-## 0.7.11
+## 0.7.20
 - STUDIO-MVP-04 후속 개발 — 오프라인 진단·모의 실행 CLI · 슬롯 계약 대조 모듈 추가 (`feat/studio-mvp-04-mock-1221`, `708b51f` 위 새 커밋). **0원 · `STOP=TRUE` 불변 · 외부 연결/호출/인증/쿠키/설치/결제/실제 Windows PC(공식 Skydive 포함)/외부 전송/로컬 FFmpeg 실행 0**, `origin/main@0bddb7a`·`feat/studio-mvp-01-ext-1220@4e3874e`·`feat/d-collector-prep-1221@7136664` 무수정, `TASK 205`(OPEN·vooy-1)·`QUALITY-04` 원본 무수정.
   - **신규 `lab/studio_mvp04/cli.py`**: `python3 -m lab.studio_mvp04.cli` 오프라인 CLI. `--matrix [--format json|text]`(4종 공식 지원표·`supportMatrix`·5종 상태 요약·`invariants`), `--simulate --tool <id> --op <op>`(항상 `STOP=TRUE`·`costKrw=0`·`externalCalls=0`·`allowed=false`, 금지 작업 `FORBIDDEN_OPERATION`·미지원 `UNSUPPORTED_OPERATION`·빈 작업 `INVALID_REQUEST`), `--handoff --tool <id> --op <op>`(필수 13필드 `ManualHandoff` 초안 → `validate_manual_handoff` 통과 검증, 민감값·금지 지시 차단), `--verify-contract`(스키마·상태·전이·도구·불변식·13필드·`StudioMvp04Policy` STOP 잠금·게이트·레지스트리·어댑터·`slot_sync` 자체 점검 27체크), `--slot-sync [--js <경로>]`. `NETWORK_ENABLED=False`, `REAL_PC_CONTROL=False`. 잘못된 입력은 traceback 없이 fail-closed JSON(종료 코드 0 정상 평가·1 점검 실패·2 입력 오류).
   - **신규 `lab/studio_mvp04/slot_sync.py`**: `studio-mvp-01-mock-adapter/1` 슬롯 계약(`SLOT_CONTRACT_VERSION`·`SUPPORT_MATRIX`·`STATE_LABELS`·`MANUAL_FALLBACKS`·핵심 6필드)과 `contracts`·`policy.create_registry()`·`create_default_registry()` 4종 어댑터 정합 검증. 오프라인 내장 스냅샷(`BUILTIN_SLOT_SNAPSHOT`)만으로 23/23 체크, `js_text`/`--js`가 있으면 순수 문자열 파서(`extract_js_literal`·`parse_slot_js_literals`, `subprocess`·`eval` 없음)로 `ADAPTER_SCHEMA`·`DRAFT_LABEL`·`MOCK_ADAPTER_STATES`·`MOCK_ADAPTER_STATE_ORDER`·`MOCK_TOOLS`·`MOCK_TRANSITIONS` 정적 대조(실브랜치 JS 30/30 OK). 파일이 없어도 FAIL 없이 오프라인 스냅샷 검증만 수행(`jsCompared=false`).
@@ -47,7 +49,7 @@
   - Tests: **+78** → `python3 -m unittest discover -s tests` **876/876 OK** (798 + 78), `tests.test_studio_mvp04_mock` **153/153 OK**, `tests.test_security` **2/2 OK**. 실측 로그 `work/studio-mvp-04-cli-1221-unittest.txt`, `work/studio-mvp-04-cli-1221-secret.txt`.
   - 미실행/유지: `main` 병합·운영 반영·실제 Windows PC·실연결·로그인·설치·결제·외부 전송·로컬 변환 실행 0, `STOP=TRUE`·0원 유지.
 
-## 0.7.10
+## 0.7.19
 - STUDIO-MVP-04 MOCK adapter 격리 선행 구현 (`GPT-LAB-1220-STUDIO-MVP-04`, 담당 `vooy-1` `OPEN` 지속 → `pickle-1` 선행) — 격리 브랜치 `feat/studio-mvp-04-mock-1221` (`origin/main@0bddb7a` 분기). **0원 · `STOP=TRUE` 불변 · 외부 연결/호출/인증/설치/결제/실PC 조작 0 · 외부 전송 0 · 로컬 실행 0**, `main`·`feat/studio-mvp-01-ext-1220@4e3874e`·`feat/d-collector-prep-1221@7136664` 무수정, `TASK 205`·`QUALITY-04` 원본 기록 무수정.
   - **신규 `lab/studio_mvp04/contracts.py`**: 4종 도구(Higgsfield·CapCut·Skydive·FFmpeg) 메타·공식 지원표(`support_matrix`·`contract_summary`), 5종 상태(`UNCONNECTED`·`AUTH_REQUIRED`·`ZERO_COST_BLOCKED`·`SIMULATED`·`APPROVAL_REQUIRED`)·전이 표(`TRANSITIONS`)·불변식(`INVARIANTS`), 수동 대체/수동 인계(`ManualHandoff`, `validate_manual_handoff`) 스키마. `manualFallback`·상태 라벨·핵심 6필드는 슬롯 `studio_integrations.js`(`studio-mvp-01-mock-adapter/1`)와 동일 문자열. 미확인 항목은 전부 `미확인(BLOCKED)` 표기.
   - **신규 `lab/studio_mvp04/policy.py`**: 슬롯 규칙의 `normalize_context`·`evaluate_gate`·`transition_state`·`create_registry` 이식 + 정책 계층 `ApprovalLedger`·`ApprovalRecord`·`evaluate_with_approval`·`StudioMvp04Policy`. `stop` 기본값 `true`(fail-closed), `costKrw > budgetLimitKrw` → `ZERO_COST_BLOCKED`, 미승인 `SIMULATED`/`APPROVAL_REQUIRED` → `APPROVAL_REQUIRED`, 원장 유효 승인(도구·인계 일치·비만료·`maxCostKrw=0`·비철회)만 인정, `revoke()` 즉시 `revoked=true, approved=false`로 다음 판정부터 차단. `StudioMvp04Policy.STOP_LOCKED=True`이며 STOP 해제 메서드 없음(항상 `STOP_ACTIVE`).
@@ -57,7 +59,7 @@
   - Tests: **+153** → `python3 -m unittest discover -s tests` **798/798 OK** (645 + 153), `tests.test_security` **2/2 OK**. 실측 로그 `work/studio-mvp-04-mock-1221-unittest.txt`, `work/studio-mvp-04-mock-1221-secret.txt`.
   - 미실행/유지: `main` 병합·운영 반영·실제 Windows PC·실연결·로그인·설치·결제·외부 전송·로컬 변환 실행 0, `STOP=TRUE`·0원 유지.
 
-## 0.7.20
+## 0.7.18
 - QUALITY-04 **잔여 P3 3건 마감 패치** (`PKL3-RP-072` PASS 후속 · 비차단 P3 3건 + 관찰 O5-03) — 브랜치 `feat/quality-04-pref-1221`, `b07da4c` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **A5-05(P3) 도로명 오탐 — 공백 단위·범위 하이픈**: 단독 도로명+번지 판정의 뒤쪽 경계에 공백·탭 뒤 한글 단위(`개`·`장`·`분`·`초`·`도`·`배`·`단계`·`가지`·`번`·`회`·`등분`·`차선`·`시간`·`코스` 등, 조사가 붙은 `개를` 꼴 포함)와 범위 연산자(`2-3`·`2 - 3`·`2~3`)를 추가해 `무작위로 2 개 배치`·`도구로 3 가지 비교`·`도로 2 차선`·`무작위로 2-3개 배치` 등 11종 오탐을 해소했다. `무작위로`·`도구로`·`재료로`·`회로`·`도로`·`먼길`·`산길`·`등굣길`·`별개로`·`단위로`는 도로명 제외 목록에 추가했다. 진짜 도로명 22종 검출력과 정상 문맥 오탐 0 유지.
   - **B5-04(P3) 레코드·승인 이력 없는 프로젝트의 `evaluated_at` 하한**: 서비스 기준 시각 상수 `MIN_EVALUATED_AT = 2026-01-01T00:00:00+09:00`을 두고 모든 결과의 `evaluated_at`이 이보다 앞서면 `RESULT_INVALID`로 차단한다. 레코드도 승인 이력도 없는 새 저장소의 `AWAITING_APPROVAL`·`BASELINE` 결과도 2019·2020 같은 과거 시각 변조가 차단된다. 기존 프로젝트 고유 하한(레코드 `created_at`·승인 `decided_at`)과 미래 300초 상한은 유지.
@@ -66,7 +68,7 @@
   - Tests: `tests/test_quality04_preference.py`에 `ResidualP3ZeroTests` 5건 추가(총 156건) → 실측 `tests.test_quality04_preference` **156/156 OK**, 전체 `unittest discover -s tests` **801/801 OK**, `pytest` **801 passed, 369 subtests passed**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 프로브 5종 무수정 재실행: `probe_quality04_b07da4c_check.py` **25/25 PASS**(보강 전 22/25), `probe_quality04_ae66b38.py` **59/59 PASS**, `probe_quality04_6a105e6_extras.py` **52/52 PASS**, `probe_quality04_ff693d0_final.py` **53/53 PASS**, `probe_quality04_ab1e1ff_extras.py` **37/37 PASS**.
   - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. 남은 관찰(O5-01·O5-02·O5-03)과 키 없는 재검증 한계(O-01·O-02·O-03)는 설계 한계로 기록.
 
-## 0.7.19
+## 0.7.17
 - QUALITY-04 **비차단 P3 6건 마감 패치** (`PKL3-RP-071` PASS 후속) — 브랜치 `feat/quality-04-pref-1221`, `ab1e1ff` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **E4-04(P3·우선) 도로명 주소 오탐 회귀**: 단독 도로명 패턴을 "도로명 + 독립 번지 숫자"로 재설계했다. 번지 숫자가 한글 단위·조사(`개`·`장`·`분`·`도`·`배`·`단계`·`가지`·`번`·`등분`)나 영문·숫자에 바로 붙으면 주소에서 제외하고, `…으로` 조사·`가로`·`세로`·`바로`·`그대로`·`차례로`·`결과로` 같은 부사/조사 단어는 도로명 후보에서 제외해 조사 `로`+숫자 정상 한국어 문장 12종 오탐을 해소했다(0↔0).
   - **E4-03(P3) 2글자 도로명·가번지**: 2글자 도로명(`종로` 등)·가번지 형식(`종로3가` 등)·하이픈 번지(`123-4`)를 도로명 주소로 검출하도록 보강했다(E4-04 오탐 0과 균형).
@@ -77,7 +79,7 @@
   - Tests: `tests/test_quality04_preference.py`에 `ResidualP3E404RoadBoundsTests` 5건 추가(총 151건) → 실측 `tests.test_quality04_preference` **151/151 OK**, 전체 `unittest discover` **796/796 OK**, `pytest` **796 passed(203 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 프로브 4종 무수정 재실행: `probe_quality04_ab1e1ff_extras.py` **37/37 PASS**(보강 전 31/37, 실패 6항목 전부 해소), `probe_quality04_ff693d0_final.py` **53/53 PASS**, `probe_quality04_6a105e6_extras.py` **52/52 PASS**, `probe_quality04_ae66b38.py` **59/59 PASS**.
   - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. O-04M·O-05·O-06 관찰과 키 없는 재검증 한계(O-01·O-02·O-03)는 설계 한계로 기록한다.
 
-## 0.7.18
+## 0.7.16
 - QUALITY-04 **비차단 P3 8건·스키마 버전 메모 마감 패치** (`PKL3-RP-070` PASS 후속) — 브랜치 `feat/quality-04-pref-1221`, `ff693d0` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `lab/quality04/__init__.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **B3-16·B3-17·B3-18(P3) 결과 메타데이터 대조**: `data_origins`를 실제 적용 레코드의 `data_origin` 집합과 대조하고, `excluded`를 `evaluated_at` 시점 저장소의 제외 목록·사유와 순서까지 대조한다. `evaluated_at`이 적용 레코드의 `created_at`·`updated_at`보다 앞서거나 검증 기준 시각보다 300초(`MAX_EVAL_FUTURE_SKEW_SECONDS`)를 넘어 미래면 `RESULT_INVALID`로 차단한다(승인 재승인 재허용 계약 C-08 유지).
   - **B3-19(P3) `include_shared` 자기신고 차단**: `evaluate_candidates`가 발급한 결과 다이제스트를 저장소의 임시 영수증 원장(`_issued_results`, 직렬화 제외)에 `include_shared` 옵트인과 함께 묶고, `include_shared=True` 결과는 같은 옵트인으로 발급된 다이제스트일 때만 수용한다. `validate_evaluation_result`/`apply_evaluation_result`에 `include_shared` 명시 인자(외부 바인딩)를 추가했다.
@@ -87,7 +89,7 @@
   - Tests: `tests/test_quality04_preference.py`에 `ResidualP3FinalTests` 7건 추가(총 146건) → 실측 `tests.test_quality04_preference` **146/146 OK**, 전체 `unittest discover` **791/791 OK**, `pytest` **791 passed(203 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 최종 프로브 `probe_quality04_ff693d0_final.py` 무수정 **53/53 PASS**(보강 전 45/53), `probe_quality04_ae66b38.py` **59/59 PASS**, `probe_quality04_6a105e6_extras.py` **52/52 PASS** 유지.
   - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. 키 없는 재검증의 한계(O-01·O-02·O-03)와 영수증 원장 미직렬화는 설계 한계로 기록.
 
-## 0.7.17
+## 0.7.15
 - QUALITY-04 **잔여 P2·P3 최종 보강 패치** (`PKL3-RP-069` CONDITIONAL 대응) — 브랜치 `feat/quality-04-pref-1221`, `6a105e6` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **F-01-R1·R3(P2·P3) 이력 스냅샷 메타 바인딩**: `history[].snapshot`에 불변 메타데이터 `record_id`·`project_id`·`data_origin`·`synthetic`을 포함하고 스냅샷 형식·불변성·최종 스냅샷=현재 레코드 검사를 확장했다. `project_id` 단일 필드 이동, `record_id` 변경, `data_origin`/`synthetic` 뒤바꿈을 `ValidationError`(`STORE_PAYLOAD_INVALID`)로 차단.
   - **F-01-R2(P2) 승인 결정 이력**: 프로젝트 승인 레코드에 append-only `history`(`seq`·`approved`·`decided_at`·`note`)를 추가하고 `approve_project`/`revoke_project_approval`마다 결정을 누적한다. `from_json`은 `seq` 연속·시각 비역행·note 정규화와 현재 `approved`/`approved_at`/`decided_at`/`note`↔마지막 결정 일치를 검증해 철회된 승인의 2필드 재활성화(`approved`+`approved_at`)를 차단.
@@ -97,7 +99,7 @@
   - Tests: `tests/test_quality04_preference.py`에 `ResidualP2P3HardeningTests` 15건 추가(총 139건) → 실측 `tests.test_quality04_preference` **139/139 OK**, 전체 `unittest discover` **784/784 OK**, `pytest` **784 passed(172 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 원본 프로브 `probe_quality04_ae66b38.py` 무수정 **59/59 PASS** 유지, 신규 적대적 프로브 `probe_quality04_6a105e6_extras.py` **52/52 PASS**(보강 전 39/52).
   - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. 키 없는 재검증·`result_digest`의 한계(O-01·O-02)는 설계 한계로 유지.
 
-## 0.7.16
+## 0.7.14
 - QUALITY-04 **P2·P3 보강 패치** (`PKL3-RP-067` CONDITIONAL 대응) — 브랜치 `feat/quality-04-pref-1221`, `ae66b38` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **F-01(P2) `from_json` 상태·스냅샷 재검증**: 레코드 필수 키·타입·선택지, `confirmation`↔`user_confirmed`↔`confirmed_at`, `withdrawn`↔`active`↔`withdrawn_at`, `version`≥1·이력 버전 연속(1..version), `create`/`confirm`/`revise`/`withdraw` 전이와 `changed_fields`, 최종 스냅샷=현재 레코드, `synthetic`/`shared`/`expires_at`, 승인 레코드 `approved` 불리언·시각·note, tombstone을 재검증한다. 불일치·키 누락·손상된 `expires_at`은 `ValidationError`. 유효하지 않은 `confirmation` 문자열의 레코드는 적재하지 않아 평가에서 제외한다(fail-closed). 미확인(HYPOTHESIS)→CONFIRMED 승격, 철회 해제, 버전 롤백·스냅샷 변조를 모두 차단.
   - **F-02(P2) TTL 기본 기준**: `validate_evaluation_result`/`apply_evaluation_result`에서 `at` 생략 시 결과의 `evaluated_at`이 아니라 저장소 현재 시각(`store._at(None)`, `clock` 주입 지원)으로 만료를 판정해 만료 취향을 `PREFERENCE_EXPIRED`로 차단.
@@ -107,8 +109,8 @@
   - Tests: `tests/test_quality04_preference.py`에 `P2P3HardeningRegressionTests` 17건 추가 → 실측 `tests.test_quality04_preference` **124/124 OK**, 전체 `unittest discover` **769/769 OK**, `pytest` **769 passed(147 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**. 피클 3 원본 `probe_quality04_ae66b38.py` 무수정 실행 **59/59 PASS**(보강 전 47/59).
   - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음.
 
-## 0.7.14
-- QUALITY-04 (`GPT-LAB-1220-QUALITY-04`, TASK 198) 사용자 명시 선호 기반 취향 프로필 **격리 선행 개발** — 브랜치 `feat/quality-04-pref-1221` (`origin/main@0bddb7a` 분기), 0원·`STOP=TRUE`·외부 연결/파일 실행 0건·`main` 미변경. `TASK 198` 담당(`vooy-1`) 상태·원본 미수정. 병렬 격리 브랜치(`feat/studio-mvp-04-mock-1221`, 0.7.10~0.7.13)와 번호 충돌을 피해 0.7.14로 매김. 신규 파일: `lab/quality04/__init__.py`, `schema.py`, `profile.py`, `evaluation.py`, `synthetic.py`, `cli.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`.
+## 0.7.13
+- QUALITY-04 (`GPT-LAB-1220-QUALITY-04`, TASK 198) 사용자 명시 선호 기반 취향 프로필 **격리 선행 개발** — 브랜치 `feat/quality-04-pref-1221` (`origin/main@0bddb7a` 분기), 0원·`STOP=TRUE`·외부 연결/파일 실행 0건·`main` 미변경. `TASK 198` 담당(`vooy-1`) 상태·원본 미수정. 병렬 격리 브랜치(`feat/studio-mvp-04-mock-1221`, 0.7.10~0.7.13)와 번호 충돌을 피해 0.7.14로 매김(통합 시 0.7.13으로 재부여). 신규 파일: `lab/quality04/__init__.py`, `schema.py`, `profile.py`, `evaluation.py`, `synthetic.py`, `cli.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`.
   - **명시 선택만 기반**: 선택형 입력 양식(`build_input_form`, 5영역 — 디자인 스타일·가독성·기능 완성도·영상 연출·영상 일관성), 선택지 카탈로그, `user_confirmed` 필수. 미확인 선택은 `HYPOTHESIS`로 분리 저장되고 평가·추천에서 제외(`HYPOTHESIS_NOT_CONFIRMED`). 개인정보 패턴(이메일·전화·주민번호 모양·URL·긴 토큰·@멘션)은 자유 텍스트 저장 전 차단.
   - **영상·글·이미지·UI 예시 요청 구체화**: `build_example_request`가 `상황(situation)`·`대상(subject)`·`사용처(usage)`·`목적(purpose)`·`활용법(application)` 5필드를 모두 2~120자 구체값으로 요구하고 자리표시 값(아무거나·적당히 등)과 개인정보를 거부.
   - **수정/철회/삭제와 버전 이력**: `revise`(버전+1, 이전 스냅샷 `history` 보존, 미확인 수정 시 HYPOTHESIS로 강등), `confirm_hypothesis`, `withdraw`(즉시 비활성·`withdrawn_at`), `delete`(내용 없는 tombstone). `validate_evaluation_result`/`apply_evaluation_result`가 철회(`PREFERENCE_WITHDRAWN`)·삭제(`PREFERENCE_DELETED`)·수정(`PREFERENCE_REVISED`)·만료(`PREFERENCE_EXPIRED`)·미확인·승인 철회(`PROJECT_APPROVAL_REVOKED`)를 즉시 차단(fail-closed).
