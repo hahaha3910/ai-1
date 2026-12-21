@@ -395,6 +395,23 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         self.assertIn("function nextCommandSuffix", self.js)
         self.assertIn("commandSequence", self.js)
 
+    def test_final_p3_sources_present(self):
+        # 1) PKL3 T-36 / PKL2 P3-05: compact scan keeps the original left token boundary for sk-.
+        self.assertIn("function buildCompactScan", self.js)
+        self.assertIn("function isCompactTokenBoundary", self.js)
+        self.assertIn("compactMap.source.charAt(origin - 1)", self.js)
+        self.assertIn("if (compact && !isCompactTokenBoundary(p, m, compactMap)) continue;", self.js)
+        # 2) PKL3 T-34 / PKL2 P3-06: invisible format / bidi / filler characters normalized away.
+        self.assertIn("\\u00AD\\u034F\\u061C\\u180E", self.js)
+        self.assertIn("\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069", self.js)
+        self.assertIn("\\u3164\\u2800\\uFEFF", self.js)
+        # 3) PKL3 C-13c / PKL2 P3-04: per-(stamp|type) counter map instead of a single slot.
+        self.assertIn("var commandSequence = Object.create(null);", self.js)
+        self.assertIn("hasOwn(commandSequence, key)", self.js)
+        self.assertIn("commandSequence[key]", self.js)
+        self.assertNotIn("commandSequence.key", self.js)
+        self.assertNotIn("commandSequence.count", self.js)
+
 
 @unittest.skipIf(sync_playwright is None, PW_SKIP_REASON)
 class CommandCenterMobileBrowserTests(unittest.TestCase):
@@ -1042,6 +1059,172 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
         self.assertIn("트랙", track_title)
         self.assertIn("오염", track_title)
 
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_14_compact_scan_sk_boundary_no_word_false_positive(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        scan = "t => window.CommandCenterMobile.scanSensitiveText(t).map(f => f.kind)"
+
+        # Ordinary English words ending in "sk-" must not be misread as sk- API keys
+        # after the whitespace-stripped compact pass (PKL3 T-36 / PKL2 P3-05).
+        benign = [
+            "disk- usage monitor 1234567890",
+            "task- 20261222deadlinetracking",
+            "mask- ABCDEFGHIJKLMNOPQRST",
+            "risk- 0123456789abcdefghij",
+            "보고서: disk- usage monitor 1234567890 / task- 20261222deadlinetracking",
+            "plain text without any secret 1234567890",
+        ]
+        for text in benign:
+            self.assertEqual(page.evaluate(scan, text), [], repr(text))
+
+        # Real sk- keys (including the space-split "sk- <token>" form) stay blocked.
+        secrets = [
+            "sk- AbCdEf0123456789xyzXYZ01",
+            "sk- 12345678901234567890",
+            "API sk- AbCdEf0123456789xyzXYZ01",
+            "토큰 sk- AbCdEf0123456789xyzXYZ01",
+            "토큰sk- AbCdEf0123456789xyzXYZ01",
+            "sk-AbCdEf0123456789xyzXYZ01",
+        ]
+        for text in secrets:
+            self.assertIn("api-key", page.evaluate(scan, text), repr(text))
+
+        # Redaction keeps benign wording intact and still blocks split sk- keys.
+        self.assertEqual(
+            page.evaluate("t => window.CommandCenterMobile.redactSensitive(t)", "disk- usage monitor 1234567890"),
+            "disk- usage monitor 1234567890",
+        )
+        self.assertEqual(
+            page.evaluate("t => window.CommandCenterMobile.redactSensitive(t)", "sk- AbCdEf0123456789xyzXYZ01"),
+            "[차단:api-key]",
+        )
+
+        # Integration: a snapshot with ordinary "disk- usage..." prose loads normally.
+        payload = json.loads(self._sample_text)
+        payload["tracks"][0]["note"] = "disk- usage monitor 1234567890"
+        payload["messages"][0]["subject"] = "task- 20261222deadlinetracking"
+        payload["messages"][0]["text"] = "mask- ABCDEFGHIJKLMNOPQRST and disk- usage monitor 1234567890"
+        self.open_sample(page, json.dumps(payload, ensure_ascii=False))
+        self.wait_for_tracks(page, 4)
+        self.assertFalse(page.locator("#blockedBanner").is_visible())
+        self.assertIn("disk- usage monitor 1234567890", page.inner_text("body"))
+
+        # Integration: the space-split sk- key still blocks the snapshot.
+        bad = json.loads(self._sample_text)
+        bad["messages"][0]["text"] = "키 sk- AbCdEf0123456789xyzXYZ01"
+        page.fill("#snapshotInput", json.dumps(bad, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertIn("API 키 의심", page.inner_text("#blockedBanner"))
+        self.assertNotIn("AbCdEf0123456789", page.inner_text("body"))
+
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_15_invisible_format_and_bidi_chars_normalized(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        scan = "t => window.CommandCenterMobile.scanSensitiveText(t).map(f => f.kind)"
+        invisible = [
+            0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+            0x2060, 0x2061, 0x2064, 0x2066, 0x2069, 0xFEFF,
+            0x00AD, 0x034F, 0x180E, 0x061C, 0x3164, 0x2800,
+        ]
+        for cp in invisible:
+            ch = chr(cp)
+            ghp = "ghp_ABCDEFGH" + ch + "IJKLMNOPQRSTUVWX123456"
+            self.assertIn("github-token", page.evaluate(scan, ghp), hex(cp))
+            aiza = "AIzaSyA1234567890" + ch + "ABCDEFGHIJKLMNOP"
+            self.assertIn("api-key", page.evaluate(scan, aiza), hex(cp))
+            sk = "sk-AbCdEf0123" + ch + "456789xyzXYZ01"
+            self.assertIn("api-key", page.evaluate(scan, sk), hex(cp))
+        # Every invisible format character is removed by normalizeForScan (redact path).
+        for cp in invisible:
+            out = page.evaluate("t => window.CommandCenterMobile.redactSensitive(t)", "a" + chr(cp) + "b")
+            self.assertEqual(out, "ab", hex(cp))
+
+        # Integration: an invisible-char-split token in a snapshot blocks the load.
+        bad = json.loads(self._sample_text)
+        bad["messages"][0]["text"] = "토큰 ghp_ABCDEFGH\u200eIJKLMNOPQRSTUVWX123456"
+        page.fill("#snapshotInput", json.dumps(bad, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertIn("GitHub 토큰 의심", page.inner_text("#blockedBanner"))
+        self.assertEqual(page.locator(".track-card").count(), 0)
+        self.assertNotIn("ABCDEFGH", page.inner_text("body"))
+
+        # A snapshot carrying invisible formatting around normal prose still loads.
+        ok = json.loads(self._sample_text)
+        ok["tracks"][0]["note"] = "disk- usage\u200e monitor 1234567890"
+        page.fill("#snapshotInput", json.dumps(ok, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.wait_for_tracks(page, 4)
+        self.assertFalse(page.locator("#blockedBanner").is_visible())
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_16_same_minute_mixed_command_types_keep_counter_per_type(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        res = page.evaluate(
+            """() => {
+                const build = window.CommandCenterMobile.buildCommand;
+                const scan = window.CommandCenterMobile.scanSensitiveText;
+                const d1 = new Date('2030-02-01T09:30:05+09:00');
+                const d1b = new Date('2030-02-01T09:30:55+09:00');
+                const d2 = new Date('2030-02-01T09:31:00+09:00');
+                const base = { target: 'ALL', assignee: '', mergeRef: '', detail: '' };
+                const cmd = (type, extra) => Object.assign({}, base, { type: type }, extra || {});
+                const a1 = build(cmd('STATUS_CHECK'), d1);
+                const b1 = build(cmd('PAUSE_ALL'), d1b);
+                const a2 = build(cmd('STATUS_CHECK'), d1b);
+                const b2 = build(cmd('PAUSE_ALL'), d1b);
+                const a3 = build(cmd('STATUS_CHECK'), d1b);
+                const n1 = build(cmd('STATUS_CHECK'), d2);
+                const b3 = build(cmd('PAUSE_ALL'), d2);
+                const rows = [a1, b1, a2, b2, a3, n1, b3];
+                return {
+                    ok: rows.every(r => r.ok),
+                    ids: rows.map(r => r.row.msg_id),
+                    dedups: rows.map(r => r.row.dedup_key),
+                    scanCounts: rows.map(r => scan(r.row.msg_id).length + scan(r.row.dedup_key).length),
+                    unique: new Set(rows.map(r => r.row.msg_id)).size
+                };
+            }"""
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            res["ids"],
+            [
+                "USER-MSG-20300201-0930-STATUS_CHECK",
+                "USER-MSG-20300201-0930-PAUSE_ALL",
+                "USER-MSG-20300201-0930-STATUS_CHECK-2",
+                "USER-MSG-20300201-0930-PAUSE_ALL-2",
+                "USER-MSG-20300201-0930-STATUS_CHECK-3",
+                "USER-MSG-20300201-0931-STATUS_CHECK",
+                "USER-MSG-20300201-0931-PAUSE_ALL",
+            ],
+        )
+        self.assertEqual(
+            res["dedups"],
+            [
+                "user-msg-20300201-0930-status_check",
+                "user-msg-20300201-0930-pause_all",
+                "user-msg-20300201-0930-status_check-2",
+                "user-msg-20300201-0930-pause_all-2",
+                "user-msg-20300201-0930-status_check-3",
+                "user-msg-20300201-0931-status_check",
+                "user-msg-20300201-0931-pause_all",
+            ],
+        )
+        self.assertEqual(res["unique"], 7)
+        self.assertEqual(res["scanCounts"], [0, 0, 0, 0, 0, 0, 0])
         for url in requests:
             self.assertTrue(url.startswith("file://"), url)
         self.assertEqual(errors, [])

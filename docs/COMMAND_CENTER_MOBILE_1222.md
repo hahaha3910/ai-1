@@ -4,7 +4,8 @@
 - 브랜치: `feat/command-center-mobile-1222` (기준 `origin/main@0bddb7a`, 무변경)
 - 기준 제안: `claude-1`의 `CLAUDE1-MSG-1221-01` (시트 `MESSAGES` 638행) 중 ① 관제실 페이지
 - 구현 폴더: `command-center-mobile/` · 테스트: `tests/test_command_center_mobile.py`
-- P3 보강 근거: `PKL3-RP-077`(REPORT 239행) · `PKL2-RP-052`(REPORT 240행)의 비차단 P3·관찰 항목 전부
+- P3 보강 근거: `PKL3-RP-077`(REPORT 239행) · `PKL2-RP-052`(REPORT 240행)의 비차단 P3·관찰 항목 전부,
+  2차: `PKL3-RP-079`(REPORT 242행) · `PKL2-RP-054`의 신규 P3 3건(`T-36`/`P3-05`, `T-34`/`P3-06`, `C-13c`/`P3-04`)
 
 ## 목표와 제약
 
@@ -69,6 +70,16 @@
      알려진 비밀 키 접두사는 예외 없이 계속 차단합니다.
    - **변형 탐지(PKL3 T-11~T-14, PKL2 O-01)**: 제로폭 공백(ZWSP 등)·전각 문자를 정규화한
      텍스트와, 공백을 지운 텍스트(강한 비밀 키 접두사 전용)를 추가로 검사합니다.
+   - **보이지 않는 문자 정규화 확대(PKL3 T-34, PKL2 P3-06)**: `INVISIBLE_CHAR_RE`가
+     `U+00AD`, `U+034F`, `U+061C`, `U+180E`, `U+200B`~`U+200F`(ZWSP·LRM·RLM 등),
+     `U+202A`~`U+202E`(양방향 임베딩·오버라이드), `U+2060`~`U+2069`(워드 조이너·비가시 연산자·격리),
+     `U+FEFF`, `U+3164`(한글 채움자), `U+2800`(점자 공백)을 스캔 전에 제거해 `AIza`/`ghp_`/`sk-`
+     내부에 끼워 넣은 우회를 막습니다.
+   - **공백 제거(compact) 스캔의 `sk-` 경계(PKL3 T-36, PKL2 P3-05)**: 공백을 지우면
+     `disk- usage …`·`task- 20261222…`·`mask- …` 같은 정상 단어 끝 `sk-`가 API 키처럼 보이므로,
+     `buildCompactScan`이 압축 문자 위치를 원문 위치로 되돌려(`origins`) 원문 기준 왼쪽 토큰
+     경계(`(?<![A-Za-z0-9_\-])`)를 확인한 `sk-` 일치만 받아들입니다(원문 `source` 패턴의 경계와 동일).
+     `sk- `처럼 공백으로 나뉜 실제 키는 계속 차단합니다.
 5. **입력 상한**: 스냅샷 500,000자/1.5MB, 트랙 20·AI 30·업무 200·메시지 200개, 필드별 길이 상한.
    업무·메시지는 시간 최신순으로 정렬한 뒤 상위 200건만 남겨, 오래된 순 입력에서도 최신 항목이
    잘리지 않는다(PKL3 D-16·D-17).
@@ -94,7 +105,10 @@
 | 9 | `dedup_key` | `user-msg-<YYYYMMDD-HHmm>-<type>` (반복 시 `-2`, `-3` … 접미) |
 
 - 같은 분에 같은 종류의 명령을 연속으로 만들면 첫 생성은 기존 형식 그대로 두고, 두 번째부터
-  `-2`, `-3` … 번호를 붙여 `msg_id`·`dedup_key` 충돌을 줄인다(새 분 또는 다른 종류에서 초기화).
+  `-2`, `-3` … 번호를 붙여 `msg_id`·`dedup_key` 충돌을 줄인다. 카운터는 `stamp|type`별
+  null-프로토타입 맵(`commandSequence`)으로 종류마다 따로 세므로, 같은 분에 `STATUS_CHECK` →
+  `PAUSE_ALL` → `STATUS_CHECK`처럼 종류를 섞어도 두 번째 `STATUS_CHECK`는 `-2`를 받는다
+  (새 분이면 1로 초기화, PKL3 C-13c / PKL2 P3-04).
 - 입력의 제어문자(`\x00`~`\x1F`, `\x7F`)는 공백으로 바꿔 제거한다.
 
 - 종류: `STATUS_CHECK`, `PAUSE_ALL`, `APPROVE_MERGE`, `ASSIGN_TASK`, `CUSTOM`
@@ -133,7 +147,18 @@
       `sk-`/`ghp_` 비밀 접두사 차단, 대소문자/PGP/전화 변형/AWS/ZWSP 탐지
   11. 정확히 72시간 경계 강조와 200건 초과 시 최신 업무·메시지 보존(정렬 후 절단)
   12. 명령 입력 제어문자 제거와 같은 분 반복 생성 `-2` 접미·식별자 오탐 예외
-- 수치는 커밋 직전 `work/cmd-center-mobile-p3-1222/` 증거 로그에 기록한다.
+  13. `disk- usage …`·`task- 20261222…`·`mask- …` 과차단 없음과 `sk- <토큰>` 공백 분할 키 계속 차단
+  14. `U+200E`/`U+202A`/`U+2061` 등 보이지 않는 포맷·방향·채움 문자를 끼운 `ghp_`/`AIza`/`sk-` 차단
+  15. 같은 분 종류 혼합 `STATUS_CHECK → PAUSE_ALL → STATUS_CHECK`에서 두 번째 `STATUS_CHECK`가 `-2`
+- 수치는 커밋 직전 `work/cmd-center-mobile-final-1222/` 증거 로그에 기록한다.
+
+## 2차 P3 보강 대응표 (PKL3-RP-079 · PKL2-RP-054, 2026-12-22)
+
+| 지적 항목 | 내용 | 반영 위치 |
+| --- | --- | --- |
+| PKL3 T-36 / PKL2 P3-05 | 공백 제거 compact 스캔에서 `disk-`/`task-`/`mask-` 정상 단어 오차단 | `buildCompactScan` 원문 위치 맵 + `isCompactTokenBoundary`로 `sk-` 왼쪽 토큰 경계 확인(원문 `(?<![A-Za-z0-9_\-])`와 동일), `sk- <토큰>` 공백 분할 키는 계속 차단 |
+| PKL3 T-34 / PKL2 P3-06 | 보이지 않는 문자 정규화가 6종 한정(`U+200E/202A/2061/2066/180E/034F/3164/2800` 우회) | `INVISIBLE_CHAR_RE`를 `[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\u2800\uFEFF]`로 확대 |
+| PKL3 C-13c / PKL2 P3-04 | 같은 분 `A→B→A` 혼합 시 단일 슬롯 카운터 리셋으로 ID 중복 | `commandSequence`를 `Object.create(null)` 기반 `stamp|type` 카운터 맵으로 변경 |
 
 ## P3 보강 대응표 (2026-12-22)
 

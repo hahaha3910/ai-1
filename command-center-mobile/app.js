@@ -103,10 +103,15 @@
     /^user-msg-[0-9]{8}-[0-9]{4}-(?:status_check|pause_all|approve_merge|assign_task|custom)(?:-[0-9]+)?$/
   ];
 
-  var INVISIBLE_CHAR_RE = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
+  // Invisible format / bidi / filler characters stripped before scanning (PKL3 T-34, PKL2 P3-06):
+  // soft hyphen, CGJ, ALM, Mongolian vowel separator, zero-width + LRM/RLM (200B-200F),
+  // bidi embedding/override/isolate + invisible operators (202A-202E, 2060-2069),
+  // BOM/ZWNBSP, Hangul filler, Braille blank.
+  var INVISIBLE_CHAR_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\u2800\uFEFF]/g;
   var FULLWIDTH_CHAR_RE = /[\uFF01-\uFF5E]/g;
   var CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/g;
-  var commandSequence = { key: '', count: 0 };
+  // Per-(stamp|type) counters so same-minute A -> B -> A still gets -2 for the second A (C-13c).
+  var commandSequence = Object.create(null);
 
   var COMMAND_TYPES = {
     STATUS_CHECK: { label: 'STATUS_CHECK — 현황 확인', detailOptional: true, detailLabel: '추가 확인 사항 (선택)', needsAssignee: false, needsMergeRef: false },
@@ -217,7 +222,37 @@
     return false;
   }
 
-  function collectSensitiveMatches(findings, seen, text, compact) {
+  // Whitespace-stripped scan text plus a compact-index -> original-index map.
+  // origins is null when the text has no whitespace (the compact pass is then not needed).
+  function buildCompactScan(text) {
+    if (!/\s/.test(text)) return { text: text, origins: null, source: text };
+    var chars = [];
+    var origins = [];
+    var wsRe = /\s+/g;
+    var last = 0;
+    var m;
+    while ((m = wsRe.exec(text)) !== null) {
+      if (m[0].length === 0) { wsRe.lastIndex += 1; continue; }
+      for (var i = last; i < m.index; i++) { chars.push(text.charAt(i)); origins.push(i); }
+      last = m.index + m[0].length;
+    }
+    for (var j = last; j < text.length; j++) { chars.push(text.charAt(j)); origins.push(j); }
+    return { text: chars.join(''), origins: origins, source: text };
+  }
+
+  // The compact pass drops spaces, so a normal word ending in "sk-" ("disk- usage ...",
+  // "task- 20261222...", "mask- ...") collapses into an sk- API key look-alike. The raw
+  // source already has (?<![A-Za-z0-9_\-]) in front of sk-; enforce the same left token
+  // boundary in original-text coordinates for compact-only sk- matches (PKL3 T-36 / PKL2 P3-05).
+  function isCompactTokenBoundary(p, m, compactMap) {
+    if (!compactMap || !compactMap.origins) return true;
+    if (p.kind !== 'api-key' || m[0].slice(0, 3) !== 'sk-') return true;
+    var origin = compactMap.origins[m.index];
+    if (origin === undefined || origin <= 0) return true;
+    return !/[A-Za-z0-9_\-]/.test(compactMap.source.charAt(origin - 1));
+  }
+
+  function collectSensitiveMatches(findings, seen, text, compact, compactMap) {
     for (var i = 0; i < SENSITIVE_PATTERNS.length; i++) {
       var p = SENSITIVE_PATTERNS[i];
       var source = compact ? p.compactSource : p.source;
@@ -227,6 +262,7 @@
       var m;
       while ((m = re.exec(text)) !== null) {
         if (m[0] === '') { re.lastIndex += 1; continue; }
+        if (compact && !isCompactTokenBoundary(p, m, compactMap)) continue;
         if (p.allowIdentifier && isAllowedIdentifier(m[0])) continue;
         var preview = maskPreview(m[0]);
         var key = p.kind + '|' + preview;
@@ -244,18 +280,18 @@
     var findings = [];
     var seen = Object.create(null);
     var src = String(text === undefined || text === null ? '' : text);
-    collectSensitiveMatches(findings, seen, src, false);
+    collectSensitiveMatches(findings, seen, src, false, null);
     if (findings.length >= 20) return findings;
-    // Second pass on zero-width-stripped / full-width-folded text (ZWSP split, 전각 digits).
+    // Second pass on invisible-char-stripped / full-width-folded text (ZWSP split, 전각 digits).
     var normalized = normalizeForScan(src);
     if (normalized !== src) {
-      collectSensitiveMatches(findings, seen, normalized, false);
+      collectSensitiveMatches(findings, seen, normalized, false, null);
       if (findings.length >= 20) return findings;
     }
     // Third pass on whitespace-stripped text, strong secret prefixes only (token split by space).
-    var compact = normalized.replace(/\s+/g, '');
-    if (compact !== normalized) {
-      collectSensitiveMatches(findings, seen, compact, true);
+    var compactScan = buildCompactScan(normalized);
+    if (compactScan.text !== normalized) {
+      collectSensitiveMatches(findings, seen, compactScan.text, true, compactScan);
     }
     return findings;
   }
@@ -270,11 +306,11 @@
         return '[차단:' + p.kind + ']';
       });
     }
-    var compact = out.replace(/\s+/g, '');
-    if (compact !== out) {
+    var compactScan = buildCompactScan(out);
+    if (compactScan.text !== out) {
       var compactFindings = [];
       var compactSeen = Object.create(null);
-      collectSensitiveMatches(compactFindings, compactSeen, compact, true);
+      collectSensitiveMatches(compactFindings, compactSeen, compactScan.text, true, compactScan);
       if (compactFindings.length > 0) return '[차단:' + compactFindings[0].kind + ']';
     }
     return out;
@@ -488,10 +524,12 @@
   }
 
   function nextCommandSuffix(stamp, type) {
+    // Counter per (stamp|type): mixing types in the same minute (A -> B -> A) no longer
+    // resets A's counter, so the second A still gets -2 instead of duplicating the first id.
     var key = stamp + '|' + type;
-    if (commandSequence.key === key) commandSequence.count += 1;
-    else { commandSequence.key = key; commandSequence.count = 1; }
-    return commandSequence.count > 1 ? '-' + commandSequence.count : '';
+    var count = hasOwn(commandSequence, key) ? commandSequence[key] + 1 : 1;
+    commandSequence[key] = count;
+    return count > 1 ? '-' + count : '';
   }
 
   function kstParts(date) {
