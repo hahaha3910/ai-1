@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <title>연구소 관제실 — 모바일 오프라인 PoC</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+
+  <header class="app-header">
+    <div class="shell">
+      <div class="header-top">
+        <h1>연구소 관제실 <span class="badge tone-neutral">모바일 오프라인 PoC</span></h1>
+        <p class="subtitle">로컬 스냅샷 읽기 위주 · 5분 자동 갱신 · 외부 요청 0 · 합성 샘플 전용</p>
+      </div>
+      <div class="freshness">
+        <span>마지막 갱신: <strong id="lastRefresh">없음</strong></span>
+        <span>다음 갱신까지 <strong id="nextRefresh" aria-hidden="true">대기</strong><span class="sr-only">5분마다 자동 갱신</span></span>
+        <button type="button" id="manualRefreshBtn" class="btn btn-small">지금 갱신</button>
+      </div>
+      <div id="syntheticBanner" class="banner banner-warn" hidden>합성 샘플 데이터입니다 — 실제 시트 값이나 개인정보가 아닙니다.</div>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+
+    <section id="snapshotSection" aria-labelledby="snapshotHeading">
+      <h2 id="snapshotHeading">로컬 스냅샷 불러오기</h2>
+      <p class="hint" id="snapshotHint">시트에서 따로 내려받아 정리한 JSON 스냅샷을 붙여넣거나 파일을 선택하세요. 이 화면은 어떤 데이터도 외부로 보내지 않습니다.</p>
+      <div class="field">
+        <label for="snapshotInput">스냅샷 JSON</label>
+        <textarea id="snapshotInput" name="snapshotInput" rows="5" spellcheck="false" autocomplete="off" aria-describedby="snapshotSecurity" placeholder="여기에 스냅샷 JSON을 붙여넣으세요"></textarea>
+      </div>
+      <div class="field">
+        <label for="snapshotFile">스냅샷 파일 선택 (JSON)</label>
+        <input type="file" id="snapshotFile" name="snapshotFile" accept=".json,application/json">
+      </div>
+      <p id="snapshotSecurity" class="hint">안전 가드: 민감정보 의심 패턴(키·토큰·이메일·전화번호 등)이 감지되면 불러오기를 차단하고 값을 가립니다. HTML은 텍스트로만 표시합니다.</p>
+      <div class="button-row">
+        <button type="button" id="snapshotLoadBtn" class="btn btn-primary">붙여넣은 JSON 불러오기</button>
+        <button type="button" id="snapshotClearBtn" class="btn">입력창 비우기</button>
+      </div>
+      <p id="loadStatus" class="status-line" role="status" aria-live="polite"></p>
+      <p id="snapshotMeta" class="hint"></p>
+      <div id="blockedBanner" class="banner banner-danger" role="alert" hidden></div>
+    </section>
+
+    <section id="gateSection" aria-labelledby="gateHeading">
+      <h2 id="gateHeading">안전 게이트</h2>
+      <div id="gatePills" class="pill-row"></div>
+      <p id="gateNote" class="hint"></p>
+    </section>
+
+    <section id="trackSection" aria-labelledby="trackHeading">
+      <h2 id="trackHeading">4대 트랙 현황</h2>
+      <p class="hint">추정 진행률은 표시하지 않습니다. 스냅샷에 적힌 상태·커밋·게이트만 보여 줍니다.</p>
+      <div id="trackList" class="card-list"></div>
+    </section>
+
+    <section id="agentSection" aria-labelledby="agentHeading">
+      <h2 id="agentHeading">AI 현황 — 마지막 실제 활동과 막힘</h2>
+      <div id="agentSummary" class="summary-grid"></div>
+      <ul id="agentList" class="card-list"></ul>
+    </section>
+
+    <section id="taskSection" aria-labelledby="taskHeading">
+      <h2 id="taskHeading">업무 — 3일 이상 오래된 업무 강조</h2>
+      <p id="staleSummary" class="hint"></p>
+      <ul id="taskList" class="card-list"></ul>
+    </section>
+
+    <section id="messageSection" aria-labelledby="messageHeading">
+      <h2 id="messageHeading">최근 메시지</h2>
+      <ul id="messageList" class="card-list"></ul>
+    </section>
+
+    <section id="commandSection" aria-labelledby="commandHeading">
+      <h2 id="commandHeading">명령 1줄 생성기 — 복사만, 자동 전송 없음</h2>
+      <p class="hint">시트 MESSAGES에 append할 1줄(9열)을 만듭니다. 1단계 미리보기 → 2단계 확정 뒤 복사 버튼으로 복사만 합니다. 실제 시트에는 쓰지 않습니다.</p>
+      <form id="commandForm" novalidate>
+        <div class="field">
+          <label for="commandType">명령 종류</label>
+          <select id="commandType" name="commandType"></select>
+        </div>
+        <div class="field">
+          <label for="commandTarget">대상 (target_id)</label>
+          <select id="commandTarget" name="commandTarget"></select>
+        </div>
+        <div class="field" id="fieldAssignee" hidden>
+          <label for="commandAssignee">담당 AI</label>
+          <input type="text" id="commandAssignee" name="commandAssignee" maxlength="60" autocomplete="off" placeholder="예: syn-agent-01">
+        </div>
+        <div class="field" id="fieldMergeRef" hidden>
+          <label for="mergeRef">브랜치@커밋</label>
+          <input type="text" id="mergeRef" name="mergeRef" maxlength="120" autocomplete="off" placeholder="예: feat/example@b2cbefc">
+        </div>
+        <div class="field">
+          <label for="commandDetail" id="commandDetailLabel">내용</label>
+          <textarea id="commandDetail" name="commandDetail" rows="3" maxlength="400"></textarea>
+        </div>
+        <div class="button-row">
+          <button type="submit" id="commandPreviewBtn" class="btn btn-primary">1단계: 미리보기</button>
+          <button type="button" id="commandConfirmBtn" class="btn" disabled>2단계: 확정 (복사용 생성)</button>
+          <button type="button" id="commandResetBtn" class="btn">초기화</button>
+        </div>
+      </form>
+      <p id="commandError" class="status-line status-error" role="alert" hidden></p>
+      <div id="commandPreview" class="panel" tabindex="-1" hidden>
+        <h3>미리보기 — 아직 복사본 아님</h3>
+        <dl id="commandPreviewMeta" class="meta-list"></dl>
+        <p id="commandPreviewText" class="pre-line"></p>
+        <p class="hint">내용을 확인한 뒤 “2단계: 확정 (복사용 생성)”을 누르세요.</p>
+      </div>
+      <div id="commandOutput" class="panel" tabindex="-1" hidden>
+        <h3>복사용 1줄 — 시트 자동 전송 없음</h3>
+        <h4>JSON 1줄 (MESSAGES 9열 키)</h4>
+        <pre id="commandJsonOutput" class="code-block"></pre>
+        <button type="button" id="copyJsonBtn" class="btn btn-small">JSON 1줄 복사</button>
+        <h4>탭 구분 텍스트 1줄 (수동 붙여넣기용)</h4>
+        <pre id="commandTsvOutput" class="code-block"></pre>
+        <button type="button" id="copyTsvBtn" class="btn btn-small">텍스트 1줄 복사</button>
+        <p id="copyStatus" class="status-line" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="shell">
+    <p>안전 가드: STOP=TRUE · origin/main 무변경 · 0원 · 외부 요청 0 (CSP connect-src 'none')</p>
+    <p>오프라인 PoC · 합성 샘플만 포함 · 실제 시트 쓰기·배포·결제 없음</p>
+  </footer>
+
+  <div id="refreshAnnounce" class="sr-only" role="status" aria-live="polite"></div>
+</body>
+</html>

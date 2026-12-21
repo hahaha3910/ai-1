@@ -1,0 +1,119 @@
+# 휴대폰용 연구소 관제실 PoC (오프라인, 읽기 위주)
+
+- 날짜: 2026-12-22
+- 브랜치: `feat/command-center-mobile-1222` (기준 `origin/main@0bddb7a`, 무변경)
+- 기준 제안: `claude-1`의 `CLAUDE1-MSG-1221-01` (시트 `MESSAGES` 638행) 중 ① 관제실 페이지
+- 구현 폴더: `command-center-mobile/` · 테스트: `tests/test_command_center_mobile.py`
+
+## 목표와 제약
+
+휴대폰(360~430px)에서 공동 AI 연구소 현황을 읽기 위주로 보고, 사용자 명령 1줄을 복사용으로만
+만드는 순수 정적 HTML/CSS/JS PoC. 서버·Apps Script·외부 API·CDN·외부 네트워크 요청이 없다.
+
+- 추가 비용 0원, 유료/외부 API 0, 외부 네트워크 요청 0
+- `STOP=TRUE` 유지, `origin/main@0bddb7a` 무변경, 실제 시트 쓰기·배포·실PC 실행 없음
+- 실제 개인정보·토큰·시크릿 0: 모든 샘플 값은 합성(`syn-*`, `synthetic: true`)
+- 기존 파일 수정 없이 새 폴더·전용 테스트·전용 문서만 추가 (`bridge/`, `lab/quality04/`,
+  `feat/studio-ui-polish-1222` 작업과 분리)
+
+## 화면 구성
+
+| 영역 | 내용 |
+| --- | --- |
+| 헤더 | 마지막 갱신 시각, 다음 갱신 카운트다운, `지금 갱신`, 합성 샘플 경고 배너 |
+| 로컬 스냅샷 | JSON 텍스트 붙여넣기 또는 파일 선택(FileReader). 성공·차단·오류 상태 표시 |
+| 안전 게이트 | `STOP=TRUE`, `origin/main 무변경 <커밋>`, `0원`, `합성 샘플` 배지 |
+| 4대 트랙 | `QUALITY-04@b2cbefc`, `bridge@b45434f`, `Studio 통합본@b9612f0`, `D-PREP@0bddb7a`의 상태·브랜치·커밋·게이트·담당·갱신 |
+| AI 현황 | 대기/진행/막힘 수 요약, AI별 상태·역할·마지막 실제 활동(에이전트 기록·메시지 중 최신) |
+| 업무 | 3일(72시간)+ 오래된 업무를 `is-stale` 강조 카드 + `3일+ · N일 경과` 배지로 우선 표시 |
+| 최근 메시지 | 최신 8건 (보낸이·시각·제목·본문) |
+| 명령 1줄 생성기 | 종류·대상·필수 필드 입력 → 1단계 미리보기 → 2단계 확정 → JSON/TSV 복사 |
+
+- 추정 진행률·임의 점수는 표시하지 않는다. 스냅샷에 적힌 값만 쓴다.
+- 상대 시각은 스냅샷의 `generated_at`을 기준으로 계산해 매 갱신에서 같은 값이 나오게 한다.
+- 날짜 표시는 기기 시간대와 무관하게 KST(`UTC+9`)로 계산한다.
+
+## 5분 자동 갱신
+
+- `REFRESH_INTERVAL_MS = 5 * 60 * 1000`(300,000ms)마다 메모리에 있는 로컬 스냅샷 텍스트를
+  다시 `parseSnapshotText`로 파싱해 다시 그린다. 새 네트워크 요청은 없다.
+- `setInterval` 타이머는 스냅샷을 불러오거나 갱신할 때마다 다시 정렬해 카운트다운과 맞춘다.
+- `visibilitychange`로 탭이 다시 보일 때 예정 시각이 지났으면 즉시 따라잡는다.
+- 갱신 결과는 `#refreshAnnounce`(`role="status"`, `aria-live="polite"`)로 알린다.
+
+## 안전 가드
+
+1. **CSP**: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;
+   font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`.
+   인라인 스크립트·스타일·이벤트 핸들러 없음(`defer` 외부 스크립트 1개, 외부 CSS 1개).
+2. **XSS**: 모든 동적 값은 `document.createElement` + `textContent`로만 넣는다. HTML 문자열을
+   해석하는 API(`innerHTML` 등)와 `eval`류 코드는 쓰지 않는다. HTML/스크립트 페이로드가
+   스냅샷 필드에 있어도 글자로만 보인다.
+3. **프로토타입 오염**: `JSON.parse` 결과를 그대로 쓰지 않고 `sanitizeSnapshot`이 허용 필드만
+   골라 `Object.create(null)` 객체에 옮긴다. own-property만 `hasOwnProperty.call`로 읽고,
+   에이전트 인덱스(`byId`, `byName`)도 null-프로토타입 맵이다. `__proto__`·`constructor` 키와
+   해당 id의 에이전트가 있어도 `Object.prototype`이 변하지 않고 목록이 깨지지 않는다.
+4. **민감정보 차단·마스킹**: `scanSensitiveText`가 원문에서 API 키(`AIza`…), GitHub 토큰
+   (`ghp_`… 등), 개인키 블록, Bearer 토큰, Slack 토큰, 이메일, 한국 휴대폰 번호, 32자+ 긴
+   무작위 토큰을 찾는다. 감지 시 `JSON.parse` 전에 불러오기를 차단하고 입력창·파일 입력을
+   비우고, `role="alert"` 배너에 가린 미리보기(`앞 4자••••••`)만 보여 준다. 렌더링 단계에서도
+   `cleanText`가 모든 문자열 필드를 `redactSensitive`로 한 번 더 치환한다.
+5. **입력 상한**: 스냅샷 500,000자/1.5MB, 트랙 20·AI 30·업무 200·메시지 200개, 필드별 길이 상한.
+6. **스키마 검증**: `schema == "command-center-mobile.snapshot.v1"`인 JSON 객체만 받는다.
+   JSON 문법 오류 메시지는 원문 일부를 노출하지 않는 일반 문구만 쓴다.
+
+## 명령 1줄 형식 (복사 전용)
+
+`MESSAGES` 시트 9열 순서와 같은 키를 가진 JSON 1줄과 탭 구분 텍스트 1줄을 만든다.
+
+| 순서 | 열 | 생성 값 |
+| --- | --- | --- |
+| 1 | `msg_id` | `USER-MSG-<YYYYMMDD-HHmm>-<TYPE>` |
+| 2 | `created_at` | `<YYYY-MM-DD HH:MM> KST` |
+| 3 | `sender_id` | `user` |
+| 4 | `target_id` | `ALL` 또는 선택한 AI id |
+| 5 | `research_id` | `COMMAND_CENTER` |
+| 6 | `msg_type` | `USER` |
+| 7 | `content` | `[사용자 명령] <TYPE> ...` (한 줄, 600자 상한) |
+| 8 | `round_count` | `0` |
+| 9 | `dedup_key` | `user-msg-<YYYYMMDD-HHmm>-<type>` |
+
+- 종류: `STATUS_CHECK`, `PAUSE_ALL`, `APPROVE_MERGE`, `ASSIGN_TASK`, `CUSTOM`
+- `APPROVE_MERGE`는 `브랜치@커밋` 형식이 필수, `ASSIGN_TASK`는 담당 AI·과제 내용이 필수,
+  `CUSTOM`은 내용이 필수.
+- 1단계 미리보기 → 2단계 확정(복사용 생성) → 복사 버튼. 입력이 바뀌면 확정이 자동 무효화된다.
+- 복사는 `navigator.clipboard` 우선, 막히면 임시 텍스트 영역 선택 방식으로 대체한다.
+- 실제 시트 append·전송·자동화는 구현하지 않는다. 화면에도 `자동 전송 없음`을 명시한다.
+
+## 접근성
+
+- 본문 건너뛰기 링크, `header`/`main`/`footer` 랜드마크, 섹션별 제목 연결
+- 모든 버튼·입력에 보이는 이름과 `label for`, 44px 터치 타깃, `:focus-visible` 3px 링
+- 상태는 색 뿐 아니라 배지 글자로도 구분, 에이전트 카드 `aria-label`
+- 라이브 리전: 불러오기 상태(`role="status"`), 복사 상태(`role="status"`),
+  자동 갱신 완료(`role="status"`), 차단 경고(`role="alert"`), 명령 오류(`role="alert"`)
+- 다크·라이트 팔레트 모두 본문 텍스트 4.5:1 이상, 포커스 링 3:1 이상
+  (`test_contrast_ratios_dark_and_light`가 CSS 변수로 계산 검증)
+
+## 검증
+
+- 정적 검사(표준 라이브러리, 항상 실행): 파일·CSP·인라인 금지·외부 URL/네트워크 호출 0·
+  HTML 문자열 싱크 0·안전 가드·5분 상수·게이트 문구·명령 9열 순서·합성 샘플 무비밀·
+  4대 트랙·커밋·3일+ 업무 2건·다크/라이트 대비·README 범위.
+- 브라우저 동적 검사(Playwright, 설치·실행 가능한 환경에서만; 아니면 `BLOCKED` skip):
+  1. 빈 상태 접근성(라벨·버튼 이름·라이브 리전·file 요청만)
+  2. 샘플 렌더(트랙 4·게이트·AI 요약 2/2/1·오래된 업무 2·메시지 5·파일 입력·오류 JSON 유지)
+  3. XSS 페이로드가 텍스트로만 표시되고 실행되지 않음
+  4. `__proto__`/`constructor` 오염 시도 무시, `Object.prototype` 무변경
+  5. 민감 토큰(합성 키·이메일·전화번호·개인키) 차단·마스킹, 원문 미노출, 기존 화면 유지
+  6. 명령 2단계 생성(5종)·9열·TSV·입력 변경 시 무효화·복사 버튼·가로 넘침 없음
+  7. 5분 가짜 시계(`page.clock`)로 300,000ms 경과 시 `refreshCount` 증가와 `rawText` 재파싱
+  8. 360/430px × 다크/라이트에서 가로 넘침 없음·콘솔 오류 0·배경색 차이 확인
+- 수치는 커밋 직전 `work/command-center-mobile-1222/` 증거 로그에 기록한다.
+
+## 한계
+
+- PoC이며 실제 시트·Apps Script·브리지와 연결되어 있지 않다. 시트 → 스냅샷 JSON 변환기는
+  이 폴더 범위 밖이다.
+- 인증·다중 사용자·서버 저장 기능은 없다. 기기 안에서 로컬 파일만 읽는다.
+- 샘플 값은 모두 합성이며 실제 연구소 상태가 아니다.
