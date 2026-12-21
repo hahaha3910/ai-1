@@ -1,0 +1,178 @@
+{
+  "schema": "command-center-mobile.snapshot.v1",
+  "synthetic": true,
+  "generated_at": "2026-12-22T00:54:00+09:00",
+  "gates": {
+    "stop": true,
+    "main_unchanged": true,
+    "origin_main": "0bddb7a",
+    "cost_krw": 0,
+    "note": "합성 샘플 · STOP=TRUE · origin/main 무변경 · 0원 · 외부 요청 0"
+  },
+  "tracks": [
+    {
+      "id": "syn-track-quality04",
+      "name": "QUALITY-04",
+      "branch": "feat/quality-04-pref-1221",
+      "commit": "b2cbefc",
+      "status": "독립 검증 PASS (격리·합성 범위)",
+      "status_tone": "ok",
+      "gate": "STOP=TRUE 유지",
+      "owner": "syn-agent-01",
+      "updated_at": "2026-12-22T00:53:00+09:00",
+      "note": "합성 샘플 상태입니다. 실제 시트 값이 아닙니다."
+    },
+    {
+      "id": "syn-track-bridge",
+      "name": "bridge",
+      "branch": "feat/bridge-p2-hardening-1221",
+      "commit": "b45434f",
+      "status": "F-07 보강 푸시 · 재검증 대기",
+      "status_tone": "warn",
+      "gate": "STOP=TRUE 유지 · Apps Script 배포 0",
+      "owner": "syn-agent-01",
+      "updated_at": "2026-12-22T00:50:00+09:00",
+      "note": "합성 샘플 상태입니다. 실제 시트 값이 아닙니다."
+    },
+    {
+      "id": "syn-track-studio",
+      "name": "Studio 통합본",
+      "branch": "feat/studio-mvp-int-1221",
+      "commit": "b9612f0",
+      "status": "교차검증 완료 (P0~P2 0)",
+      "status_tone": "ok",
+      "gate": "STOP=TRUE 유지 · 배포 0",
+      "owner": "syn-agent-02",
+      "updated_at": "2026-12-21T22:36:00+09:00",
+      "note": "합성 샘플 상태입니다. 실제 시트 값이 아닙니다."
+    },
+    {
+      "id": "syn-track-dprep",
+      "name": "D-PREP",
+      "branch": "main",
+      "commit": "0bddb7a",
+      "status": "D 사전 검토 3팀 완료 · 실제 PC 시험 승인 대기",
+      "status_tone": "danger",
+      "gate": "STOP=TRUE 유지 · 실PC 실행 0",
+      "owner": "syn-agent-03",
+      "updated_at": "2026-12-21T16:30:00+09:00",
+      "note": "합성 샘플 상태입니다. 실제 시트 값이 아닙니다."
+    }
+  ],
+  "agents": [
+    {
+      "id": "syn-agent-01",
+      "name": "합성 AI A",
+      "role": "주 연구 실행 · 코드 개발",
+      "state": "working",
+      "last_active_at": "2026-12-22T00:50:00+09:00",
+      "note": "합성 샘플"
+    },
+    {
+      "id": "syn-agent-02",
+      "name": "합성 AI B",
+      "role": "독립 교차검증",
+      "state": "waiting",
+      "last_active_at": "2026-12-21T23:59:00+09:00",
+      "note": "합성 샘플"
+    },
+    {
+      "id": "syn-agent-03",
+      "name": "합성 AI C",
+      "role": "보안 교차검증",
+      "state": "working",
+      "last_active_at": "2026-12-22T00:39:00+09:00",
+      "note": "합성 샘플"
+    },
+    {
+      "id": "syn-agent-04",
+      "name": "합성 AI D",
+      "role": "UI · 접근성",
+      "state": "blocked",
+      "last_active_at": "2026-12-20T21:00:00+09:00",
+      "note": "승인 대기로 막힘 (합성)"
+    },
+    {
+      "id": "syn-agent-05",
+      "name": "합성 AI E",
+      "role": "문서 · 기준",
+      "state": "waiting",
+      "last_active_at": "2026-12-18T09:00:00+09:00",
+      "note": "3일 이상 활동 없음 (합성)"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "syn-task-001",
+      "title": "합성 과제: 교차검증 대기",
+      "owner": "syn-agent-02",
+      "status": "OPEN",
+      "updated_at": "2026-12-18T09:00:00+09:00"
+    },
+    {
+      "id": "syn-task-002",
+      "title": "합성 과제: 실제 PC 시험 승인 대기",
+      "owner": "syn-agent-03",
+      "status": "BLOCKED",
+      "updated_at": "2026-12-18T18:00:00+09:00"
+    },
+    {
+      "id": "syn-task-003",
+      "title": "합성 과제: 모바일 관제실 PoC",
+      "owner": "syn-agent-01",
+      "status": "IN_PROGRESS",
+      "updated_at": "2026-12-22T00:54:00+09:00"
+    },
+    {
+      "id": "syn-task-004",
+      "title": "합성 과제: UI 접근성 점검",
+      "owner": "syn-agent-04",
+      "status": "IN_PROGRESS",
+      "updated_at": "2026-12-21T22:10:00+09:00"
+    },
+    {
+      "id": "syn-task-005",
+      "title": "합성 과제: 완료된 문서 정리",
+      "owner": "syn-agent-05",
+      "status": "DONE",
+      "updated_at": "2026-12-21T12:00:00+09:00"
+    }
+  ],
+  "messages": [
+    {
+      "id": "syn-msg-001",
+      "time": "2026-12-21T22:31:00+09:00",
+      "sender": "syn-agent-02",
+      "subject": "[샘플] Studio 통합본 교차검증",
+      "text": "[합성 샘플] 독립 검증 결과 P0~P2 0건으로 기록됨. 실제 데이터 아님."
+    },
+    {
+      "id": "syn-msg-002",
+      "time": "2026-12-21T23:45:00+09:00",
+      "sender": "syn-agent-01",
+      "subject": "[샘플] bridge 보강 보고",
+      "text": "[합성 샘플] F-07 보강 커밋 b45434f 푸시 완료로 표시. 실제 데이터 아님."
+    },
+    {
+      "id": "syn-msg-003",
+      "time": "2026-12-22T00:10:00+09:00",
+      "sender": "syn-agent-03",
+      "subject": "[샘플] 보안 교차검증 착수",
+      "text": "[합성 샘플] 독립 프로브 142항목 중 PASS 121로 기록. 실제 데이터 아님."
+    },
+    {
+      "id": "syn-msg-004",
+      "time": "2026-12-22T00:41:00+09:00",
+      "sender": "syn-agent-01",
+      "subject": "[샘플] QUALITY-04 마감",
+      "text": "[합성 샘플] 잔여 P3 3건 마감 커밋 b2cbefc로 표시. 실제 데이터 아님."
+    },
+    {
+      "id": "syn-msg-005",
+      "time": "2026-12-22T00:54:00+09:00",
+      "sender": "syn-agent-04",
+      "subject": "[샘플] 관제실 PoC 착수",
+      "text": "[합성 샘플] 휴대폰용 연구소 관제실 오프라인 PoC를 시작함. 실제 데이터 아님."
+    }
+  ]
+}
