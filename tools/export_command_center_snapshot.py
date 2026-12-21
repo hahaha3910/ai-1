@@ -53,6 +53,7 @@ STATUS_ORDER = ("OPEN", "IN_PROGRESS", "BLOCKED", "DONE")
 UNASSIGNED_TRACK = "UNASSIGNED"
 MIN_TOKEN_ENTROPY = 3.0
 _ASCII_DIGIT_RE = re.compile(r"[0-9]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 
 # JS 정규식의 `\b`는 ASCII 단어문자([A-Za-z0-9_]) 기준이다. Python의 `\b`는 유니코드
 # `\w`(한글 포함) 기준이라 '토큰sk-...'처럼 한글에 붙은 비밀이나 토큰에서 경계가 사라진다.
@@ -137,6 +138,11 @@ _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 # 단어문자 경계여야 한다. 예전 시작 경계 `(?<![A-Za-z0-9_\-])`는 비단어문자 뒤 `-`에서도
 # 시작해 토큰 앞 하이픈을 흡수(`' -'+34자`, `--`+34자)하거나 선행 하이픈을 32자 최소
 # 길이에 합산(`'-'+31자`)해 앱(app.js) `redactSensitive` 출력과 달랐다(PKL3-RP-082 N-09/R3-01).
+#
+# 이 정규식은 규칙 계약(테스트·문서의 경계 단언)으로 보존한다. 다만 `'1-'*50000`처럼
+# 알파벳이 없는 숫자·하이픈 런에서는 JS \b 시작 후보마다 문자 룩어헤드가 끝까지 재스캔해
+# O(n²)가 된다(PKL3-RP-084 E-02/E-03~E-05). 실행 경로 `_redact_long_tokens`는 같은 규칙을
+# 아래 `_LONG_TOKEN_RUN_RE` 런 단위 선형 스캔으로 계산해 O(n)을 보장한다(출력 100% 동일).
 _LONG_TOKEN_RE = re.compile(
     _JS_WORD_BOUNDARY
     + r"(?=[A-Za-z0-9_\-]{32,}" + _JS_WORD_BOUNDARY + r")"
@@ -145,6 +151,7 @@ _LONG_TOKEN_RE = re.compile(
     + r"[A-Za-z0-9_\-]{32,}"
     + _JS_WORD_BOUNDARY
 )
+_LONG_TOKEN_RUN_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
 
 # 직렬화된 최종 JSON에 대해 앱(app.js)의 scanSensitiveText와 같은 규칙으로 한 번 더 훑는다.
 # 앱이 불러오기를 차단하는 패턴이 스냅샷에 하나라도 남으면 안 되기 때문이다.
@@ -204,22 +211,43 @@ def shannon_entropy(text: str) -> float:
 
 
 def _redact_long_tokens(text: str) -> tuple[str, int]:
-    # long-token 규칙은 숫자([0-9])가 있는 런만 잡는다. 숫자가 없는 긴 필드에서
-    # 하이픈·단어문자 교대 런을 훑지 않도록 빠른 탈출을 둔다(결과는 동일).
-    if not _ASCII_DIGIT_RE.search(text):
+    # long-token 규칙은 숫자([0-9])와 ASCII 문자([A-Za-z])를 모두 가진 런만 잡는다.
+    # 둘 중 하나라도 없으면 매치가 불가능하므로 즉시 반환한다(결과는 동일).
+    if not _ASCII_DIGIT_RE.search(text) or not _ASCII_LETTER_RE.search(text):
         return text, 0
+
+    # 런 단위 선형 스캔(O(n)). `_LONG_TOKEN_RE`를 그대로 sub하면 `'1-'*50000` 같은
+    # 알파벳 없는 숫자·하이픈 런에서 JS \b 시작 후보마다 문자 룩어헤드가 끝까지 재스캔해
+    # O(n²)가 된다(PKL3-RP-084 E-02/E-03~E-05).
+    # 최대 런 R = [A-Za-z0-9_\-]{32,}에서 `_LONG_TOKEN_RE`가 만드는 매치는 최대 1개다:
+    # - JS \b 시작 경계는 R의 첫 단어문자(선행 '-' 제외)에서 성립하고,
+    # - 탐욕 `[A-Za-z0-9_\-]{32,}` + 후행 JS \b는 R의 마지막 단어문자 바로 뒤
+    #   (후행 '-' 제외)에서 끝난다.
+    # 따라서 스팬은 [첫 단어문자, 마지막 단어문자+1)이고, 길이 32 이상이며 R에 숫자와
+    # ASCII 문자가 모두 있을 때만 섀넌 엔트로피(>= 3.0)를 검사해 `[REDACTED]`로 바꾼다.
+    parts: list[str] = []
+    last = 0
     count = 0
-
-    def _repl(match: re.Match[str]) -> str:
-        nonlocal count
-        token = match.group(0)
+    for match in _LONG_TOKEN_RUN_RE.finditer(text):
+        run = match.group(0)
+        if not _ASCII_DIGIT_RE.search(run) or not _ASCII_LETTER_RE.search(run):
+            continue
+        left = len(run) - len(run.lstrip("-"))
+        right = len(run) - len(run.rstrip("-"))
+        start = match.start() + left
+        end = match.end() - right
+        if end - start < 32:
+            continue
+        token = text[start:end]
         if shannon_entropy(token) >= MIN_TOKEN_ENTROPY:
+            parts.append(text[last:start])
+            parts.append(REDACTED)
+            last = end
             count += 1
-            return REDACTED
-        return token
-
-    out = _LONG_TOKEN_RE.sub(_repl, text)
-    return out, count
+    if count == 0:
+        return text, 0
+    parts.append(text[last:])
+    return "".join(parts), count
 
 
 def redact_text(value: Any) -> tuple[str, int]:

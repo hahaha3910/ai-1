@@ -601,6 +601,52 @@ class RedactionTests(unittest.TestCase):
                 mismatches.append(text)
         self.assertEqual(mismatches, [])
 
+    def test_long_token_run_scanner_matches_reference_regex(self):
+        # PKL3-RP-084: 런 단위 선형 스캔(_redact_long_tokens)은 기준 정규식 _LONG_TOKEN_RE.sub와
+        # 출력·치환 횟수가 100% 같아야 한다(하이픈 경계·분리 세그먼트·엔트로피 경계 포함).
+        import random
+
+        def reference(text: str) -> tuple[str, int]:
+            count = 0
+
+            def _repl(match):
+                nonlocal count
+                token = match.group(0)
+                if exporter.shannon_entropy(token) >= exporter.MIN_TOKEN_ENTROPY:
+                    count += 1
+                    return exporter.REDACTED
+                return token
+
+            return exporter._LONG_TOKEN_RE.sub(_repl, text), count
+
+        hex32 = "0123456789abcdef0123456789abcdef"
+        tok34 = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW2x"
+        edge_cases = [
+            "1-" * 20,
+            "0" + "-" * 42,
+            "1" + "-" * 42,
+            "A" * 30 + "1234" + "-" * 42,
+            " -" + tok34,
+            "-" + tok34,
+            "--" + tok34,
+            "-" + tok34[:31],
+            " -" + tok34[:31],
+            "a-" + tok34[:31],
+            hex32 + "-",
+            "-" * 10 + "a1" * 16 + "-" * 10,
+            "1-" * 20 + " " + "1-" * 20 + "a",
+            ("1-" * 20 + " ") * 3,
+            "0" * 40,
+            "a" * 32,
+        ]
+        for text in edge_cases:
+            self.assertEqual(exporter._redact_long_tokens(text), reference(text), repr(text))
+        rng = random.Random(2026122212)
+        alphabet = "aB1-_ ."
+        for _ in range(600):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(28, 60)))
+            self.assertEqual(exporter._redact_long_tokens(text), reference(text), repr(text))
+
     def test_korean_adjacent_sk_key_and_bearer_are_redacted(self):
         secrets = _secret_values()
         bearer = "Bea" + "rer" + " " + "a1b2c3d4e5f6g7h8"
@@ -667,6 +713,36 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(redacted, "[REDACTED]")
         self.assertEqual(count, 1)
         self.assertEqual(_app_scan(redacted), [])
+
+    def test_long_token_numeric_hyphen_runs_are_linear_not_quadratic(self):
+        # PKL3-RP-084 E-02/E-03~E-05: 알파벳 없는 `'1-'*n` 런에서 문자 룩어헤드가 JS 워드 경계
+        # 시작 후보마다 끝까지 재스캔해 O(n²)(9fa45a7: 100k자 41~68초)가 되던 회귀.
+        # 런 단위 선형 스캔으로 O(n)이어야 하고 출력·횟수는 기존 규칙과 같아야 한다.
+        text = "1-" * 50000  # 100,000자
+        start = time.perf_counter()
+        redacted, count = exporter.redact_text(text)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.5, f"'1-'*50000: {elapsed:.3f}s")
+        self.assertEqual(redacted, "[REDACTED]-")
+        self.assertEqual(count, 1)
+
+        # 문자 없는 세그먼트가 50개로 이어져도 선형이어야 한다(100,050자).
+        separated = ("1-" * 1000 + " ") * 50
+        start = time.perf_counter()
+        redacted, count = exporter.redact_text(separated)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.5, f"separated: {elapsed:.3f}s")
+        self.assertEqual(redacted, "[REDACTED]- " * 50)
+        self.assertEqual(count, 50)
+
+        # 문자 룩어헤드가 세그먼트 끝에서 실패하던 혼합 입력(문자는 뒤쪽에만).
+        mixed = "1-" * 4000 + " " + "1-" * 4000 + "a"
+        start = time.perf_counter()
+        redacted, count = exporter.redact_text(mixed)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.5, f"mixed: {elapsed:.3f}s")
+        self.assertEqual(redacted, "[REDACTED]- [REDACTED]")
+        self.assertEqual(count, 2)
 
     def test_redacts_all_sensitive_kinds(self):
         secrets = _secret_values()
@@ -1344,6 +1420,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0)
         self.assertEqual(first.stdout, second.stdout)
 
+    def test_cli_long_token_numeric_hyphen_run_is_linear(self):
+        # PKL3-RP-084 E-05: CLI 종단(JSON 지시문 `'1-'*n`) 8k/16k자 <0.5s · O(n).
+        timings: dict[int, float] = {}
+        for total_chars in (8000, 16000):
+            with tempfile.TemporaryDirectory() as tmp:
+                tasks = Path(tmp) / "tasks.json"
+                rows = [{"id": "T-1", "status": "OPEN", "instruction": "1-" * (total_chars // 2)}]
+                tasks.write_text(json.dumps(rows), encoding="utf-8")
+                start = time.perf_counter()
+                result = _run_cli("--tasks", str(tasks), "--now", NOW)
+                elapsed = time.perf_counter() - start
+            self.assertEqual(result.returncode, 0, result.stderr)
+            snap = json.loads(result.stdout)
+            self.assertEqual(snap["tasks"][0]["title"], "[REDACTED]-")
+            self.assertEqual(snap["meta"]["redactedCount"], 1)
+            self.assertLess(elapsed, 0.5, f"{total_chars} chars: {elapsed:.3f}s")
+            timings[total_chars] = elapsed
+        # 프로세스 기동 오버헤드를 감안해도 16k는 8k의 2.3배+0.05초 미만이어야 한다(9fa45a7: 3.5배).
+        self.assertLess(timings[16000], timings[8000] * 2.3 + 0.05, timings)
+
     def test_gates_flags_reflected(self):
         result = _run_cli(
             "--sample",
@@ -1561,6 +1657,8 @@ class DocumentationTests(unittest.TestCase):
             "DONE - KST",
             "INPROGRESS (2/3)",
             "(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])",
+            "RP-084",
+            "런 단위",
         ):
             self.assertIn(keyword, text, keyword)
         self.assertNotRegex(text, r"https?://")
