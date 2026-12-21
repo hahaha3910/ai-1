@@ -31,6 +31,19 @@
 - **F-06 (P3)**: 실패 카운터 `get→put` 은 원자적이지 않다 — Apps Script `CacheService` 에는 원자 증분이 없어 동시 실패는 덜 셈해질 수 있다(이 잠금은 `LockService` 로 묶지 않았다: 인증 전 실패 경로에서 잠금을 잡으면 스크립트 전역 락아웃 위험이 있다).
 - 이 셋은 단일 Apps Script 프로젝트·CacheService 특성상의 한계이며, 이번 보강은 F-01(P2)·F-02·F-03 과 문서·클램프(P3-02·04·05·08)만 다룬다.
 
+### 0-3. v1.4.2-fix2 — PKL3-RP-074 F-07 / PKL2-RP-050 E-30(X-14) 보강
+
+- 작성: Pickle-1 · 2026-12-22 · 비용: 투자금 0원 · 유료/외부 API 0건 · 실제 배포/실행 0건 · `origin/main@0bddb7a` 무변경 · `TASK` 무수정
+- 근거: `MESSAGES` 655행 `PKL3-RP-074`(피클 3, P3 1건 F-07·관찰 X-14) · 654행 `PKL2-RP-050`(피클 2, 비차단 관찰 E-30)
+- 기준: `feat/bridge-p2-hardening-1221` @ `58304f4` → 이 보강 커밋(격리 브랜치, `main` 미병합)
+
+| # | 보강 전 | 보강 후 |
+| --- | --- | --- |
+| **F-07 (P3)** 원장 맵 순환 참조 | `saveWorkerPropMaps_` 가 `trimWorkerLedgerMap_(name, list[i].obj)` 를 `serializeWorkerState_` 의 `try` 밖에서 먼저 호출해, `DONE`·`HANDOFFS`·`CHECKPOINTS` 맵에 순환 참조가 있으면 `JSON.stringify` `TypeError` 가 그대로 새고 `STOP=FALSE`·로그 없음 | `trimWorkerLedgerMap_` 첫 직렬화를 `try/catch` 로 감싸고 `workerStateUnserializable_(propName, cause)` 로 `serializeWorkerState_` 와 동일하게 `LAB_WORKER_STOP=TRUE` 전환 + 로그 `WORKER_STATE_UNSERIALIZABLE prop=... reason=...` + `WORKER_STATE_UNSERIALIZABLE` 오류를 낸다. `saveWorkerPropMaps_` 는 모든 맵을 준비한 뒤에만 쓰므로 첫 맵이 정상이고 둘째 맵 이후가 순환 참조여도 아무 속성도 쓰지 않는 all-or-nothing + STOP 유지 |
+| **E-30 / X-14 (P3)** CHECKPOINTS 엔트리 수 트림 순서 | `trimWorkerLedgerMap_` 의 엔트리 수 상한(20) 루프가 `seq` 정렬 전 `Object.keys` 순서로 지워, 정수형 `task_id` 가 `Object.keys` 앞에 오면 새 `seq` 여도 먼저 지워질 수 있었다(`workerCheckpoint_` 인라인 트림도 동일) | `bySeq`(CHECKPOINTS)면 `seq` 오름차순으로 먼저 정렬한 뒤 엔트리 수 상한(20)과 바이트 예산(7,200B) 트림을 같은 순서로 수행한다. `workerCheckpoint_` 의 인라인 트림을 제거하고 `trimWorkerLedgerMap_(CHECKPOINTS_PROP, checkpoints)` 로 통일 |
+
+- 남기는 한계: `workerStateUnserializable_` 의 STOP 기록(`PropertiesService.setProperty`) 자체가 실패하면 STOP 이 FALSE 로 남을 수 있다(PKL3-RP-074 관찰 R-07, 기존 `serializeWorkerState_`·`workerStateCorrupt_` 와 같은 한계로 이번 범위 밖).
+
 ## 1. 수정한 항목 (전 → 후)
 
 | # | v1.4.1 (수정 전) | v1.4.2 (수정 후) |
@@ -93,4 +106,7 @@ AUTH_AUDIT {"outcome":"blocked","key_type":"worker_token","reason":"AUTH_RATE_LI
   - F-02: `checkpoint` 9,000자·한글 1,400자(4,200B, 문자 수는 4,096 미만) 모두 `FIELD_TOO_LONG`·STOP=FALSE·CHECKPOINTS 미생성·lease 유지; 4KB 체크포인트 2건 누적(합계 8KB 초과)은 정리로 정상 저장; handoff 9,000자·엔트리 전체 6,144B 초과는 시트·상태·lease 무변경 거부, 정상 handoff 성공.
   - F-03: `action` 이 `constructor`/`__proto__`/`toString`/`hasOwnProperty` → `UNKNOWN_ACTION`; TASK id 가 `constructor`/`__proto__`/`toString` 이고 LEASES 에 프로토타입 키가 있어도 INTERNAL_ERROR 없이 lease→checkpoint→완료 DONE·STOP=FALSE; handoff_id 프로토타입 키 → `WORKER_HANDOFF_NOT_FOUND`; TASK status `constructor` 전이 시도 → `INVALID_TRANSITION`; 본문 `__proto__` 에 action 숨김 → `MISSING_ACTION`.
   - P3-05: 실패 카운터 `first_at_ms` 가 미래(시계 역행)일 때 `retry_after_seconds == 600`(클램프), 창 종료 직전 1~600 이내, 실패 기록 Cache TTL == 600.
-- 전체 `python3 -m unittest discover -s tests` **676/676 OK**, `python3 -m pytest` **676 passed + 6 subtests**, `python3 -m unittest tests.test_security -v` **2/2 OK**. 원시 로그와 결과는 최종 보고·증거 경로(`work/bridge-p2-fix-1222/`) 참조.
+- v1.4.2-fix2 추가 검증(`tests/test_bridge_p2_hardening.py` 정적 11→14, 런타임 20→23, 합계 31→37):
+  - F-07: `DONE`·`HANDOFFS`·`CHECKPOINTS` 원장 맵에 각각 순환 참조 객체 저장 → `WORKER_STATE_UNSERIALIZABLE` + `LAB_WORKER_STOP=TRUE` + 기존 속성 보존(무기록) + 로그 `WORKER_STATE_UNSERIALIZABLE prop=...` 확인. 셋째 맵(`CHECKPOINTS`)만 순환 참조인 3맵 저장 → 앞선 `DONE`·`HANDOFFS` 도 쓰이지 않는 all-or-nothing + STOP 확인. 정상 원장 맵은 오탐 없이 저장.
+  - E-30/X-14: 정수형 키 1..25(seq 25..1, 키 `1` 이 가장 최신) 저장 → 20건 상한에서 최신 seq 키 `1` 유지·가장 오래된 seq 키 `25` 제거(`21`도 제거, `20`(seq 6) 유지). 기존 정수형 키 2..21(seq 1..20)에 새 체크포인트 task_id `1`(seq 21) 저장 → 새 체크포인트 `1` 유지·가장 오래된 seq 1 키 `2` 제거.
+- 전체 `python3 -m unittest discover -s tests` **682/682 OK**, `python3 -m pytest` **682 passed + 6 subtests**, `python3 -m unittest tests.test_security -v` **2/2 OK**. 원시 로그와 결과는 최종 보고·증거 경로(`work/bridge-p2-f07-1222/`) 참조.

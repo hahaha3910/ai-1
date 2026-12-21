@@ -240,6 +240,46 @@ class BridgeP2FixStaticTests(unittest.TestCase):
         self.assertIn("정적 6 + 런타임 15", self.changelog)
 
 
+class BridgeP2F07E30StaticTests(unittest.TestCase):
+    """PKL3-RP-074 F-07 + PKL2-RP-050 E-30(PKL3-RP-074 X-14) 보강 정적 검사 (항상 실행)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = CODE.read_text(encoding="utf-8")
+        cls.docs = (REPO_ROOT / "docs" / "BRIDGE_P2_HARDENING_1221.md").read_text(encoding="utf-8")
+        cls.changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    # ---- F-07: 원장 맵 순환 참조도 serializeWorkerState_ 와 같은 fail-closed ----
+    def test_ledger_trim_unserializable_is_fail_closed_like_serialize_state(self):
+        helper = _fn_body(self.code, "workerStateUnserializable_")
+        self.assertIn("CONFIG.PROPS.WORKER_STOP, 'TRUE'", helper)
+        self.assertIn("AppError('WORKER_STATE_UNSERIALIZABLE'", helper)
+        self.assertIn("WORKER_STATE_UNSERIALIZABLE prop=", helper)
+        ser = _fn_body(self.code, "serializeWorkerState_")
+        self.assertIn("workerStateUnserializable_(propName", ser)
+        trim = _fn_body(self.code, "trimWorkerLedgerMap_")
+        self.assertIn("workerStateUnserializable_(propName", trim)
+        # 원장 맵 직렬화도 try 안에서만 수행한다 (순환 참조 TypeError 가 try 밖으로 새지 않는다)
+        self.assertLess(trim.index("try {"), trim.index("JSON.stringify(obj)"))
+        self.assertLess(trim.index("catch (e)"), trim.index("workerStateUnserializable_(propName"))
+
+    # ---- E-30 / X-14: CHECKPOINTS 엔트리 수 상한 트림도 seq 오름차순 ----
+    def test_checkpoints_count_cap_is_trimmed_by_seq_order_before_object_keys(self):
+        trim = _fn_body(self.code, "trimWorkerLedgerMap_")
+        self.assertLess(trim.index("meta.bySeq"), trim.index("keys.length > meta.maxEntries"))
+        self.assertLess(trim.index(".sort("), trim.index("keys.length > meta.maxEntries"))
+        chk = _fn_body(self.code, "workerCheckpoint_")
+        self.assertIn("trimWorkerLedgerMap_(CONFIG.WORKER.CHECKPOINTS_PROP, checkpoints)", chk)
+        self.assertNotIn("Object.keys(checkpoints)", chk)
+
+    def test_docs_and_changelog_record_f07_e30(self):
+        for marker in ("F-07", "E-30", "X-14"):
+            self.assertIn(marker, self.docs, marker)
+        self.assertIn("## 0.7.12", self.changelog)
+        self.assertIn("F-07", self.changelog)
+        self.assertIn("E-30", self.changelog)
+
+
 # ---------------------------------------------------------------------------
 # Runtime tests (quickjs): execute the real bridge/Code.gs with gas mocks
 # ---------------------------------------------------------------------------
@@ -1074,6 +1114,120 @@ class BridgeP2RuntimeTests(unittest.TestCase):
         self.assertEqual(res["code"], "UNAUTHORIZED")
         st = self.state(ctx)
         self.assertEqual(st["cacheTtl"]["LAB_AUTH_FAIL_API"], 600)
+
+    # ---- F-07 (PKL3-RP-074 P3): 순환 참조 원장 맵 3종도 WORKER_STATE_UNSERIALIZABLE + STOP fail-closed ----
+    def _try_save_circular_checkpoint_map(self, ctx, prop: str) -> dict:
+        script = (
+            "(function () {"
+            "  try {"
+            "    var rec = { seq: 1, at: '2026-12-21 10:00', data: { progress: 1 } };"
+            "    rec.self = rec;"
+            "    var map = {}; map['T-001'] = rec;"
+            "    saveWorkerPropMaps_([{ name: " + json.dumps(prop) + ", obj: map }]);"
+            "    return JSON.stringify({ ok: true });"
+            "  } catch (e) {"
+            "    return JSON.stringify({ ok: false, code: e && e.code ? e.code : 'ERR', message: String((e && e.message) || e) });"
+            "  }"
+            "})()"
+        )
+        return json.loads(ctx.eval(script))
+
+    def test_circular_ledger_maps_fail_closed_with_unserializable_and_stop(self):
+        for prop in (DONE_PROP, HANDOFFS_PROP, CHECKPOINTS_PROP):
+            ctx = self.make_ctx(props=_base_props(**{prop: '{"old":1}'}))
+            res = self._try_save_circular_checkpoint_map(ctx, prop)
+            self.assertFalse(res["ok"], (prop, res))
+            self.assertEqual(res["code"], "WORKER_STATE_UNSERIALIZABLE", (prop, res))
+            st = self.state(ctx)
+            self.assertEqual(st["props"][STOP_PROP], "TRUE", prop)
+            self.assertEqual(st["props"][prop], '{"old":1}', prop)  # all-or-nothing: 기존 값 보존
+            self.assertIn("WORKER_STATE_UNSERIALIZABLE prop=" + prop, "\n".join(st["logs"]), prop)
+            self.assertNotIn(prop, st["propertySetLog"], prop)  # 원장 맵 속성은 쓰이지 않음(STOP만)
+
+        # 순환 참조가 없고 정상인 원장 맵은 그대로 저장된다 (오탐 없음)
+        ctx = self.make_ctx()
+        res = self.try_save_maps(ctx, [
+            {"name": CHECKPOINTS_PROP, "obj": {"T-001": {"seq": 1, "at": "2026-12-21 10:00", "data": {}}}},
+        ])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.state(ctx)["props"][STOP_PROP], "FALSE")
+
+    def test_circular_reference_in_later_map_is_all_or_nothing_with_stop(self):
+        ctx = self.make_ctx(props=_base_props(**{DONE_PROP: '{"old":1}', CHECKPOINTS_PROP: '{"old":2}'}))
+        script = (
+            "(function () {"
+            "  try {"
+            "    var normal = { 'T-002': { seq: 2, at: '2026-12-21 10:00', data: {} } };"
+            "    var rec = { seq: 3, at: '2026-12-21 10:00', data: {} }; rec.self = rec;"
+            "    var bad = {}; bad['T-003'] = rec;"
+            "    saveWorkerPropMaps_(["
+            "      { name: 'LAB_WORKER_DONE', obj: normal },"
+            "      { name: 'LAB_WORKER_HANDOFFS', obj: { 'h-1': { seq: 1 } } },"
+            "      { name: 'LAB_WORKER_CHECKPOINTS', obj: bad }"
+            "    ]);"
+            "    return JSON.stringify({ ok: true });"
+            "  } catch (e) {"
+            "    return JSON.stringify({ ok: false, code: e && e.code ? e.code : 'ERR', message: String((e && e.message) || e) });"
+            "  }"
+            "})()"
+        )
+        res = json.loads(ctx.eval(script))
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["code"], "WORKER_STATE_UNSERIALIZABLE", res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "TRUE")
+        # 앞선 정상 맵도 저장되지 않는다 (all-or-nothing)
+        self.assertEqual(st["props"][DONE_PROP], '{"old":1}')
+        self.assertEqual(st["props"][CHECKPOINTS_PROP], '{"old":2}')
+        self.assertNotIn(HANDOFFS_PROP, st["props"])
+        self.assertEqual([k for k in st["propertySetLog"] if k != STOP_PROP], [])
+        self.assertIn("WORKER_STATE_UNSERIALIZABLE prop=" + CHECKPOINTS_PROP, "\n".join(st["logs"]))
+
+    # ---- E-30 / X-14 (PKL2-RP-050 · PKL3-RP-074): 정수형 task_id CHECKPOINTS 20건 상한은 seq 순 제거 ----
+    def test_checkpoints_count_cap_evicts_oldest_seq_for_integer_task_ids(self):
+        # 저장 경로: 정수형 키 1..25 (Object.keys 는 1,2,...,25 순), seq 는 키 1 이 가장 새 것(25)
+        cps = {}
+        for i in range(1, 26):
+            cps[str(i)] = {"seq": 26 - i, "at": "2026-12-21 10:00", "data": {"p": 1}}
+        ctx = self.make_ctx()
+        res = self.try_save_maps(ctx, [{"name": CHECKPOINTS_PROP, "obj": cps}])
+        self.assertTrue(res["ok"], res)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        saved = json.loads(st["props"][CHECKPOINTS_PROP])
+        self.assertEqual(len(saved), 20)
+        self.assertIn("1", saved)       # seq 25 (가장 최근) — Object.keys 첫 키여도 남는다
+        self.assertEqual(saved["1"]["seq"], 25)
+        self.assertNotIn("25", saved)   # seq 1 (가장 오래됨)
+        self.assertNotIn("21", saved)   # seq 5
+        self.assertIn("20", saved)      # seq 6
+        self.assertEqual(saved["20"]["seq"], 6)
+
+        # 체크포인트 라우트 경로: 기존 정수형 키 2..21 (seq 1..20) 에 새 체크포인트 task_id "1" (seq 21)
+        existing = {str(i): {"seq": i - 1, "at": "2026-12-21 10:00", "worker_id": "win-pc-01",
+                             "fencing_token": 0, "data": {"p": 1}} for i in range(2, 22)}
+        ctx = self.make_ctx(
+            props=_base_props(**{CHECKPOINTS_PROP: json.dumps(existing), "LAB_WORKER_CKPT_SEQ": "20"}),
+            sheets=_many_task_sheets(["1"]),
+        )
+        leased = self.lease(ctx)
+        self.assertTrue(leased["ok"], leased)
+        task = leased["tasks"][0]
+        self.assertEqual(task["task_id"], "1")
+        ck = self.post(ctx, {
+            "action": "checkpoint", "worker_token": WORKER_TOKEN, "task_id": "1",
+            "lease_id": task["lease_id"], "fencing_token": str(task["fencing_token"]),
+            "checkpoint": {"progress": 1},
+        })
+        self.assertTrue(ck["ok"], ck)
+        st = self.state(ctx)
+        self.assertEqual(st["props"][STOP_PROP], "FALSE")
+        saved = json.loads(st["props"][CHECKPOINTS_PROP])
+        self.assertEqual(len(saved), 20)
+        self.assertIn("1", saved)              # 새 체크포인트(seq 21) — Object.keys 첫 키여도 살아남는다
+        self.assertEqual(saved["1"]["seq"], 21)
+        self.assertNotIn("2", saved)           # seq 1 (가장 오래됨)
+        self.assertIn("21", saved)             # seq 20 (두 번째로 최근)
 
 
 if __name__ == "__main__":

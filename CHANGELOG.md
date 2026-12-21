@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.12
+- 브리지 v1.4.2 **F-07·E-30(X-14) 보강**(`PKL3-RP-074` · `PKL2-RP-050`) — 격리 브랜치 `feat/bridge-p2-hardening-1221`(기반 `58304f4`), 0원·유료/외부 API 0건·실제 Apps Script 배포/실행 0건·`origin/main@0bddb7a` 무변경·`TASK` 무수정. 변경: `bridge/Code.gs`, `bridge/README.md`, `tests/test_bridge_p2_hardening.py`, `docs/BRIDGE_P2_HARDENING_1221.md`.
+  - **F-07 (P3) 원장 맵 순환 참조 fail-closed**: `saveWorkerPropMaps_` 가 `trimWorkerLedgerMap_` 을 `serializeWorkerState_` 보다 먼저 호출해 `DONE`·`HANDOFFS`·`CHECKPOINTS` 맵의 순환 참조가 `JSON.stringify` `TypeError` 로 새고 `STOP=FALSE`·로그 없음이 되던 문제. `trimWorkerLedgerMap_` 의 직렬화를 `try/catch` 로 감싸 `workerStateUnserializable_` 로 `serializeWorkerState_` 와 동일한 `WORKER_STATE_UNSERIALIZABLE` + `LAB_WORKER_STOP=TRUE` fail-closed(로그 `WORKER_STATE_UNSERIALIZABLE prop=... reason=...`)로 처리한다. 여러 맵 중 뒤쪽 맵이 순환 참조여도 아무 속성도 쓰지 않는 all-or-nothing + STOP 유지.
+  - **E-30 / X-14 (P3) CHECKPOINTS 엔트리 수 트림 seq 기준**: 엔트리 수 상한(20) 트림이 `seq` 정렬 전 `Object.keys` 순서로 지워 정수형 `task_id` 가 새 `seq` 여도 먼저 지워질 수 있던 문제. `bySeq` 맵(CHECKPOINTS)은 `seq` 오름차순 정렬을 먼저 한 뒤 엔트리 수 상한과 바이트 예산 트림을 같은 순서로 수행하고, `workerCheckpoint_` 인라인 트림도 `trimWorkerLedgerMap_` 로 통일했다.
+  - Tests: `tests/test_bridge_p2_hardening.py` **31→37건**(정적 11→14, 런타임 20→23; 신규 6 = 정적 3 + 런타임 3). `unittest discover` **682/682 OK**, `pytest` **682 passed + 6 subtests**, `tests.test_security` 2/2 OK.
+
 ## 0.7.11
 - 브리지 v1.4.2 **F-01(P2)·P3 보강**(`PKL3-RP-073` · `PKL2-RP-049`) — 격리 브랜치 `feat/bridge-p2-hardening-1221`(기반 `497c994`), 0원·유료/외부 API 0건·실제 Apps Script 배포/실행 0건·`origin/main@0bddb7a` 무변경·`TASK` 무수정. 변경: `bridge/Code.gs`(v1.4.2-fix), `bridge/README.md`, `tests/test_bridge_p2_hardening.py`, `docs/BRIDGE_P2_HARDENING_1221.md`.
   - **F-01 (P2) `DONE` 원장 8KB 조기 발동 해소**: 정상 완료 40건째쯤에 `MAX_DONE_ENTRIES`(60)보다 8KB 가드가 먼저 걸려 `WORKER_STATE_TOO_LARGE` + `LAB_WORKER_STOP=TRUE` 로 큐가 멈추던 문제. `trimWorkerLedgerMap_` 이 `saveWorkerPropMaps_` 의 직렬화 전에 `DONE`·`HANDOFFS`·`CHECKPOINTS` 맵을 엔트리 수 상한(60/20/20)과 UTF-8 바이트 예산 `MAX_STATE_PROP_TRIM_BYTES = 7200` 안으로 오래된 엔트리부터 정리한다(`WORKER_STATE_TRIMMED prop=... removed=... bytes=... budget=...`). `CHECKPOINTS` 는 `seq` 기준으로 오래된 것부터(갱신 시 삭제 후 재삽입으로 최신 유지). 마지막 1건은 지우지 않으므로 단일 엔트리가 한도를 넘거나 `LEASES`·`ATTEMPTS` 처럼 트림 불가한 맵은 기존처럼 `WORKER_STATE_TOO_LARGE` fail-closed. 완료 65건 연속 저장에서 `STOP=FALSE`·`DONE` ≤ 7,200B·최근 완료 `DUPLICATE` 유지 확인.

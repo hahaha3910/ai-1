@@ -59,6 +59,14 @@
  *      조회를 own property 로 제한해 "__proto__"/"constructor"/"toString" 키로 INTERNAL_ERROR 가 나지 않는다.
  *    - [P3] retry_after_seconds 1~600 클램프, WORKER_STATE_UNSERIALIZABLE 도 STOP 전환.
  *
+ *  ★ v1.4.2-fix2 변경 — PKL3-RP-074 F-07 / PKL2-RP-050 E-30(X-14) 보강
+ *    - [F-07] trimWorkerLedgerMap_ 의 JSON.stringify 를 try 안으로 넣고, 직렬화 불가(순환 참조 등)는
+ *      workerStateUnserializable_ 로 serializeWorkerState_ 와 똑같이 WORKER_STATE_UNSERIALIZABLE +
+ *      LAB_WORKER_STOP=TRUE fail-closed 처리한다(둘째 맵 이후 순환 참조도 all-or-nothing + STOP 유지).
+ *    - [E-30/X-14] CHECKPOINTS 엔트리 수 상한(20) 트림도 Object.keys 순서가 아니라 seq 오름차순으로
+ *      정렬한 뒤 오래된 것부터 지운다 — 정수형 task_id 가 새 seq여도 먼저 지워지지 않는다.
+ *      workerCheckpoint_ 의 인라인 트림도 같은 trimWorkerLedgerMap_ 을 거친다.
+ *
  *  ★ v1.4.1 변경 — P0 #2~#4 보강·STOP fail-closed (GPT-DEV-038 / MUSE1-RP-001)
  *    - [P0 #2] 일반 API 키의 워커 작업 투입 차단: TASK append 에서 task_type 이
  *      ALLOWED_TASKS(status_check/sandbox_test_file/safe_compute)이면 공용 LAB_API_KEY
@@ -2145,15 +2153,24 @@ function utf8ByteLength_(text) {
   return bytes;
 }
 
+// v1.4.2-fix2 (PKL3-RP-074 F-07): 직렬화 불가(순환 참조 등) 상태는 원장 맵 트림 단계에서 먼저 만나든
+// serializeWorkerState_ 에서 만나든 같은 fail-closed(WORKER_STATE_UNSERIALIZABLE + LAB_WORKER_STOP=TRUE)로 처리한다.
+function workerStateUnserializable_(propName, cause) {
+  try { PropertiesService.getScriptProperties().setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE'); } catch (ignore) { /* noop */ }
+  try {
+    const reason = cause ? String((cause && cause.message) || cause).slice(0, 120) : '';
+    Logger.log('WORKER_STATE_UNSERIALIZABLE prop=' + String(propName) + (reason ? ' reason=' + reason : ''));
+  } catch (ignore2) { /* noop */ }
+  throw new AppError('WORKER_STATE_UNSERIALIZABLE', '작업자 상태 ' + String(propName) + ' 를 직렬화할 수 없습니다. LAB_WORKER_STOP=TRUE 로 전환했습니다.', { state_prop: String(propName) });
+}
+
 function serializeWorkerState_(propName, obj) {
   let serialized;
   try {
     serialized = JSON.stringify(obj || {});
   } catch (e) {
     // v1.4.2-fix (PKL2-RP-049 P3-02): 직렬화 불가 상태도 다른 상태 오류와 같이 STOP 으로 fail-closed 한다.
-    try { PropertiesService.getScriptProperties().setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE'); } catch (ignore) { /* noop */ }
-    try { Logger.log('WORKER_STATE_UNSERIALIZABLE prop=' + String(propName)); } catch (ignore2) { /* noop */ }
-    throw new AppError('WORKER_STATE_UNSERIALIZABLE', '작업자 상태 ' + String(propName) + ' 를 직렬화할 수 없습니다. LAB_WORKER_STOP=TRUE 로 전환했습니다.', { state_prop: String(propName) });
+    return workerStateUnserializable_(propName, e);
   }
   if (serialized === undefined || serialized === null) serialized = '{}';
   const bytes = utf8ByteLength_(serialized);
@@ -2182,14 +2199,20 @@ function workerLedgerTrimMeta_(propName) {
 function trimWorkerLedgerMap_(propName, obj) {
   const meta = workerLedgerTrimMeta_(propName);
   if (!meta || !obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  let bytes;
+  try {
+    bytes = utf8ByteLength_(JSON.stringify(obj));
+  } catch (e) {
+    // v1.4.2-fix2 (PKL3-RP-074 F-07): 원장 맵의 순환 참조 등 직렬화 불가는 여기서 TypeError 를 밖으로
+    // 던지지 않고 serializeWorkerState_ 와 같은 fail-closed(WORKER_STATE_UNSERIALIZABLE + STOP=TRUE) 로 처리한다.
+    return workerStateUnserializable_(propName, e);
+  }
   let removed = 0;
   let keys = Object.keys(obj);
-  while (keys.length > meta.maxEntries) {
-    delete obj[keys.shift()];
-    removed++;
-  }
+  // v1.4.2-fix2 (PKL2-RP-050 E-30 / PKL3-RP-074 X-14): CHECKPOINTS(bySeq)는 Object.keys 순서
+  // (정수형 task_id 가 숫자 오름차순으로 앞에 옴)가 아니라 seq 오름차순으로 먼저 정렬해,
+  // 엔트리 수 상한 트림과 바이트 예산 트림 모두 오래된 seq 부터 지운다.
   if (meta.bySeq && keys.length > 1) {
-    // CHECKPOINTS 는 갱신 시 삽입 위치가 바뀌지 않으므로 seq(단조 증가) 기준으로 오래된 순서를 정한다.
     keys = keys.slice().sort(function (a, b) {
       const sa = Number((obj[a] && obj[a].seq) || 0);
       const sb = Number((obj[b] && obj[b].seq) || 0);
@@ -2197,8 +2220,7 @@ function trimWorkerLedgerMap_(propName, obj) {
     });
   }
   const budget = CONFIG.WORKER.MAX_STATE_PROP_TRIM_BYTES;
-  let bytes = utf8ByteLength_(JSON.stringify(obj));
-  while (bytes > budget && keys.length > 1) {
+  while ((keys.length > meta.maxEntries || bytes > budget) && keys.length > 1) {
     delete obj[keys.shift()];
     removed++;
     bytes = utf8ByteLength_(JSON.stringify(obj));
@@ -2712,8 +2734,9 @@ function workerCheckpoint_(params, auth) {
     // v1.4.2-fix (F-01): 최신 체크포인트가 항상 뒤(최근)로 오도록 기존 키를 지우고 다시 넣는다.
     delete checkpoints[found.task_id];
     checkpoints[found.task_id] = record;
-    const keys = Object.keys(checkpoints);
-    while (keys.length > CONFIG.WORKER.MAX_CHECKPOINTS) { delete checkpoints[keys.shift()]; }
+    // v1.4.2-fix2 (PKL2-RP-050 E-30 / PKL3-RP-074 X-14): 엔트리 수 상한 트림도 seq 오름차순으로
+    // 오래된 것부터 지운다(정수형 task_id 가 Object.keys 앞에 와도 새 체크포인트가 먼저 지워지지 않는다).
+    trimWorkerLedgerMap_(CONFIG.WORKER.CHECKPOINTS_PROP, checkpoints);
     lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
     saveWorkerPropMaps_([
       { name: CONFIG.WORKER.CHECKPOINTS_PROP, obj: checkpoints },

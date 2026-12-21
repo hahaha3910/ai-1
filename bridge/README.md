@@ -38,6 +38,13 @@
 | **P3-02** 문서·직렬화 불가 | `WORKER_STATE_UNSERIALIZABLE` 이 응답 코드 표에 없고 STOP 도 설정하지 않음 | README 응답 코드 표에 추가. 직렬화 불가 상태도 `LAB_WORKER_STOP=TRUE` 로 fail-closed(로그 `WORKER_STATE_UNSERIALIZABLE prop=...`) |
 | **P3-08** 테스트 수치 | `정적 5 + quickjs 16` 로 잘못 기재 | `정적 6 + 런타임 15` 로 정정(0.7.10 항목), 이번 보강은 별도 0.7.11 |
 
+### v1.4.2-fix2 (PKL3-RP-074 F-07 / PKL2-RP-050 E-30·X-14) — 원장 정리 fail-closed·CHECKPOINTS seq 순 트림
+
+| 항목 | 보강 전 | 보강 후 |
+| --- | --- | --- |
+| **F-07 (P3)** 원장 맵 순환 참조 | `trimWorkerLedgerMap_` 의 `JSON.stringify` 가 `serializeWorkerState_` `try` 밖에서 실행돼 `TypeError`·`STOP=FALSE`·로그 없음 | 트림 내부 직렬화를 `try/catch` 로 감싸 `workerStateUnserializable_` 로 `WORKER_STATE_UNSERIALIZABLE` + `LAB_WORKER_STOP=TRUE` 로 fail-closed. 여러 맵 중 뒤 맵이 순환 참조여도 앞 맵을 쓰지 않는 all-or-nothing 유지 |
+| **E-30/X-14 (P3)** CHECKPOINTS 상한 트림 | `Object.keys` 순서로 엔트리 수 상한(20)을 먼저 트림 → 정수형 `task_id` 가 새 `seq` 여도 먼저 지워질 수 있음 | `seq` 오름차순 정렬 후 엔트리 수 상한·바이트 예산 트림을 같은 순서로 수행. `workerCheckpoint_` 도 `trimWorkerLedgerMap_` 사용 |
+
 ### v1.4.1 (GPT-DEV-038 / MUSE1-RP-001) — P0 #2~#4 + STOP fail-closed
 
 | 항목 | v1.4.0 | v1.4.1 |
