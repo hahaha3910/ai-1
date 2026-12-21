@@ -194,7 +194,7 @@ check('skill_fixture_parse_and_validate_ok',
   JSON.stringify({ parseOk: fixtureParsed.ok, code: fixtureParsed.code, errors: (fixtureParsed.errors || []).slice(0, 3), warnings: fixtureValidated.warnings.slice(0, 3) }));
 
 check('skill_fixture_cards_whitelisted_preserved', (() => {
-  const allowed = ['checklist', 'guardrails', 'id', 'kindTitle', 'outputFormat', 'prompt', 'questions', 'sourceLabel', 'steps', 'title'];
+  const allowed = ['checklist', 'dependencies', 'effectVerified', 'guardrails', 'id', 'kindTitle', 'license', 'operational', 'outputFormat', 'overlapNote', 'prompt', 'questions', 'source', 'sourceLabel', 'status', 'steps', 'title', 'version'];
   for (let i = 0; i < 6; i++) {
     const src = fixtureRaw.cards[i];
     const out = fixtureValidated.bundle.cards[i];
@@ -271,6 +271,190 @@ check('skill_fixture_rejects_missing_duplicate_unknown_kind', (() => {
   const unknown = clone(fixtureRaw); unknown.cards[0].id = 'toString';
   return !SI.validateSkillCardBundle(missing).ok && !SI.validateSkillCardBundle(dup).ok && !SI.validateSkillCardBundle(unknown).ok;
 })());
+
+// ---------------------------------------------------------------------
+// 1-3. MUSE1-RP-031 skill_cards_v2_slot.json 통합 픽스처 + 메타 보강·화이트리스트 메타 정규화·필드명 브리지
+//   - raw: work/_studio_slot_load_1221 추출 원본 그대로(22,269B, 필드 추가 0)
+//   - 통합본: 원본 필드 전부 보존 + syntheticOnly/effectVerified/bundleId/title 메타 추가
+// ---------------------------------------------------------------------
+const SLOT_RAW_URL = new URL('./fixtures/muse1_skill_cards_v2_slot_1221.raw.json', import.meta.url);
+const SLOT_URL = new URL('./fixtures/muse1_skill_cards_v2_slot_1221.json', import.meta.url);
+const slotRawText = await Deno.readTextFile(SLOT_RAW_URL);
+const slotText = await Deno.readTextFile(SLOT_URL);
+const slotRaw = JSON.parse(slotRawText);
+const slotDoc = JSON.parse(slotText);
+const slotParsed = SI.parseSkillCardBundleText(slotText, 'json');
+const slotValidated = SI.validateSkillCardBundle(slotDoc);
+
+check('skill_slot_raw_metadata', (() => {
+  if (slotRaw.schema !== 'studio-mvp-01-skill-cards/1') { return false; }
+  if (slotRaw.status !== 'DRAFT' || slotRaw.operational !== false) { return false; }
+  if ('bundleId' in slotRaw || 'title' in slotRaw || 'syntheticOnly' in slotRaw || 'effectVerified' in slotRaw) { return false; }
+  if (!Array.isArray(slotRaw.cards) || slotRaw.cards.length !== 6) { return false; }
+  if (slotRaw.cards.map((c) => c.id).join(',') !== REQUIRED_KINDS.join(',')) { return false; }
+  if (!slotRaw.evidence_round2 || slotRaw.evidence_round2.n !== 3 || slotRaw.evidence_round2.skill_avg !== 59.33) { return false; }
+  if (!slotRaw.slot_compat || slotRaw.slot_compat.derived_from.indexOf('skill_cards_v2_draft.json') < 0) { return false; }
+  const steps = new Set();
+  for (const c of slotRaw.cards) {
+    for (const st of c.steps) { steps.add(st); }
+    if (c.status !== 'DRAFT' || c.operational !== false) { return false; }
+    if (!Array.isArray(c.min_input) || !Array.isArray(c.acceptance) || typeof c.failure_example !== 'string') { return false; }
+  }
+  return [1, 2, 3, 4, 5, 6, 7, 8, 9].every((n) => steps.has(n));
+})(), 'raw slot metadata');
+
+check('skill_slot_integrated_metadata', (() => {
+  if (slotDoc.syntheticOnly !== true || slotDoc.effectVerified !== false) { return false; }
+  if (slotDoc.bundleId !== 'muse1-skill-cards-v2-slot-1221-0.2.0-draft') { return false; }
+  if (typeof slotDoc.title !== 'string' || slotDoc.title.indexOf('MUSE1-RP-031') < 0) { return false; }
+  if (slotDoc.version !== '0.2.0-draft' || slotDoc.author !== 'muse-1') { return false; }
+  for (const k of Object.keys(slotRaw)) {
+    if (k === 'cards' || k === 'evidence_round2' || k === 'slot_compat') { continue; }
+    if (slotDoc[k] !== slotRaw[k]) { return false; }
+  }
+  return JSON.stringify(slotDoc.cards) === JSON.stringify(slotRaw.cards) &&
+    JSON.stringify(slotDoc.evidence_round2) === JSON.stringify(slotRaw.evidence_round2) &&
+    JSON.stringify(slotDoc.slot_compat) === JSON.stringify(slotRaw.slot_compat);
+})(), 'integrated slot metadata');
+
+check('skill_slot_parse_and_validate_ok',
+  slotParsed.ok === true && slotParsed.label === DRAFT && slotValidated.ok === true && slotValidated.cardCount === 6 &&
+  slotValidated.operational === false && slotValidated.draftOnly === true && slotValidated.warnings.length === 0 &&
+  slotParsed.bundle.cards.map((c) => c.id).join(',') === REQUIRED_KINDS.join(','),
+  JSON.stringify({ ok: slotParsed.ok, code: slotParsed.code, errors: (slotParsed.errors || []).slice(0, 3), warnings: slotValidated.warnings.slice(0, 3) }));
+
+check('skill_slot_bundle_meta_preserved', (() => {
+  const b = slotValidated.bundle;
+  if (b.bundleId !== 'muse1-skill-cards-v2-slot-1221-0.2.0-draft') { return false; }
+  if (b.title.indexOf('MUSE1-RP-031') < 0 || b.author !== 'muse-1') { return false; }
+  if (b.version !== '0.2.0-draft' || b.effectVerified !== false || b.status !== 'DRAFT') { return false; }
+  if (b.syntheticOnly !== true || b.operational !== false || b.draftOnly !== true) { return false; }
+  if (typeof b.note !== 'string' || b.note.indexOf('Round2') < 0) { return false; }
+  if (JSON.stringify(b.evidenceRound2) !== JSON.stringify(slotRaw.evidence_round2)) { return false; }
+  if (JSON.stringify(b.slotCompat) !== JSON.stringify(slotRaw.slot_compat)) { return false; }
+  for (let i = 0; i < 6; i++) {
+    const src = slotRaw.cards[i]; const out = b.cards[i];
+    if (out.version !== src.version || out.source !== src.source || out.license !== src.license) { return false; }
+    if (out.overlapNote !== src.overlap_note || JSON.stringify(out.dependencies) !== JSON.stringify(src.dependencies)) { return false; }
+    if (out.status !== 'DRAFT' || out.operational !== false || out.effectVerified !== false) { return false; }
+    if (out.questions.join('|') !== src.min_input.join('|')) { return false; }
+    if (out.checklist.join('|') !== src.acceptance.join('|')) { return false; }
+    if (out.outputFormat !== src.output_format) { return false; }
+    if (out.guardrails.join('|') !== src.guardrails.join('|')) { return false; }
+    if (out.sourceLabel !== DRAFT) { return false; }
+  }
+  return true;
+})(), 'slot bundle metadata');
+
+check('skill_slot_applies_all_steps_1_to_9', (() => {
+  const expected = {
+    1: 'empathy-problem', 2: 'empathy-problem', 3: 'similar-differentiation', 4: 'similar-differentiation',
+    5: 'mvp-requirements', 6: 'ui-ux-accessibility', 7: 'qa-debug', 8: 'qa-debug', 9: 'pitch-storyboard'
+  };
+  const before = JSON.stringify(slotValidated.bundle);
+  for (let step = 1; step <= 9; step++) {
+    const r = SI.applySkillCardToStep(slotValidated.bundle, step);
+    if (!r.ok || r.label !== DRAFT || r.operational !== false || r.cards.length !== 1 || r.card.id !== expected[step]) { return false; }
+    if (r.handoffText.indexOf('[' + DRAFT + ']') !== 0 || r.handoffText.indexOf(r.card.prompt) < 0) { return false; }
+    for (const q of r.card.questions) { if (r.handoffText.indexOf(q) < 0) { return false; } }
+    for (const c of r.card.checklist) { if (r.handoffText.indexOf(c) < 0) { return false; } }
+    if (r.handoffText.indexOf('※ 이 카드는 ' + DRAFT + ' 초안입니다. 운영 승격 금지 · 외부 호출 0건 · 비용 0원 · STOP=TRUE.') < 0) { return false; }
+  }
+  return JSON.stringify(slotValidated.bundle) === before;
+})(), 'slot apply 1..9');
+
+check('skill_slot_md_roundtrip', (() => {
+  const md = SI.exportSkillCardBundleMd(slotValidated.bundle);
+  const back = SI.parseSkillCardBundleText(md, 'md');
+  if (!back.ok || back.format !== 'md' || back.bundle.cards.length !== 6) { return false; }
+  if (md.indexOf(DRAFT) < 0 || md.indexOf('## [empathy-problem]') < 0) { return false; }
+  for (let i = 0; i < 6; i++) {
+    const a = slotValidated.bundle.cards[i]; const b = back.bundle.cards[i];
+    if (b.id !== a.id || b.prompt !== a.prompt || b.title !== a.title) { return false; }
+    if (b.steps.join(',') !== a.steps.join(',')) { return false; }
+    if (b.questions.join('|') !== a.questions.join('|')) { return false; }
+    if (b.checklist.join('|') !== a.checklist.join('|')) { return false; }
+    if (b.guardrails.join('|') !== a.guardrails.join('|')) { return false; }
+  }
+  const applied = SI.applySkillCardToStep(back.bundle, 5);
+  return applied.ok && applied.label === DRAFT && applied.operational === false && applied.card.id === 'mvp-requirements';
+})(), 'slot md roundtrip');
+
+check('skill_slot_promotion_blocked', (() => {
+  const v1 = clone(slotDoc); v1.operational = true;
+  const v2 = clone(slotDoc); v2.status = ' operational ';
+  const v3 = clone(slotDoc); v3.approvedForOps = true;
+  const v4 = clone(slotDoc); v4.production = true;
+  const v5 = clone(slotDoc); v5.status = 'APPROVED';
+  const v6 = clone(slotDoc); v6.syntheticOnly = false;
+  const v7 = clone(slotDoc); v7.cards[2].operational = true;
+  const r2 = SI.parseSkillCardBundleText(JSON.stringify(v2), 'json');
+  const r5 = SI.validateSkillCardBundle(v5);
+  const r6 = SI.validateSkillCardBundle(v6);
+  const r7 = SI.validateSkillCardBundle(v7);
+  return !SI.validateSkillCardBundle(v1).ok && r2.ok === false && r2.code === 'OPERATIONAL_PROMOTION_BLOCKED' &&
+    !SI.validateSkillCardBundle(v3).ok && !SI.validateSkillCardBundle(v4).ok &&
+    r5.ok === false && r5.code === 'OPERATIONAL_PROMOTION_BLOCKED' &&
+    r6.ok === false && r6.code === 'INVALID_BUNDLE' &&
+    r7.ok === true && r7.bundle.cards[2].operational === false && r7.bundle.cards[2].status === 'DRAFT';
+})(), 'slot promotion blocked');
+
+check('skill_slot_sensitive_blocked', (() => {
+  const fakeEmail = ['slot', 'example'].join('@') + '.' + 'com';
+  const fakePhone = ['0' + '10', '2468', '1357'].join('-');
+  const b1 = clone(slotDoc); b1.cards[0].prompt += ' 문의 ' + fakeEmail;
+  const b2 = clone(slotDoc); b2.note += ' 연락 ' + fakePhone;
+  const r1 = SI.validateSkillCardBundle(b1); const r2 = SI.validateSkillCardBundle(b2);
+  const p1 = SI.parseSkillCardBundleText(JSON.stringify(b1), 'json');
+  return !r1.ok && r1.code === 'SENSITIVE_BLOCKED' && !r2.ok && r2.code === 'SENSITIVE_BLOCKED' &&
+    !p1.ok && p1.code === 'SENSITIVE_BLOCKED' && p1.bundle === null;
+})(), 'slot sensitive blocked');
+
+// 필드명 브리지(memo c): 계약 정본 필드가 없을 때 muse-1 원본 스키마 별칭에서 정규화한다.
+check('skill_field_bridge_slot_aliases', (() => {
+  const b = clone(slotRaw);
+  for (const c of b.cards) { delete c.questions; delete c.checklist; delete c.guardrails; delete c.outputFormat; }
+  const r = SI.validateSkillCardBundle(b);
+  if (!r.ok) { return false; }
+  for (let i = 0; i < 6; i++) {
+    const src = slotRaw.cards[i]; const out = r.bundle.cards[i];
+    if (out.questions.join('|') !== src.min_input.join('|')) { return false; }
+    if (out.checklist.join('|') !== src.acceptance.join('|')) { return false; }
+    if (out.outputFormat !== src.output_format) { return false; }
+    if (out.guardrails.join('|') !== ('실패 예: ' + src.failure_example).slice(0, 500)) { return false; }
+  }
+  return true;
+})(), 'slot aliases bridge');
+
+check('skill_field_bridge_fixture_aliases', (() => {
+  const b = clone(fixtureRaw);
+  for (const c of b.cards) {
+    delete c.questions; delete c.checklist; delete c.guardrails;
+    c.output_format = c.outputFormat; delete c.outputFormat;
+  }
+  const r = SI.validateSkillCardBundle(b);
+  if (!r.ok) { return false; }
+  for (let i = 0; i < 6; i++) {
+    const src = fixtureRaw.cards[i]; const out = r.bundle.cards[i];
+    if (out.questions.join('|') !== src.minInput) { return false; }
+    if (out.checklist.join('|') !== src.acceptanceCriteria.join('|')) { return false; }
+    if (out.outputFormat !== src.outputFormat) { return false; }
+    if (out.guardrails.length !== src.failureExamples.length) { return false; }
+    for (let j = 0; j < src.failureExamples.length; j++) {
+      if (out.guardrails[j] !== ('실패 예: ' + src.failureExamples[j]).slice(0, 500)) { return false; }
+    }
+  }
+  return true;
+})(), 'fixture aliases bridge');
+
+check('skill_field_bridge_primary_precedence', (() => {
+  const b = clone(slotRaw);
+  b.cards[0].questions = ['정본 질문 1', '정본 질문 2', '정본 질문 3'];
+  b.cards[1].outputFormat = '정본 출력 형식';
+  const r = SI.validateSkillCardBundle(b);
+  return r.ok && r.bundle.cards[0].questions.join('|') === '정본 질문 1|정본 질문 2|정본 질문 3' &&
+    r.bundle.cards[1].outputFormat === '정본 출력 형식';
+})(), 'primary precedence');
 
 // ---------------------------------------------------------------------
 // 2. MOCK adapter 상태 계약 (STUDIO-MVP-04 슬롯)

@@ -219,6 +219,11 @@ class IntegrationContractJsTests(unittest.TestCase):
             "skill_fixture_cards_whitelisted_preserved", "skill_fixture_applies_all_steps_1_to_9",
             "skill_fixture_md_roundtrip", "skill_fixture_promotion_blocked", "skill_fixture_sensitive_blocked",
             "skill_fixture_rejects_missing_duplicate_unknown_kind",
+            "skill_slot_raw_metadata", "skill_slot_integrated_metadata", "skill_slot_parse_and_validate_ok",
+            "skill_slot_bundle_meta_preserved", "skill_slot_applies_all_steps_1_to_9", "skill_slot_md_roundtrip",
+            "skill_slot_promotion_blocked", "skill_slot_sensitive_blocked",
+            "skill_field_bridge_slot_aliases", "skill_field_bridge_fixture_aliases",
+            "skill_field_bridge_primary_precedence",
         ):
             self.assertIn(required, names)
             self.assertTrue(names[required]["ok"], names[required])
@@ -511,6 +516,49 @@ class P3ResidualAndFixtureTests(unittest.TestCase):
             covered.update(c["steps"])
         self.assertEqual(covered, set(range(1, 10)))
         text = fx.read_text(encoding="utf-8")
+        self.assertNotIn("http://", text)
+        self.assertNotIn("https://", text)
+
+    def test_muse1_skill_cards_v2_slot_fixture_integrated_metadata(self):
+        """MUSE1-RP-031 슬롯 통합 픽스처 — raw 원본 보존 + syntheticOnly/effectVerified/bundleId/title 메타 보강."""
+        import hashlib
+        fdir = PROJECT_ROOT / "js_tests" / "fixtures"
+        raw_p = fdir / "muse1_skill_cards_v2_slot_1221.raw.json"
+        int_p = fdir / "muse1_skill_cards_v2_slot_1221.json"
+        self.assertTrue(raw_p.is_file() and int_p.is_file())
+        raw_bytes = raw_p.read_bytes()
+        self.assertEqual(len(raw_bytes), 22269)
+        self.assertEqual(
+            hashlib.sha256(raw_bytes).hexdigest(),
+            "c6014a8d87c17c8f25608e19ad57e9c1f04f7c814369cd60c5c77fd3df74c126",
+        )
+        raw = json.loads(raw_bytes.decode("utf-8"))
+        doc = json.loads(int_p.read_text(encoding="utf-8"))
+        kinds = ["empathy-problem", "similar-differentiation", "mvp-requirements", "ui-ux-accessibility", "qa-debug", "pitch-storyboard"]
+        self.assertEqual(raw.get("schema"), "studio-mvp-01-skill-cards/1")
+        self.assertEqual(raw.get("status"), "DRAFT")
+        self.assertIs(raw.get("operational"), False)
+        self.assertEqual([c["id"] for c in raw["cards"]], kinds)
+        self.assertEqual(doc.get("syntheticOnly"), True)
+        self.assertEqual(doc.get("effectVerified"), False)
+        self.assertEqual(doc.get("bundleId"), "muse1-skill-cards-v2-slot-1221-0.2.0-draft")
+        self.assertIn("MUSE1-RP-031", doc.get("title", ""))
+        self.assertEqual(doc.get("version"), "0.2.0-draft")
+        for key in ("schema", "status", "label", "operational", "version", "author", "note", "cards", "evidence_round2", "slot_compat"):
+            self.assertEqual(doc.get(key), raw.get(key), key)
+        self.assertEqual(doc["evidence_round2"].get("n"), 3)
+        self.assertEqual(doc["slot_compat"].get("derived_from").split()[0], "skill_cards_v2_draft.json")
+        covered = set()
+        for card in doc["cards"]:
+            self.assertIs(card.get("operational"), False)
+            self.assertEqual(card.get("status"), "DRAFT")
+            self.assertIsInstance(card.get("min_input"), list)
+            self.assertIsInstance(card.get("acceptance"), list)
+            self.assertIsInstance(card.get("failure_example"), str)
+            self.assertTrue(card.get("questions") and card.get("checklist") and card.get("guardrails"))
+            covered.update(card["steps"])
+        self.assertEqual(covered, set(range(1, 10)))
+        text = int_p.read_text(encoding="utf-8")
         self.assertNotIn("http://", text)
         self.assertNotIn("https://", text)
 

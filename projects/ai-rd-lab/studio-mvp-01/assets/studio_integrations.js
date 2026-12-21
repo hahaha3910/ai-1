@@ -20,7 +20,7 @@
   var DRAFT_LABEL = 'DRAFT (SYNTHETIC)';
   var MAX_BUNDLE_CHARS = 60000;
   var MAX_LIST_ITEMS = 20;
-  var TEXT_LIMITS = { title: 200, prompt: 4000, item: 500, id: 120, author: 120 };
+  var TEXT_LIMITS = { title: 200, prompt: 4000, item: 500, id: 120, author: 120, meta: 300, note: 1000 };
 
   // ---------------------------------------------------------------------
   // 공통 도우미
@@ -155,6 +155,62 @@
     return out;
   }
 
+  // 필드명 브리지(memo c): 계약 정본 필드가 없으면 muse-1 원본 스키마의 별칭 필드를 읽는다.
+  function pickAliasField(card, primary, aliases) {
+    if (card[primary] !== undefined && card[primary] !== null) { return card[primary]; }
+    for (var i = 0; i < aliases.length; i++) {
+      var key = aliases[i];
+      if (card[key] !== undefined && card[key] !== null) { return card[key]; }
+    }
+    return undefined;
+  }
+
+  function normalizeBridgeList(value, path, errors) {
+    if (typeof value === 'string') { return normalizeStringList([value], path, errors); }
+    return normalizeStringList(value, path, errors);
+  }
+
+  function failureGuardrails(card) {
+    var raw = pickAliasField(card, 'failure_example', ['failureExamples']);
+    var items = [];
+    if (typeof raw === 'string') { items.push(raw); }
+    else if (Array.isArray(raw)) { for (var i = 0; i < raw.length; i++) { items.push(raw[i]); } }
+    var out = [];
+    for (var j = 0; j < items.length && j < MAX_LIST_ITEMS; j++) {
+      var t = textOf(items[j]);
+      if (t) { out.push(('실패 예: ' + t).slice(0, TEXT_LIMITS.item)); }
+    }
+    return out;
+  }
+
+  // 화이트리스트 메타 정규화(memo b): 허용 키만 평범한 값(문자열·유한 숫자·불리언·문자열 배열)으로 복사한다.
+  var BUNDLE_META_KEYS = {
+    evidence_round2: ['source', 'skill_avg', 'general_avg', 'delta_avg', 'n', 'limits', 'adjudication_pending', 'acceptance', 'agreement'],
+    slot_compat: ['derived_from', 'mapping', 'note']
+  };
+
+  function normalizeMetaObject(value, allowedKeys, path, errors) {
+    if (value === undefined || value === null) { return null; }
+    if (!isPlainObject(value)) { errors.push(path + '는 객체여야 합니다.'); return null; }
+    var out = {};
+    for (var i = 0; i < allowedKeys.length; i++) {
+      var key = allowedKeys[i];
+      if (!Object.prototype.hasOwnProperty.call(value, key)) { continue; }
+      var item = value[key];
+      if (typeof item === 'string') { out[key] = textOf(item).slice(0, TEXT_LIMITS.meta); }
+      else if (typeof item === 'number' && isFinite(item)) { out[key] = item; }
+      else if (typeof item === 'boolean') { out[key] = item; }
+      else if (Array.isArray(item)) {
+        var list = [];
+        for (var j = 0; j < item.length && j < MAX_LIST_ITEMS; j++) {
+          if (typeof item[j] === 'string') { var t = textOf(item[j]); if (t) { list.push(t.slice(0, TEXT_LIMITS.meta)); } }
+        }
+        out[key] = list;
+      } else { errors.push(path + '.' + key + ' 값 형식이 지원되지 않습니다.'); }
+    }
+    return out;
+  }
+
   // 번들 구조·6종 카드 완성도·운영 승격 금지·민감값을 검증한다.
   function validateSkillCardBundle(input) {
     var errors = [];
@@ -216,11 +272,17 @@
       else if (prompt.length > TEXT_LIMITS.prompt) { errors.push(prefix + ' (' + id + ') prompt가 너무 깁니다(최대 ' + TEXT_LIMITS.prompt + '자).'); }
       var steps = normalizeSteps(card);
       if (!steps) { errors.push(prefix + ' (' + id + ') steps는 1~9 정수 배열이어야 합니다.'); }
-      var outputFormat = textOf(card.outputFormat);
+      var outputFormat = textOf(pickAliasField(card, 'outputFormat', ['output_format']));
       if (outputFormat.length > TEXT_LIMITS.item) { errors.push(prefix + ' (' + id + ') outputFormat이 너무 깁니다.'); }
-      var questions = normalizeStringList(card.questions, prefix + ' (' + id + ') questions', errors);
-      var checklist = normalizeStringList(card.checklist, prefix + ' (' + id + ') checklist', errors);
-      var guardrails = normalizeStringList(card.guardrails, prefix + ' (' + id + ') guardrails', errors);
+      var questions = normalizeBridgeList(pickAliasField(card, 'questions', ['min_input', 'minInput']), prefix + ' (' + id + ') questions', errors);
+      var checklist = normalizeBridgeList(pickAliasField(card, 'checklist', ['acceptance', 'acceptanceCriteria']), prefix + ' (' + id + ') checklist', errors);
+      var guardrailsRaw = pickAliasField(card, 'guardrails', []);
+      var guardrails = guardrailsRaw === undefined ? failureGuardrails(card) : normalizeBridgeList(guardrailsRaw, prefix + ' (' + id + ') guardrails', errors);
+      var dependencies = normalizeStringList(pickAliasField(card, 'dependencies', []), prefix + ' (' + id + ') dependencies', errors);
+      var version = textOf(card.version).slice(0, TEXT_LIMITS.meta);
+      var source = textOf(card.source).slice(0, TEXT_LIMITS.meta);
+      var license = textOf(card.license).slice(0, TEXT_LIMITS.meta);
+      var overlapNote = textOf(pickAliasField(card, 'overlap_note', ['overlapNote'])).slice(0, TEXT_LIMITS.meta);
       if (steps) {
         for (var s = 0; s < steps.length; s++) {
           if (stepCoverage[steps[s]]) { warnings.push(steps[s] + '단계에 스킬 카드가 2장 이상 연결됩니다(첫 카드 사용).'); }
@@ -237,6 +299,14 @@
         checklist: checklist,
         guardrails: guardrails,
         outputFormat: outputFormat,
+        version: version,
+        source: source,
+        license: license,
+        dependencies: dependencies,
+        overlapNote: overlapNote,
+        status: 'DRAFT',
+        operational: false,
+        effectVerified: card.effectVerified === true,
         sourceLabel: DRAFT_LABEL
       });
     }
@@ -248,6 +318,13 @@
     var uncovered = [];
     for (var d = 1; d <= 9; d++) { if (!stepCoverage[d]) { uncovered.push(d); } }
     if (uncovered.length) { warnings.push('스킬 카드가 연결되지 않은 단계: ' + uncovered.join(', ')); }
+    var bundleMeta = {
+      version: textOf(input.version).slice(0, TEXT_LIMITS.meta),
+      effectVerified: input.effectVerified === true,
+      note: textOf(input.note).slice(0, TEXT_LIMITS.note),
+      evidenceRound2: normalizeMetaObject(pickAliasField(input, 'evidence_round2', ['evidenceRound2']), BUNDLE_META_KEYS.evidence_round2, 'evidence_round2', errors),
+      slotCompat: normalizeMetaObject(pickAliasField(input, 'slot_compat', ['slotCompat']), BUNDLE_META_KEYS.slot_compat, 'slot_compat', errors)
+    };
     if (errors.length) { return result; }
     // 6종 정본 순서로 정렬해 돌려준다(입력 순서와 무관하게 안정적).
     var order = Object.create(null);
@@ -266,6 +343,11 @@
       syntheticOnly: true,
       operational: false,
       draftOnly: true,
+      version: bundleMeta.version,
+      effectVerified: bundleMeta.effectVerified,
+      note: bundleMeta.note,
+      evidenceRound2: bundleMeta.evidenceRound2,
+      slotCompat: bundleMeta.slotCompat,
       cards: cards
     };
     return result;

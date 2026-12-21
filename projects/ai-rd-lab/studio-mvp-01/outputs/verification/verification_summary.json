@@ -1,7 +1,7 @@
 {
   "schema": "studio-mvp-01-verification/1",
   "syntheticOnly": true,
-  "generatedAt": "2026-12-20T20:38:37.060611+00:00",
+  "generatedAt": "2026-12-21T13:17:51.813006+00:00",
   "static_offline": {
     "schema": "studio-mvp-01-static-checks/1",
     "syntheticOnly": true,
@@ -12,7 +12,7 @@
       "assets/styles.css": 9303,
       "assets/studio_core.js": 98740,
       "assets/studio_app.js": 99468,
-      "assets/studio_integrations.js": 39090,
+      "assets/studio_integrations.js": 43420,
       "assets/synthetic_scenarios.js": 15676,
       "assets/studio_data.js": 1738635
     },
@@ -59,7 +59,7 @@
     },
     "schema": "studio-mvp-01-integrations-check/1",
     "syntheticOnly": true,
-    "passed": 53,
+    "passed": 64,
     "failed": 0,
     "groups": {
       "contract": {
@@ -67,7 +67,7 @@
         "failed": 0
       },
       "skill": {
-        "passed": 33,
+        "passed": 44,
         "failed": 0
       },
       "adapter": {
@@ -251,6 +251,61 @@
         "name": "skill_fixture_rejects_missing_duplicate_unknown_kind",
         "ok": true,
         "detail": ""
+      },
+      {
+        "name": "skill_slot_raw_metadata",
+        "ok": true,
+        "detail": "raw slot metadata"
+      },
+      {
+        "name": "skill_slot_integrated_metadata",
+        "ok": true,
+        "detail": "integrated slot metadata"
+      },
+      {
+        "name": "skill_slot_parse_and_validate_ok",
+        "ok": true,
+        "detail": "{\"ok\":true,\"code\":\"OK\",\"errors\":[],\"warnings\":[]}"
+      },
+      {
+        "name": "skill_slot_bundle_meta_preserved",
+        "ok": true,
+        "detail": "slot bundle metadata"
+      },
+      {
+        "name": "skill_slot_applies_all_steps_1_to_9",
+        "ok": true,
+        "detail": "slot apply 1..9"
+      },
+      {
+        "name": "skill_slot_md_roundtrip",
+        "ok": true,
+        "detail": "slot md roundtrip"
+      },
+      {
+        "name": "skill_slot_promotion_blocked",
+        "ok": true,
+        "detail": "slot promotion blocked"
+      },
+      {
+        "name": "skill_slot_sensitive_blocked",
+        "ok": true,
+        "detail": "slot sensitive blocked"
+      },
+      {
+        "name": "skill_field_bridge_slot_aliases",
+        "ok": true,
+        "detail": "slot aliases bridge"
+      },
+      {
+        "name": "skill_field_bridge_fixture_aliases",
+        "ok": true,
+        "detail": "fixture aliases bridge"
+      },
+      {
+        "name": "skill_field_bridge_primary_precedence",
+        "ok": true,
+        "detail": "primary precedence"
       },
       {
         "name": "adapter_states_exact_five",

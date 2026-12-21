@@ -66,9 +66,11 @@ projects/ai-rd-lab/studio-mvp-01/
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
-│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 53항목 (45 + muse-1 6종 호환 픽스처 8) · fixtures/ 픽스처
+│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 64항목 (공통 2 + skill 44 + adapter 18) · fixtures/ 픽스처
 │   ├── run_p2_security.js         # Deno: P2 4건 회귀 + P3 보강 39항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책·L-06/L-09 상한·RP-055 잔여)
 │   ├── fixtures/muse1_skill_cards_draft_sample.json  # muse-1 스킬 카드 6종 스키마 호환 합성 픽스처(DRAFT·operational:false)
+│   ├── fixtures/muse1_skill_cards_v2_slot_1221.raw.json  # MUSE1-RP-031 skill_cards_v2_slot.json 추출 원본(22,269B, sha256 c6014a8d…, 무수정 보존)
+│   ├── fixtures/muse1_skill_cards_v2_slot_1221.json      # 통합 픽스처 — 원본 필드 유지 + syntheticOnly·effectVerified·bundleId·title 메타 보강
 │   └── parity_fixtures.json       # (생성물) 입력 시나리오 + Python 기준 결과
 ├── tests/test_studio_mvp.py       # stdlib unittest (정적·무결성·패리티·3문제·문서)
 └── outputs/verification/          # 검증 요약·3문제 산출물(가상)·E2E 로그 요약
@@ -183,12 +185,15 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 | `qa-debug` | 기능 검증·디버깅 | 7, 8 |
 | `pitch-storyboard` | 발표/스토리보드 | 9 |
 
-- 번들 스키마: `studio-mvp-01-skill-cards/1` — `{ schema, bundleId, title, author, status, syntheticOnly, cards[6] }`, 각 카드 `{ id, title, steps[], prompt, questions[], checklist[], guardrails[], outputFormat }`
+- 번들 스키마: `studio-mvp-01-skill-cards/1` — `{ schema, bundleId, title, author, status, syntheticOnly, operational, draftOnly, version, effectVerified, note, evidenceRound2, slotCompat, cards[6] }`, 각 카드 `{ id, kindTitle, title, steps[], prompt, questions[], checklist[], guardrails[], outputFormat, version, source, license, dependencies[], overlapNote, status:'DRAFT', operational:false, effectVerified, sourceLabel }`
+  - **화이트리스트 메타 정규화**: 카드별 `version`·`source`·`license`·`dependencies`·`overlapNote`(`overlap_note` 별칭)·`status`(항상 `DRAFT`)·`operational`(항상 `false`)·`effectVerified`와 번들별 `version`·`effectVerified`·`note`·`evidenceRound2`(`evidence_round2`)·`slotCompat`(`slot_compat`, 허용 키만)를 정규화 결과에 보존합니다. 허용되지 않은 키·형식은 버리거나 오류로 거부합니다.
+  - **필드명 브리지**: 계약 정본 필드가 비어 있으면 muse-1 원본 스키마의 별칭에서 읽습니다 — `questions`←`min_input`(배열)/`minInput`(문자열), `checklist`←`acceptance`/`acceptanceCriteria`, `outputFormat`←`output_format`, `guardrails`←`failure_example`/`failureExamples`(각각 `실패 예: …` 문구로). 정본 필드가 있으면 항상 정본을 우선합니다.
+  - **통합 픽스처**: `js_tests/fixtures/muse1_skill_cards_v2_slot_1221.json`(원본 필드 전부 + `syntheticOnly:true`·`effectVerified:false`·`bundleId`·`title`)과 무수정 원본 `…raw.json`(22,269B, sha256 `c6014a8d…`).
 - 공개 API: `validateSkillCardBundle(bundle)`, `parseSkillCardBundleText(text, 'json'|'md')`, `applySkillCardToStep(bundle, stepNo)`, `exportSkillCardBundleMd(bundle)`, `getDefaultSkillBundle()`
 - **DRAFT (SYNTHETIC) 고정**: 기본 내장 샘플과 가져온 번들 모두 항상 `DRAFT (SYNTHETIC)` 라벨로만 적용되며 `operational:false`를 돌려줍니다. `status`가 `OPERATIONAL/APPROVED/PRODUCTION/LIVE/RELEASED`이거나 `operational:true`·`approvedForOps:true`이면 `OPERATIONAL_PROMOTION_BLOCKED`로 거부합니다(운영 승격 방지).
 - 가져오기 검증(fail-closed): 정확히 6장·6종 id 중복/누락 불가·제목/prompt 길이 제한·단계 1~9 정수·민감값(이메일·전화번호·긴 토큰 등) 감지 시 `SENSITIVE_BLOCKED`·60,000자 초과 `BUNDLE_TOO_LARGE`·깨진 JSON `INVALID_JSON`·카드 섹션 없는 MD `INVALID_MARKDOWN`. 거부 시 기존 번들을 유지합니다.
 - UI: 6종 카드 목록(DRAFT 표시) → 단계 선택 → **이 단계에 스킬 카드 적용** → 인계문 미리보기(`textContent`만 사용) → **현재 번들 MD 다운로드** → JSON/MD 파일 가져오기 · **기본 샘플 복원**.
-- 호환 픽스처: `js_tests/fixtures/muse1_skill_cards_draft_sample.json` — muse-1 `MUSE1-MSG-055` 형식(6종 id·`status:DRAFT`·`operational:false`·`effectVerified:false`, 확장 메타: `minInput`·`failureExamples`·`acceptanceCriteria`·`version`·`source`·`license`·`dependencies`·`conflicts`)의 합성 6종 샘플. 검증기는 계약 필드만 화이트리스트로 보존하고 확장 메타는 무해하게 무시합니다.
+- 호환 픽스처: `js_tests/fixtures/muse1_skill_cards_draft_sample.json` — muse-1 `MUSE1-MSG-055` 형식(6종 id·`status:DRAFT`·`operational:false`·`effectVerified:false`, 확장 메타: `minInput`·`failureExamples`·`acceptanceCriteria`·`version`·`source`·`license`·`dependencies`·`conflicts`)의 합성 6종 샘플. 검증기는 계약 필드와 위 화이트리스트 메타를 보존하고 나머지 확장 메타(`conflicts` 등)는 무해하게 무시합니다.
 - STOP 가드: `importSlotSkillFile()`·`applySlotSkillCard()`는 `project.stop === true`이면 즉시 거부(컨트롤 비활성 + 함수 가드 이중 방어).
 
 ### 10.2 MOCK adapter 상태 계약 슬롯
@@ -204,7 +209,7 @@ python3 -m unittest discover -s project/tests -p "test_*.py" -v
 
 ### 10.3 검증
 
-- `tools/studio_check.py`에 `integration_contract` 검사 추가: 정적 검사(`innerHTML` 대입·`eval`·통신 API 0, 필수 토큰/패널 존재) + Deno `js_tests/run_integrations.js` 45항목(스킬 25 · adapter 18 · 공통 2).
+- `tools/studio_check.py`에 `integration_contract` 검사 추가: 정적 검사(`innerHTML` 대입·`eval`·통신 API 0, 필수 토큰/패널 존재) + Deno `js_tests/run_integrations.js` 64항목(공통 2 · skill 44 · adapter 18).
 - `tests/test_studio_mvp.py`: `IntegrationSlotStaticTests` 4건(오프라인 경계·패널 위치·textContent 배선·정적 검사) + `IntegrationContractJsTests` 3건(Deno, 스킬 카드 검증/적용·MOCK adapter 전이/실패닫힘·0원/외부 0).
 - `tools/e2e_browser.py`: 연동 슬롯 23항목 추가(패널 열기, 6종 DRAFT 목록, 5단계 적용, MD 다운로드, 4도구/수동 대체, STOP 차단, SIMULATED+승인도 STOP 차단, 전이 차단, XSS 번들 텍스트 표시/미실행, 깨진 JSON·운영 승격 거부, MD 왕복, 기본 복원) — 그 밖에 P2 4건(S-01 STOP 잠금·저장 0건·래치, L-03/L-04 손상 JSON 거부·롤백·복구, L-05 조작 loop 승인 리셋·정책 거부, L-08 민감값 변형 차단·git SHA 비차단) 회귀 63항목 + P3 보강 17항목(STOP 시 연동 슬롯 컨트롤 잠금·`<summary>` 열람 유지·해제 시 복원, 1MB 초과 파일·깊은 중첩 fail-closed, 비가시 문자·구분자·0505·Amex 4-4-4-3·소문자 키·`api key` 공백·한국어 조사 차단) + 12/21 리허설 회귀 16항목(4단계 유사 서비스/반론 표 11 + p3 시제품 CTA 앵커 미리보기 4 + HMW 조사 1) — 총 214항목.
 - P3 보강(PKL3-RP-054 잔여·피클 2 참고 메모): `js_tests/run_p2_security.js` 25→35항목(비가시 문자·구분자·0505·Amex 4-4-4-3·대소문자 무관 키·`api key` 공백·한국어 조사, prototype 키 안전 맵, 정책 라운드 초과·`RUNNING`+`PASS`·롤백 최종버전·결함 100개 초과·깊이 상한), 합성 음성 리터럴은 정적 스캐너 오탐을 피하도록 `J(...)` 조각 결합으로 조립. `tests/test_studio_mvp.py` 27→30건.
