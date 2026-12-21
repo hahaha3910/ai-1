@@ -128,6 +128,9 @@ _PLACEHOLDER_REQUEST_WORDS = frozenset(
         "해주세요", "해주세여", "해줘요", "해줘", "해달라고", "해달라", "주세요", "줘요", "줘",
         "입력해주세요", "입력해줘", "입력해요", "입력", "등등", "부탁해요", "부탁드려요", "부탁",
         "아무거나", "적당히", "알아서",
+        # P3 F4-03: filler words that may stand alone after a placeholder stem.
+        "맘대로", "마음대로", "대충", "대강", "좀", "아무렇게나", "빨리", "얼른", "그냥",
+        "추천좀", "선택좀", "골라요", "골라", "골라줘", "골라줘요",
     }
 )
 # Request-style endings that may follow a placeholder stem (P3 D3-04):
@@ -141,6 +144,7 @@ _PLACEHOLDER_REQUEST_ENDINGS = (
     "돼요", "돼", "되요", "됩니다", "된다", "선택해요", "추천해요", "선택", "추천",
     "알아서", "입력", "등등", "부탁해요", "부탁드려요", "부탁해", "부탁",
     "상관없어요", "상관없어",
+    "골라요", "골라줘요", "골라줘", "골라", "해줄래요", "해줄래", "해봐", "해보세요", "해주라",
 )
 # Short verb/adverb stems that may precede a request ending in a placeholder
 # tail (keeps concrete values like "아무거나 해도 되는 디자인" accepted).
@@ -149,6 +153,9 @@ _PLACEHOLDER_REQUEST_PREFIXES = frozenset(
         "", "해", "하", "추천", "선택", "입력", "골라", "고르", "정", "결정",
         "알아서", "알아", "편하", "편한", "마음", "대로", "그냥", "보", "써", "주",
         "만들", "처리", "로",
+        # P3 F4-03: request-style fillers before an ending.
+        "맘대로", "마음대로", "대충", "대강", "적당히", "아무렇게나", "좀", "빨리", "얼른",
+        "추천좀", "선택좀", "골라서", "임의로", "아무거나",
     }
 )
 _PLACEHOLDER_NOMINAL_TAILS = (
@@ -196,11 +203,36 @@ _ADDRESS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*[,，(][ \t]*\d{1,4}[ \t]*동"),
     re.compile(r"[가-힣]{2,8}[ \t]+[가-힣]{1,8}(?:군|구)[ \t]+[가-힣]{1,8}(?:읍|면)"),
     re.compile(r"[가-힣]{2,10}(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?[ \t]*번길[ \t]*\d{1,4}"),
-    # Road name + building number without city/district prefix (P3 C3-09).
-    # Needs >=2 Hangul chars before the 로/길 suffix and excludes the "...으로"
-    # particle and short adverbs such as 바로/가로/세로 so normal prose keeps
-    # zero false positives.
-    re.compile(r"[가-힣]{2,10}(?<!으)(?:로|길)[ \t]*\d{1,4}(?:-\d{1,4})?"),
+)
+# Bare road-name + number forms (P3 C3-09 · E4-03 · E4-04).  A number that is
+# directly followed by a Hangul counter ("2개"·"3배"·"45도"·"5분") is prose,
+# not a building number, so the trailing boundary rules out noun + 로 particle
+# sentences such as "차례로 2개 배치" or "결과로 3개의 시안 비교".
+_BARE_ROAD_RE = re.compile(
+    r"(?<![가-힣])([가-힣]{1,10}(?:로|길))[ \t]*(\d{1,4}(?:-\d{1,4})?)"
+    r"(?![0-9A-Za-z가-힣]|\.\d)"
+)
+# Road-name block form: road name + ga-block number + building number (E4-03).
+_ROAD_BLOCK_RE = re.compile(
+    r"(?<![가-힣])[가-힣]{1,4}\d{1,2}가[ \t]*\d{1,4}(?:-\d{1,4})?(?![0-9A-Za-z가-힣]|\.\d)"
+)
+# Words ending in 로 that are particles/adverbs, not road names (E4-04).
+_ROAD_NAME_STOPWORDS = frozenset(
+    {
+        "차례로", "결과로", "순서로", "정도로", "비율로", "규모로", "임의로", "별도로",
+        "각도로", "크기로", "종류로", "경로로", "가로", "세로", "바로", "서로", "따로",
+        "그대로", "이대로", "저대로", "대로", "으로", "이로", "그로", "저로", "요로",
+        "주로", "방법으로", "이유로", "목적으로", "형태로", "느낌으로", "방향으로",
+        "때문에", "대신에", "기준으로", "원칙으로", "중심으로", "토대로", "근거로",
+        "예시로", "사례로", "문제로", "대안으로", "선택으로", "조건으로", "비교로",
+        "정리로", "설명으로", "안내로", "요청으로", "확인으로", "검토로", "진행으로",
+        "작업으로", "단계로", "부분으로", "전체로", "일부로", "나머지로", "보통으로",
+        "기본으로", "일반으로", "최소로", "최대로", "평균으로", "합계로", "증가로",
+        "감소로", "변경으로", "수정으로", "삭제로", "추가로", "교체로", "적용으로",
+        "반영으로", "실행으로", "처리로", "저장으로", "출력으로", "입력으로",
+        "말로", "글로", "한글로", "영어로", "국어로", "숫자로", "문자로", "코드로",
+        "파일로", "이미지로", "텍스트로", "예를", "무엇으로", "어디로", "누구로",
+    }
 )
 # Separator unification for PII scanning: dash-like chars, middle dots and slashes
 # collapse to "-", then spaces/tabs around hyphens are dropped.
@@ -210,10 +242,32 @@ _DASH_LIKE_CHARS = frozenset(
 _SPACED_HYPHEN_RE = re.compile(r"[ \t]*-[ \t]*")
 # Spaced dot separators between digit groups (P3 C3-10).
 _SPACED_DOT_RE = re.compile(r"[ \t]*\.[ \t]*")
+# Spaced tilde/colon separators (P3 E4-07): drop spaces around ~ and : for scanning.
+_SPACED_TILDE_COLON_RE = re.compile(r"[ \t]*([~:])[ \t]*")
+
+
+def _is_bare_road_address(road: str) -> bool:
+    """Return True when a bare Hangul+로/길 token looks like a road name."""
+    if road in _ROAD_NAME_STOPWORDS:
+        return False
+    if road.endswith("대로"):
+        return len(road) >= 3
+    if road.endswith("으로"):
+        return False
+    return True
+
+
+def _has_address_pattern(text: str) -> bool:
+    if any(pattern.search(text) for pattern in _ADDRESS_PATTERNS):
+        return True
+    for match in _BARE_ROAD_RE.finditer(text):
+        if _is_bare_road_address(match.group(1)):
+            return True
+    return bool(_ROAD_BLOCK_RE.search(text))
 
 
 def _pii_scan_text(norm: str) -> str:
-    """Normalize dash-like separators and squash spaces around -/. for scanning."""
+    """Normalize dash-like separators and squash spaces around -/./~/: for scanning."""
     chars = []
     for ch in norm:
         if ch in _DASH_LIKE_CHARS or unicodedata.category(ch) == "Pd":
@@ -221,7 +275,8 @@ def _pii_scan_text(norm: str) -> str:
         else:
             chars.append(ch)
     text = _SPACED_HYPHEN_RE.sub("-", "".join(chars))
-    return _SPACED_DOT_RE.sub(".", text)
+    text = _SPACED_DOT_RE.sub(".", text)
+    return _SPACED_TILDE_COLON_RE.sub(r"\1", text)
 
 
 def _normalize_text(value: Any) -> str:
@@ -369,8 +424,7 @@ def detect_personal_data(text: Any) -> list[str]:
     ):
         hits.append("account")
     if "address" not in hits and (
-        any(pattern.search(norm) for pattern in _ADDRESS_PATTERNS)
-        or any(pattern.search(sep_norm) for pattern in _ADDRESS_PATTERNS)
+        _has_address_pattern(norm) or _has_address_pattern(sep_norm)
     ):
         hits.append("address")
     return hits

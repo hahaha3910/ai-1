@@ -2391,6 +2391,220 @@ class ResidualP3FinalTests(unittest.TestCase):
             PreferenceStore.from_json(json.dumps(bad_legacy))
 
 
+class ResidualP3E404RoadBoundsTests(unittest.TestCase):
+    """Regression tests for PKL3-RP-071 residual P3 (E4-04·E4-03·E4-07·C4-03·C4-04·F4-03)."""
+
+    def _store(self, **record_kwargs):
+        store = PreferenceStore()
+        kwargs = dict(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="clean_minimal",
+            polarity="prefer",
+            at=T0,
+        )
+        kwargs.update(record_kwargs)
+        record = store.record_selection(**kwargs)
+        store.approve_project(PROJECT_A, at=T0)
+        return store, record
+
+    @staticmethod
+    def _refinalize(tampered: dict) -> dict:
+        tampered["rows"] = sorted(
+            tampered["rows"],
+            key=lambda row: (-float(row["final_score"]), row["candidate_id"]),
+        )
+        for index, row in enumerate(tampered["rows"], 1):
+            row["rank"] = index
+        tampered["ranking"] = [row["candidate_id"] for row in tampered["rows"]]
+        tampered["recommendation"] = tampered["ranking"][0] if tampered["ranking"] else ""
+        tampered["result_digest"] = evaluation._canonical_digest(tampered)
+        return tampered
+
+    # --- E4-04 / E4-03: road addresses vs. noun + 로 particle prose ---
+    def test_road_address_short_names_detected_and_prose_not_flagged(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        addresses = [
+            joined("종로 ", "10"),
+            joined("종로 ", "123-4"),
+            joined("종로3가 ", "12"),
+            joined("을지로 ", "100"),
+            joined("퇴계로 ", "100"),
+            joined("명동길 ", "23"),
+            joined("반포대로 ", "5"),
+            joined("남대문로 ", "5"),
+            joined("부산 기장군 ", "기장대로 123"),
+            joined("서울 강남구 ", "테헤란로 152"),
+            joined("해운대구 ", "센텀중앙로 90"),
+            joined("기장대로 ", "123"),
+        ]
+        for value in addresses:
+            with self.subTest(address=value):
+                self.assertIn("address", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError) as caught:
+                    schema.validate_reason_text(value)
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+                with self.assertRaises(ValidationError):
+                    schema.build_example_request("video", _context(purpose=value))
+
+        prose = [
+            "차례로 2개 배치",
+            "결과로 3개의 시안 비교",
+            "순서로 3가지를 정리",
+            "정도로 5분 정도",
+            "비율로 2등분",
+            "규모로 3배 키우기",
+            "임의로 2개 골라",
+            "별도로 2장 준비",
+            "각도로 45도 회전",
+            "크기로 3단계",
+            "종류로 2가지",
+            "경로로 3번 접근",
+            "그 결과로 2건을 정리",
+            "비율로 2:1 분할",
+            "가로 1920 세로 1080",
+            "바로 3개 골라 줘",
+            "이 방법으로 2번 진행",
+            "1 - 2 - 3 단계로 설명",
+        ]
+        for value in prose:
+            with self.subTest(prose=value):
+                self.assertEqual(schema.detect_personal_data(value), [])
+                self.assertEqual(schema.validate_reason_text(value), value)
+        for value in prose[:4]:
+            with self.subTest(note=value):
+                result = schema.build_example_request("video", _context(purpose=value))
+                self.assertEqual(result["context"]["purpose"], value)
+
+    # --- E4-07: spaced tilde/colon phone separators ---
+    def test_spaced_tilde_and_colon_phone_separators_blocked(self):
+        def joined(*parts):
+            return "".join(parts)
+
+        phones = [
+            joined("010", " ~ ", "1234", " ~ ", "5678"),
+            joined("010", " : ", "1234", " : ", "5678"),
+            joined("010 ", "~", " 1234 ", "~", " 5678"),
+        ]
+        for value in phones:
+            with self.subTest(phone=value[:7]):
+                self.assertIn("phone", schema.detect_personal_data(value))
+                with self.assertRaises(ValidationError):
+                    schema.validate_reason_text(value)
+        for clean in (
+            "10 : 30 ~ 11 : 30 회의",
+            "09:00:00 ~ 18:00:00",
+            "10:00~11:00 진행",
+            "1 : 2 : 3 비율",
+            "버전 0:7:16",
+            "12:34:56 타임스탬프",
+        ):
+            with self.subTest(clean=clean):
+                self.assertEqual(schema.detect_personal_data(clean), [])
+
+    # --- F4-03: extra request-style placeholder variants ---
+    def test_extra_request_style_placeholders_rejected(self):
+        for value in (
+            "아무거나 맘대로 해",
+            "아무거나 추천 좀 해주세요",
+            "아무거나 골라요",
+            "아무거나 맘대로",
+            "아무거나 좀 해",
+            "아무거나 대충 해",
+            "아무거나 마음대로 해",
+            "아무거나 적당히 해",
+            "아무거나 대충 골라줘",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(subject=value))
+                self.assertIn("EXAMPLE_FIELD_NOT_CONCRETE", str(caught.exception))
+        for value in (
+            "테스트 화면을 처음 보는 사용자",
+            "아무거나 해도 되는 디자인",
+            "아무거나 추천하는 사람",
+            "아무거나 골랐을 때 보이는 화면",
+            "적당히 큰 글자",
+        ):
+            with self.subTest(concrete=value):
+                result = schema.build_example_request("video", _context(subject=value))
+                self.assertEqual(result["context"]["subject"], value)
+
+    # --- C4-03: evaluated_at lower bound for results with no applied records ---
+    def test_results_without_applied_records_reject_past_evaluated_at(self):
+        store = PreferenceStore()
+        store.approve_project(PROJECT_A, at=T0)
+        empty = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        baseline = evaluation.evaluate_candidates(
+            store, PROJECT_A, _candidates(), at=T1, use_preferences=False
+        )
+        awaiting_store = PreferenceStore()
+        awaiting_store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", user_confirmed=False, at=T0,
+        )
+        awaiting = evaluation.evaluate_candidates(
+            awaiting_store, PROJECT_A, _candidates(), at=T1
+        )
+        for label, active_store, result in (
+            ("EMPTY", store, empty),
+            ("BASELINE", store, baseline),
+            ("AWAITING_APPROVAL", awaiting_store, awaiting),
+        ):
+            self.assertTrue(
+                evaluation.validate_evaluation_result(active_store, result, at=T1)["valid"],
+                label,
+            )
+            for past in (
+                "2019-01-01T00:00:00+09:00",
+                "2020-01-01T00:00:00+09:00",
+                "2026-12-21T09:59:59+09:00",
+            ):
+                with self.subTest(case=label, evaluated_at=past):
+                    tampered = copy.deepcopy(result)
+                    tampered["evaluated_at"] = past
+                    check = evaluation.validate_evaluation_result(
+                        active_store, self._refinalize(tampered), at=T1
+                    )
+                    self.assertFalse(check["valid"])
+                    self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+            with self.subTest(case=label, skew="300s"):
+                skewed = copy.deepcopy(result)
+                skewed["evaluated_at"] = T2  # exactly +300s from T1
+                self.assertTrue(
+                    evaluation.validate_evaluation_result(
+                        active_store, self._refinalize(skewed), at=T1
+                    )["valid"]
+                )
+            with self.subTest(case=label, skew="301s"):
+                skewed = copy.deepcopy(result)
+                skewed["evaluated_at"] = "2026-12-21T10:10:01+09:00"
+                check = evaluation.validate_evaluation_result(
+                    active_store, self._refinalize(skewed), at=T1
+                )
+                self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+
+    # --- C4-04: naive ``at`` fails closed as RESULT_INVALID (no TypeError) ---
+    def test_naive_at_fails_closed_without_type_error(self):
+        store, _ = self._store()
+        result = evaluation.evaluate_candidates(store, PROJECT_A, _candidates(), at=T1)
+        naive_at = "2026-12-21T10:15:00"
+        check = evaluation.validate_evaluation_result(store, result, at=naive_at)
+        self.assertFalse(check["valid"])
+        self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+        applied = evaluation.apply_evaluation_result(store, result, at=naive_at)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+        # Missing/naive offset on a result that also has an expiring record.
+        store2, _ = self._store(expires_at=T2)
+        result2 = evaluation.evaluate_candidates(store2, PROJECT_A, _candidates(), at=T1)
+        check2 = evaluation.validate_evaluation_result(store2, result2, at=naive_at)
+        self.assertFalse(check2["valid"])
+        self.assertIn(evaluation.CODE_RESULT_INVALID, check2["reasons"])
+
+
 class DocAndChangelogTests(unittest.TestCase):
     def test_document_exists_with_required_sections(self):
         self.assertTrue(DOC_PATH.exists(), "docs/QUALITY_04_PREFERENCE_PROFILE.md missing")

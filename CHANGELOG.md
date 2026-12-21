@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.19
+- QUALITY-04 **비차단 P3 6건 마감 패치** (`PKL3-RP-071` PASS 후속) — 브랜치 `feat/quality-04-pref-1221`, `ab1e1ff` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/evaluation.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
+  - **E4-04(P3·우선) 도로명 주소 오탐 회귀**: 단독 도로명 패턴을 "도로명 + 독립 번지 숫자"로 재설계했다. 번지 숫자가 한글 단위·조사(`개`·`장`·`분`·`도`·`배`·`단계`·`가지`·`번`·`등분`)나 영문·숫자에 바로 붙으면 주소에서 제외하고, `…으로` 조사·`가로`·`세로`·`바로`·`그대로`·`차례로`·`결과로` 같은 부사/조사 단어는 도로명 후보에서 제외해 조사 `로`+숫자 정상 한국어 문장 12종 오탐을 해소했다(0↔0).
+  - **E4-03(P3) 2글자 도로명·가번지**: 2글자 도로명(`종로` 등)·가번지 형식(`종로3가` 등)·하이픈 번지(`123-4`)를 도로명 주소로 검출하도록 보강했다(E4-04 오탐 0과 균형).
+  - **C4-03(P3) 적용 레코드 없는 결과의 하한**: `EMPTY`·`BASELINE`·`AWAITING_APPROVAL` 결과도 해당 프로젝트의 최초 레코드 `created_at`과 최초 승인 결정 `decided_at` 중 가장 이른 시각을 `evaluated_at` 과거 하한으로 적용해 2019·2020 등 과거 시각을 `RESULT_INVALID`로 차단한다.
+  - **C4-04(P3·회귀) naive `at` TypeError**: 검증 기준 시각(`at`)이 시간대 없는 naive 값이거나 해석 불가하면 offset-aware `evaluated_at`과 비교하기 전에 `RESULT_INVALID`로 fail-closed 처리한다(`validate_evaluation_result`·`apply_evaluation_result`).
+  - **E4-07(P3) 공백 포함 `~`·`:` 구분자**: 구분자 정규화 뷰에서 물결(`~`)·콜론(`:`) 둘레의 공백·탭도 축약해 공백 포함 물결·콜론 구분 휴대전화를 차단한다(시간 범위·타임스탬프·비율 오탐 0 유지).
+  - **F4-03(P3) 요청형 자리표시 추가 변형**: 요청 어미 집합에 `골라요`·`골라줘`·`해줄래요` 등을, 접두·단독 허용 목록에 `맘대로`·`마음대로`·`대충`·`적당히`·`좀`·`추천좀`·`아무렇게나` 등을 추가해 `아무거나 맘대로 해`·`아무거나 추천 좀 해주세요`·`아무거나 골라요`·`아무거나 맘대로`·`아무거나 좀 해`·`아무거나 대충 해`를 `EXAMPLE_FIELD_NOT_CONCRETE`로 거부한다(구체값 오탐 0).
+  - Tests: `tests/test_quality04_preference.py`에 `ResidualP3E404RoadBoundsTests` 5건 추가(총 151건) → 실측 `tests.test_quality04_preference` **151/151 OK**, 전체 `unittest discover` **796/796 OK**, `pytest` **796 passed(203 subtests)**, `tests.test_security` **2/2 OK**, `cli --verify` **6/6 OK**, `--synthetic-report` **3/3·28/28**. 피클 3 프로브 4종 무수정 재실행: `probe_quality04_ab1e1ff_extras.py` **37/37 PASS**(보강 전 31/37, 실패 6항목 전부 해소), `probe_quality04_ff693d0_final.py` **53/53 PASS**, `probe_quality04_6a105e6_extras.py` **52/52 PASS**, `probe_quality04_ae66b38.py` **59/59 PASS**.
+  - 미검증/유지: `origin/main@0bddb7a` 무변경, `TASK 198` 담당(`vooy-1`)·상태(`OPEN`) 무변경, 0원·`STOP=TRUE` 유지, 실제 사용자 취향 데이터·실배포·시트 UI 연동 없음. O-04M·O-05·O-06 관찰과 키 없는 재검증 한계(O-01·O-02·O-03)는 설계 한계로 기록한다.
+
 ## 0.7.18
 - QUALITY-04 **비차단 P3 8건·스키마 버전 메모 마감 패치** (`PKL3-RP-070` PASS 후속) — 브랜치 `feat/quality-04-pref-1221`, `ff693d0` 후속 커밋. 0원·`STOP=TRUE`·네트워크/파일/프로세스 호출 0·`main@0bddb7a` 미변경·`TASK 198` 무수정. 변경 파일: `lab/quality04/schema.py`, `lab/quality04/profile.py`, `lab/quality04/evaluation.py`, `lab/quality04/__init__.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`, `CHANGELOG.md`.
   - **B3-16·B3-17·B3-18(P3) 결과 메타데이터 대조**: `data_origins`를 실제 적용 레코드의 `data_origin` 집합과 대조하고, `excluded`를 `evaluated_at` 시점 저장소의 제외 목록·사유와 순서까지 대조한다. `evaluated_at`이 적용 레코드의 `created_at`·`updated_at`보다 앞서거나 검증 기준 시각보다 300초(`MAX_EVAL_FUTURE_SKEW_SECONDS`)를 넘어 미래면 `RESULT_INVALID`로 차단한다(승인 재승인 재허용 계약 C-08 유지).

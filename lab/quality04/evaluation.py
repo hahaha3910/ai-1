@@ -608,18 +608,49 @@ def validate_evaluation_result(
         if actual_excluded != expected_excluded:
             add_reason(CODE_RESULT_INVALID)
 
-    # P3 B3-18: evaluated_at sanity bounds (past: applied records' creation/last
-    # change; future: small clock-skew allowance past the verification time).
+    # P3 B3-18 / C4-03: evaluated_at sanity bounds (past: applied records'
+    # creation/last change, or for results without applied records the
+    # project's earliest record creation / approval decision; future: small
+    # clock-skew allowance past the verification time).
     # A later approval decision does not invalidate an old result: the existing
     # contract re-allows a revoked-then-approved result (probe ae66b38 C-08).
     if evaluated_dt is not None:
         if any(evaluated_dt < bound for bound in evaluated_lower_bounds):
             add_reason(CODE_RESULT_INVALID)
+        if not applied_entries:
+            project_floor: list[datetime] = []
+            for record in store.list_records(
+                project_id,
+                include_inactive=True,
+                include_hypotheses=True,
+                include_shared=True,
+                include_synthetic=True,
+            ):
+                try:
+                    project_floor.append(datetime.fromisoformat(record["created_at"]))
+                except (TypeError, ValueError):
+                    pass
+            for decision in approval.get("history") or []:
+                if not isinstance(decision, Mapping):
+                    continue
+                decided_at = decision.get("decided_at")
+                if isinstance(decided_at, str) and decided_at:
+                    try:
+                        project_floor.append(datetime.fromisoformat(decided_at))
+                    except (TypeError, ValueError):
+                        pass
+            if project_floor and evaluated_dt < min(project_floor):
+                add_reason(CODE_RESULT_INVALID)
         try:
-            when_dt = datetime.fromisoformat(when)
-        except ValueError:
-            when_dt = None
-        if when_dt is not None and evaluated_dt > when_dt + timedelta(
+            parsed_when = datetime.fromisoformat(when)
+        except (TypeError, ValueError):
+            parsed_when = None
+        if parsed_when is None or parsed_when.tzinfo is None or evaluated_dt.tzinfo is None:
+            # P3 C4-04: a naive/malformed verification time (or evaluated_at)
+            # must fail closed as RESULT_INVALID, not raise TypeError when
+            # offset-naive and offset-aware datetimes are compared.
+            add_reason(CODE_RESULT_INVALID)
+        elif evaluated_dt > parsed_when + timedelta(
             seconds=MAX_EVAL_FUTURE_SKEW_SECONDS
         ):
             add_reason(CODE_RESULT_INVALID)
