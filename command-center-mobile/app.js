@@ -26,16 +26,87 @@
   var STATE_TONES = { waiting: 'tone-warn', working: 'tone-ok', blocked: 'tone-danger', unknown: 'tone-neutral' };
   var TONES = { ok: true, warn: true, danger: true, neutral: true };
 
+  // Each pattern: kind, label, source, flags (default 'g'), optional requires (fast-exit char),
+  // optional compactSource (whitespace-stripped second pass for strong secret prefixes),
+  // optional allowIdentifier (long-token exemptions: git SHA-1/SHA-256, UUID, own msg_id/dedup_key).
   var SENSITIVE_PATTERNS = [
-    { kind: 'api-key', label: 'API 키 의심', source: 'AIza[0-9A-Za-z_\\-]{16,}' },
-    { kind: 'github-token', label: 'GitHub 토큰 의심', source: '(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}' },
-    { kind: 'private-key', label: '개인키 블록 의심', source: '-----BEGIN [A-Z ]*PRIVATE KEY-----' },
-    { kind: 'bearer', label: 'Bearer 토큰 의심', source: 'Bearer[ \\t]+[A-Za-z0-9._\\-]{16,}' },
-    { kind: 'slack-token', label: 'Slack 토큰 의심', source: 'xox[baprs]-[0-9A-Za-z\\-]{10,}' },
-    { kind: 'email', label: '이메일 의심', source: '[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}' },
-    { kind: 'phone-kr', label: '전화번호 의심', source: '\\b01[016789][\\-\\s.]?\\d{3,4}[\\-\\s.]?\\d{4}\\b' },
-    { kind: 'long-token', label: '긴 무작위 토큰 의심', source: '\\b(?=[A-Za-z0-9_\\-]{32,}\\b)(?=[A-Za-z0-9_\\-]*[0-9])[A-Za-z0-9_\\-]{32,}\\b' }
+    {
+      kind: 'api-key',
+      label: 'API 키 의심',
+      source: '(?:AIza[0-9A-Za-z_\\-]{16,}|\\bAKIA[0-9A-Z]{16}|(?<![A-Za-z0-9_\\-])sk-[A-Za-z0-9_\\-]{16,})',
+      flags: 'g',
+      compactSource: '(?:AIza[0-9A-Za-z_\\-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_\\-]{16,})',
+      compactFlags: 'g'
+    },
+    {
+      kind: 'github-token',
+      label: 'GitHub 토큰 의심',
+      source: '(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}',
+      flags: 'g',
+      compactSource: '(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}',
+      compactFlags: 'g'
+    },
+    {
+      kind: 'private-key',
+      label: '개인키 블록 의심',
+      source: '-----BEGIN (?:PGP PRIVATE KEY BLOCK|[A-Z ]*PRIVATE KEY)-----',
+      flags: 'gi',
+      compactSource: '-----BEGIN(?:PGP[A-Z]*PRIVATEKEY(?:BLOCK)?|[A-Z]*PRIVATEKEY)-----',
+      compactFlags: 'gi'
+    },
+    {
+      kind: 'bearer',
+      label: 'Bearer 토큰 의심',
+      source: 'Bearer[ \\t]+[A-Za-z0-9._\\-]{16,}',
+      flags: 'gi',
+      compactSource: 'Bearer(?=[A-Za-z0-9._\\-]*[0-9])[A-Za-z0-9._\\-]{16,}',
+      compactFlags: 'gi'
+    },
+    {
+      kind: 'slack-token',
+      label: 'Slack 토큰 의심',
+      source: 'xox[baprs]-[0-9A-Za-z\\-]{10,}',
+      flags: 'g',
+      compactSource: 'xox[baprs]-[0-9A-Za-z\\-]{10,}',
+      compactFlags: 'g'
+    },
+    {
+      kind: 'email',
+      label: '이메일 의심',
+      // Bounded local/domain quantifiers avoid O(n^2) backtracking; requires '@' fast-exit.
+      source: '[A-Za-z0-9._%+\\-]{1,64}@[A-Za-z0-9.\\-]{1,255}\\.[A-Za-z]{2,24}',
+      flags: 'g',
+      requires: '@'
+    },
+    {
+      kind: 'phone-kr',
+      label: '전화번호 의심',
+      source: '(?:\\+82[\\-\\s.]?0?1[016789][\\-\\s.]?\\d{3,4}[\\-\\s.]?\\d{4}|\\+82[\\-\\s.]?0?2[\\-\\s.]?\\d{3,4}[\\-\\s.]?\\d{4}|\\b01[016789][\\-\\s.]?\\d{3,4}[\\-\\s.]?\\d{4}|\\b02[\\-\\s.]?\\d{3,4}[\\-\\s.]?\\d{4})\\b',
+      flags: 'g'
+    },
+    {
+      kind: 'long-token',
+      label: '긴 무작위 토큰 의심',
+      source: '\\b(?=[A-Za-z0-9_\\-]{32,}\\b)(?=[A-Za-z0-9_\\-]*[0-9])[A-Za-z0-9_\\-]{32,}\\b',
+      flags: 'g',
+      allowIdentifier: true
+    }
   ];
+
+  // Structurally public identifiers and this app's own generated ids are not secrets.
+  // Known secret prefixes (sk-, ghp_, AIza, AKIA, xox*, Bearer ...) never match these.
+  var ALLOWED_IDENTIFIER_PATTERNS = [
+    /^[0-9a-fA-F]{40}$/,
+    /^[0-9a-fA-F]{64}$/,
+    /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
+    /^USER-MSG-[0-9]{8}-[0-9]{4}-(?:STATUS_CHECK|PAUSE_ALL|APPROVE_MERGE|ASSIGN_TASK|CUSTOM)(?:-[0-9]+)?$/,
+    /^user-msg-[0-9]{8}-[0-9]{4}-(?:status_check|pause_all|approve_merge|assign_task|custom)(?:-[0-9]+)?$/
+  ];
+
+  var INVISIBLE_CHAR_RE = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
+  var FULLWIDTH_CHAR_RE = /[\uFF01-\uFF5E]/g;
+  var CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/g;
+  var commandSequence = { key: '', count: 0 };
 
   var COMMAND_TYPES = {
     STATUS_CHECK: { label: 'STATUS_CHECK — 현황 확인', detailOptional: true, detailLabel: '추가 확인 사항 (선택)', needsAssignee: false, needsMergeRef: false },
@@ -130,27 +201,81 @@
     return s.slice(0, 4) + '••••••';
   }
 
-  function scanSensitiveText(text) {
-    var findings = [];
-    var src = String(text === undefined || text === null ? '' : text);
+  function normalizeForScan(text) {
+    var s = String(text === undefined || text === null ? '' : text);
+    s = s.replace(INVISIBLE_CHAR_RE, '');
+    s = s.replace(FULLWIDTH_CHAR_RE, function (ch) {
+      return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
+    });
+    return s.replace(/\u3000/g, ' ');
+  }
+
+  function isAllowedIdentifier(token) {
+    for (var i = 0; i < ALLOWED_IDENTIFIER_PATTERNS.length; i++) {
+      if (ALLOWED_IDENTIFIER_PATTERNS[i].test(token)) return true;
+    }
+    return false;
+  }
+
+  function collectSensitiveMatches(findings, seen, text, compact) {
     for (var i = 0; i < SENSITIVE_PATTERNS.length; i++) {
       var p = SENSITIVE_PATTERNS[i];
-      var re = new RegExp(p.source, 'g');
+      var source = compact ? p.compactSource : p.source;
+      if (!source) continue;
+      if (!compact && p.requires && text.indexOf(p.requires) < 0) continue;
+      var re = new RegExp(source, compact ? (p.compactFlags || p.flags || 'g') : (p.flags || 'g'));
       var m;
-      while ((m = re.exec(src)) !== null) {
+      while ((m = re.exec(text)) !== null) {
         if (m[0] === '') { re.lastIndex += 1; continue; }
-        findings.push({ kind: p.kind, label: p.label, preview: maskPreview(m[0]) });
-        if (findings.length >= 20) return findings;
+        if (p.allowIdentifier && isAllowedIdentifier(m[0])) continue;
+        var preview = maskPreview(m[0]);
+        var key = p.kind + '|' + preview;
+        if (!hasOwn(seen, key)) {
+          seen[key] = true;
+          findings.push({ kind: p.kind, label: p.label, preview: preview });
+          if (findings.length >= 20) return findings;
+        }
       }
     }
     return findings;
   }
 
+  function scanSensitiveText(text) {
+    var findings = [];
+    var seen = Object.create(null);
+    var src = String(text === undefined || text === null ? '' : text);
+    collectSensitiveMatches(findings, seen, src, false);
+    if (findings.length >= 20) return findings;
+    // Second pass on zero-width-stripped / full-width-folded text (ZWSP split, 전각 digits).
+    var normalized = normalizeForScan(src);
+    if (normalized !== src) {
+      collectSensitiveMatches(findings, seen, normalized, false);
+      if (findings.length >= 20) return findings;
+    }
+    // Third pass on whitespace-stripped text, strong secret prefixes only (token split by space).
+    var compact = normalized.replace(/\s+/g, '');
+    if (compact !== normalized) {
+      collectSensitiveMatches(findings, seen, compact, true);
+    }
+    return findings;
+  }
+
   function redactSensitive(value) {
-    var out = String(value === undefined || value === null ? '' : value);
+    var out = normalizeForScan(value);
     for (var i = 0; i < SENSITIVE_PATTERNS.length; i++) {
       var p = SENSITIVE_PATTERNS[i];
-      out = out.replace(new RegExp(p.source, 'g'), '[차단:' + p.kind + ']');
+      if (p.requires && out.indexOf(p.requires) < 0) continue;
+      out = out.replace(new RegExp(p.source, p.flags || 'g'), function (match) {
+        if (p.allowIdentifier && isAllowedIdentifier(match)) return match;
+        return '[차단:' + p.kind + ']';
+      });
+    }
+    var compact = out.replace(/\s+/g, '');
+    if (compact !== out) {
+      var compactFindings = [];
+      var compactSeen = Object.create(null);
+      collectSensitiveMatches(compactFindings, compactSeen, compact, true);
+      if (compactFindings.length > 0) return '[차단:' + compactFindings[0].kind + ']';
     }
     return out;
   }
@@ -159,7 +284,8 @@
 
   function cleanText(value, maxLen) {
     if (typeof value !== 'string' && typeof value !== 'number') return '';
-    var s = redactSensitive(String(value)).replace(/\s+/g, ' ').trim();
+    var s = String(value).replace(CONTROL_CHAR_RE, ' ');
+    s = redactSensitive(s).replace(/\s+/g, ' ').trim();
     return s.slice(0, maxLen || 500);
   }
 
@@ -180,6 +306,19 @@
 
   function sliceItems(value, limit) {
     return Array.isArray(value) ? value.slice(0, limit) : [];
+  }
+
+  function sortNewestFirst(items, timeKey) {
+    items.sort(function (a, b) {
+      var av = parseTime(a[timeKey]);
+      var bv = parseTime(b[timeKey]);
+      if (isNaN(av) && isNaN(bv)) return 0;
+      if (isNaN(av)) return 1;
+      if (isNaN(bv)) return -1;
+      if (bv === av) return 0;
+      return bv > av ? 1 : -1;
+    });
+    return items;
   }
 
   function sanitizeSnapshot(raw) {
@@ -233,31 +372,41 @@
     });
     snap.agents = agents;
 
+    // Sort newest-first BEFORE the MAX_ITEMS cap so an oldest-first input never
+    // drops the latest tasks/messages (PKL3 D-16/D-17).
     var tasks = [];
-    sliceItems(getOwn(raw, 'tasks', null), MAX_ITEMS.tasks).forEach(function (r) {
-      if (!isRecord(r)) return;
-      var t = Object.create(null);
-      t.id = cleanId(getOwn(r, 'id', ''));
-      t.title = cleanText(getOwn(r, 'title', ''), 160);
-      t.owner = cleanId(getOwn(r, 'owner', ''));
-      t.status = cleanText(getOwn(r, 'status', ''), 24);
-      t.updated_at = cleanText(getOwn(r, 'updated_at', ''), 40);
-      tasks.push(t);
-    });
-    snap.tasks = tasks;
+    var rawTasks = getOwn(raw, 'tasks', null);
+    if (Array.isArray(rawTasks)) {
+      for (var ti = 0; ti < rawTasks.length; ti++) {
+        var tr = rawTasks[ti];
+        if (!isRecord(tr)) continue;
+        var t = Object.create(null);
+        t.id = cleanId(getOwn(tr, 'id', ''));
+        t.title = cleanText(getOwn(tr, 'title', ''), 160);
+        t.owner = cleanId(getOwn(tr, 'owner', ''));
+        t.status = cleanText(getOwn(tr, 'status', ''), 24);
+        t.updated_at = cleanText(getOwn(tr, 'updated_at', ''), 40);
+        tasks.push(t);
+      }
+    }
+    snap.tasks = sortNewestFirst(tasks, 'updated_at').slice(0, MAX_ITEMS.tasks);
 
     var messages = [];
-    sliceItems(getOwn(raw, 'messages', null), MAX_ITEMS.messages).forEach(function (r) {
-      if (!isRecord(r)) return;
-      var m = Object.create(null);
-      m.id = cleanId(getOwn(r, 'id', ''));
-      m.time = cleanText(getOwn(r, 'time', ''), 40);
-      m.sender = cleanId(getOwn(r, 'sender', ''));
-      m.subject = cleanText(getOwn(r, 'subject', ''), 160);
-      m.text = cleanText(getOwn(r, 'text', ''), 400);
-      messages.push(m);
-    });
-    snap.messages = messages;
+    var rawMessages = getOwn(raw, 'messages', null);
+    if (Array.isArray(rawMessages)) {
+      for (var mi = 0; mi < rawMessages.length; mi++) {
+        var mr = rawMessages[mi];
+        if (!isRecord(mr)) continue;
+        var m = Object.create(null);
+        m.id = cleanId(getOwn(mr, 'id', ''));
+        m.time = cleanText(getOwn(mr, 'time', ''), 40);
+        m.sender = cleanId(getOwn(mr, 'sender', ''));
+        m.subject = cleanText(getOwn(mr, 'subject', ''), 160);
+        m.text = cleanText(getOwn(mr, 'text', ''), 400);
+        messages.push(m);
+      }
+    }
+    snap.messages = sortNewestFirst(messages, 'time').slice(0, MAX_ITEMS.messages);
 
     return snap;
   }
@@ -336,6 +485,13 @@
     var days = Math.floor(hours / 24);
     if (days < 30) return days + '일 전';
     return Math.floor(days / 30) + '개월 전';
+  }
+
+  function nextCommandSuffix(stamp, type) {
+    var key = stamp + '|' + type;
+    if (commandSequence.key === key) commandSequence.count += 1;
+    else { commandSequence.key = key; commandSequence.count = 1; }
+    return commandSequence.count > 1 ? '-' + commandSequence.count : '';
   }
 
   function kstParts(date) {
@@ -537,8 +693,8 @@
       return { task: t, ms: ms, age: isNaN(ms) ? NaN : refMs - ms };
     });
     items.sort(function (a, b) {
-      var aStale = !isNaN(a.age) && a.age > STALE_AFTER_MS;
-      var bStale = !isNaN(b.age) && b.age > STALE_AFTER_MS;
+      var aStale = !isNaN(a.age) && a.age >= STALE_AFTER_MS;
+      var bStale = !isNaN(b.age) && b.age >= STALE_AFTER_MS;
       if (aStale !== bStale) return aStale ? -1 : 1;
       var bv = isNaN(b.ms) ? -Infinity : b.ms;
       var av = isNaN(a.ms) ? -Infinity : a.ms;
@@ -547,7 +703,7 @@
     });
     var staleCount = 0;
     items.forEach(function (it) {
-      if (!isNaN(it.age) && it.age > STALE_AFTER_MS) staleCount += 1;
+      if (!isNaN(it.age) && it.age >= STALE_AFTER_MS) staleCount += 1;
     });
     setText(summary, '3일 이상 오래된 업무 ' + staleCount + '건 / 전체 ' + items.length + '건 (스냅샷 시각 기준)');
     if (!items.length) {
@@ -556,7 +712,7 @@
     }
     items.forEach(function (it) {
       var t = it.task;
-      var stale = !isNaN(it.age) && it.age > STALE_AFTER_MS;
+      var stale = !isNaN(it.age) && it.age >= STALE_AFTER_MS;
       var li = el('li', 'card task-card' + (stale ? ' is-stale' : ''));
       var row = el('div', 'row-between');
       row.appendChild(el('strong', 'task-title', t.title || '(제목 없음) ' + t.id));
@@ -835,8 +991,11 @@
     body = body.replace(/\s+/g, ' ').trim().slice(0, 600);
 
     var t = kstParts(now instanceof Date ? now : new Date());
+    // Repeated same-minute, same-type builds get a -2, -3 ... suffix so msg_id and
+    // dedup_key stay unique; the first build keeps the original format (PKL3 C-13).
+    var suffix = nextCommandSuffix(t.stamp, type);
     var row = Object.create(null);
-    row.msg_id = 'USER-MSG-' + t.stamp + '-' + type;
+    row.msg_id = 'USER-MSG-' + t.stamp + '-' + type + suffix;
     row.created_at = t.created;
     row.sender_id = 'user';
     row.target_id = target;
@@ -844,7 +1003,7 @@
     row.msg_type = 'USER';
     row.content = body;
     row.round_count = '0';
-    row.dedup_key = 'user-msg-' + t.stamp + '-' + type.toLowerCase();
+    row.dedup_key = 'user-msg-' + t.stamp + '-' + type.toLowerCase() + suffix;
 
     return {
       ok: true,

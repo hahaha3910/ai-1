@@ -124,6 +124,18 @@ def _synthetic_secret(kind: str) -> str:
     raise ValueError(kind)
 
 
+# Built at runtime so the repository secret scan never sees a literal long hex token.
+def _hex40() -> str:
+    return "0123456789abcdef" * 2 + "01234567"
+
+
+def _hex64() -> str:
+    return "0123456789abcdef" * 4
+
+
+SYN_UUID = "123e4567-e89b-12d3-a456-426614174000"
+
+
 class CommandCenterMobileStaticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -229,7 +241,7 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
             self.assertIn("'" + kind + "'", self.js, kind)
         # Import is blocked before JSON parsing; findings never carry the raw value.
         self.assertIn("if (findings.length > 0)", self.js)
-        self.assertIn("preview: maskPreview(m[0])", self.js)
+        self.assertIn("var preview = maskPreview(m[0])", self.js)
 
     def test_refresh_timer_and_gate_copy(self):
         self.assertIn("5 * 60 * 1000", self.js)
@@ -297,7 +309,7 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         stale = 0
         for task in sample["tasks"]:
             updated = datetime.fromisoformat(task["updated_at"])
-            if gen - updated > timedelta(days=3):
+            if gen - updated >= timedelta(days=3):
                 stale += 1
         self.assertEqual(stale, 2)
 
@@ -345,6 +357,43 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
             self.assertIn(keyword, self.readme, keyword)
         self.assertNotRegex(self.readme, r"https?://")
         self.assertNotRegex(self.readme, r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+        # PKL2 P3-02: the old "works as a single file" wording must be gone.
+        self.assertNotIn("파일 하나만으로", self.readme)
+        self.assertIn("3개 파일", self.readme)
+        for name in ("index.html", "styles.css", "app.js"):
+            self.assertIn(name, self.readme)
+
+    def test_p3_hardening_sources_present(self):
+        # 1) Email O(n^2) guard: bounded quantifiers + '@' fast-exit.
+        self.assertIn("requires: '@'", self.js)
+        self.assertIn("{1,64}@", self.js)
+        self.assertIn("{1,255}", self.js)
+        self.assertIn("text.indexOf(p.requires) < 0", self.js)
+        # 2) long-token exemptions (git SHA / SHA-256 / UUID / own msg_id) and secret prefixes.
+        self.assertIn("function isAllowedIdentifier", self.js)
+        self.assertIn("ALLOWED_IDENTIFIER_PATTERNS", self.js)
+        self.assertIn("USER-MSG-[0-9]{8}-[0-9]{4}", self.js)
+        self.assertIn("user-msg-[0-9]{8}-[0-9]{4}", self.js)
+        self.assertIn("AKIA[0-9A-Z]{16}", self.js)
+        self.assertIn("sk-[A-Za-z0-9_", self.js)
+        # 3) Sensitive pattern strengthening (case-insensitive, PGP, +82/02, normalization).
+        self.assertIn("PGP PRIVATE KEY BLOCK", self.js)
+        self.assertIn("flags: 'gi'", self.js)
+        self.assertIn("+82", self.js)
+        self.assertIn("function normalizeForScan", self.js)
+        self.assertIn("\\u200B", self.js)
+        self.assertIn("\\uFF01-\\uFF5E", self.js)
+        # 4) 3-day boundary is inclusive (>= 72h).
+        self.assertIn("age >= STALE_AFTER_MS", self.js)
+        self.assertNotIn("age > STALE_AFTER_MS", self.js)
+        # 5) Sort newest-first before the MAX_ITEMS slice for tasks and messages.
+        self.assertIn("function sortNewestFirst", self.js)
+        self.assertIn("sortNewestFirst(tasks, 'updated_at').slice(0, MAX_ITEMS.tasks)", self.js)
+        self.assertIn("sortNewestFirst(messages, 'time').slice(0, MAX_ITEMS.messages)", self.js)
+        # 6) Control characters stripped and same-minute suffix counter present.
+        self.assertIn("\\u0000-\\u001F\\u007F", self.js)
+        self.assertIn("function nextCommandSuffix", self.js)
+        self.assertIn("commandSequence", self.js)
 
 
 @unittest.skipIf(sync_playwright is None, PW_SKIP_REASON)
@@ -715,6 +764,287 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
                     self.assertTrue(url.startswith("file://"), url)
                 self.assertEqual(errors, [])
         self.assertNotEqual(seen_bg["dark"], seen_bg["light"])
+
+    def test_09_email_scan_fast_and_bounded(self):
+        _ctx, page, _requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        result = page.evaluate(
+            """() => {
+                const scan = window.CommandCenterMobile.scanSensitiveText;
+                const t0 = performance.now();
+                const longPlain = scan('a'.repeat(200000));
+                const t1 = performance.now();
+                const longAt = scan('a'.repeat(80000) + '@' + 'b'.repeat(80000));
+                const t2 = performance.now();
+                return {
+                    plainCount: longPlain.length,
+                    plainMs: t1 - t0,
+                    atCount: longAt.length,
+                    atMs: t2 - t1
+                };
+            }"""
+        )
+        self.assertEqual(result["plainCount"], 0)
+        self.assertEqual(result["atCount"], 0)
+        self.assertLess(result["plainMs"], 1000, result)
+        self.assertLess(result["atMs"], 2000, result)
+
+        # A synthetic email is still detected by the bounded pattern.
+        email = _synthetic_secret("email")
+        kinds = page.evaluate(
+            "text => window.CommandCenterMobile.scanSensitiveText(text).map(f => f.kind)",
+            "연락 " + email,
+        )
+        self.assertEqual(kinds, ["email"])
+
+        # A large alphanumeric paste without '@' scans fast and fails as JSON, not as a block.
+        status = page.evaluate(
+            "text => { const r = window.CommandCenterMobile.parseSnapshotText(text); "
+            "return {blocked: r.blocked, ok: r.ok}; }",
+            "a" * 60000,
+        )
+        self.assertEqual(status, {"blocked": False, "ok": False})
+        self.assertEqual(errors, [])
+
+    def test_10_sha_uuid_and_own_ids_not_flagged_but_secrets_are(self):
+        _ctx, page, _requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        h40 = _hex40()
+        h64 = _hex64()
+        own_id = "USER-MSG-20261222-0130-STATUS_CHECK-2"
+        own_dedup = "user-msg-20261222-0130-status_check-2"
+        exempt_text = " ".join([
+            h40,
+            h64,
+            SYN_UUID,
+            "USER-MSG-20261222-0130-STATUS_CHECK",
+            own_dedup,
+        ])
+        found = page.evaluate(
+            "text => window.CommandCenterMobile.scanSensitiveText(text).map(f => f.kind)",
+            exempt_text,
+        )
+        self.assertEqual(found, [])
+
+        payload = json.loads(self._sample_text)
+        payload["tracks"][0]["note"] = "커밋 " + h40
+        payload["agents"][0]["note"] = "해시 " + h64
+        payload["messages"][0]["subject"] = "UUID " + SYN_UUID
+        payload["messages"][0]["text"] = "msg_id " + own_id + " dedup " + own_dedup
+        self.open_sample(page, json.dumps(payload, ensure_ascii=False))
+        self.wait_for_tracks(page, 4)
+        self.assertFalse(page.locator("#blockedBanner").is_visible())
+        body = page.inner_text("body")
+        self.assertIn(h40, body)
+        self.assertIn(h64, body)
+        self.assertIn(SYN_UUID, body)
+        self.assertIn(own_id, body)
+
+        # Secret prefixes and non-exempt tokens are still blocked.
+        secret_cases = [
+            ("sk" + "-" + "AbCdEf0123456789xyzXYZ01", "api-key"),
+            ("gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "github-token"),
+            ("AK" + "IA" + "IOSFODNN7EXAMPL1", "api-key"),
+            ("AbCdEf12" * 4, "long-token"),
+            ("ab12" * 10 + "c", "long-token"),
+        ]
+        for text, expected_kind in secret_cases:
+            kinds = page.evaluate(
+                "text => window.CommandCenterMobile.scanSensitiveText(text).map(f => f.kind)",
+                text,
+            )
+            self.assertIn(expected_kind, kinds, text)
+        self.assertEqual(errors, [])
+
+    def test_11_sensitive_pattern_variants(self):
+        _ctx, page, _requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        bearer_token = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8"
+        variants = [
+            ("bearer " + bearer_token, "bearer"),
+            ("-----be" + "gin rsa private " + "key-----", "private-key"),
+            ("-----BE" + "GIN PGP PRIVATE KEY BLOCK-----", "private-key"),
+            ("-----be" + "gin pgp private key block-----", "private-key"),
+            ("+82 " + "10-" + "1234-" + "5678", "phone-kr"),
+            ("+82 " + "2-" + "123-" + "4567", "phone-kr"),
+            ("0" + "2-" + "123-" + "4567", "phone-kr"),
+            ("0" + "10-" + "1234-" + "5678", "phone-kr"),
+            ("\uff10\uff11\uff10\uff0d\uff11\uff12\uff13\uff14\uff0d\uff15\uff16\uff17\uff18", "phone-kr"),
+            ("AK" + "IA" + "IOSFODNN7EXAMPL1", "api-key"),
+            ("gh" + "p_" + "ABCDEFGH" + "\u200b" + "IJKLMNOPQRSTUVWX123456", "github-token"),
+            ("gh" + "p_" + "ABCDEFGH" + " " + "IJKLMNOPQRSTUVWX123456", "github-token"),
+            ("sk" + "-" + "AbCdEf0123456789xyzXYZ01", "api-key"),
+        ]
+        for text, expected_kind in variants:
+            kinds = page.evaluate(
+                "text => window.CommandCenterMobile.scanSensitiveText(text).map(f => f.kind)",
+                text,
+            )
+            self.assertIn(expected_kind, kinds, repr(text))
+
+        # Integration: a lowercase bearer token in a snapshot blocks the load.
+        bad = json.loads(self._sample_text)
+        bad["messages"][0]["text"] = "토큰 테스트 bearer " + bearer_token
+        page.fill("#snapshotInput", json.dumps(bad, ensure_ascii=False))
+        page.click("#snapshotLoadBtn")
+        self.assertTrue(page.locator("#blockedBanner").is_visible())
+        self.assertIn("Bearer", page.inner_text("#blockedBanner"))
+        self.assertNotIn(bearer_token, page.inner_text("body"))
+        self.assertEqual(page.locator(".track-card").count(), 0)
+        self.assertEqual(errors, [])
+
+    def test_12_stale_boundary_and_newest_retained_after_cap(self):
+        _ctx, page, _requests, errors = self.new_page()
+        # Exactly 72h is stale; 1 second younger is not.
+        boundary = json.loads(self._sample_text)
+        boundary["generated_at"] = "2026-12-22T00:54:00+09:00"
+        boundary["tasks"] = [
+            {
+                "id": "syn-task-exact",
+                "title": "정확히 72시간 업무",
+                "owner": "syn-agent-01",
+                "status": "OPEN",
+                "updated_at": "2026-12-19T00:54:00+09:00",
+            },
+            {
+                "id": "syn-task-under",
+                "title": "72시간 미만 업무",
+                "owner": "syn-agent-01",
+                "status": "OPEN",
+                "updated_at": "2026-12-19T00:54:01+09:00",
+            },
+        ]
+        self.open_sample(page, json.dumps(boundary, ensure_ascii=False))
+        page.locator(".task-card").nth(1).wait_for()
+        self.assertEqual(page.locator(".task-card.is-stale").count(), 1)
+        self.assertIn("3일 이상 오래된 업무 1건 / 전체 2건", page.inner_text("#staleSummary"))
+        stale_text = page.locator(".task-card.is-stale").inner_text()
+        self.assertIn("정확히 72시간 업무", stale_text)
+        self.assertIn("3일+ · 3일 경과", stale_text)
+        under_text = page.locator(".task-card", has_text="72시간 미만 업무").inner_text()
+        self.assertNotIn("3일+", under_text)
+
+        # Oldest-first 205 tasks / 205 messages must keep the newest 200 after the cap.
+        big = json.loads(self._sample_text)
+        tasks = []
+        tbase = datetime(2026, 12, 19, 0, 0, tzinfo=KST)
+        for idx in range(205):
+            tasks.append(
+                {
+                    "id": "syn-task-%03d" % idx,
+                    "title": "과제 %03d" % idx,
+                    "owner": "syn-agent-01",
+                    "status": "OPEN",
+                    "updated_at": (tbase + timedelta(minutes=idx)).isoformat(),
+                }
+            )
+        messages = []
+        mbase = datetime(2026, 12, 20, 0, 0, tzinfo=KST)
+        for idx in range(205):
+            messages.append(
+                {
+                    "id": "syn-msg-%03d" % idx,
+                    "time": (mbase + timedelta(minutes=idx)).isoformat(),
+                    "sender": "syn-agent-01",
+                    "subject": "메시지 %03d" % idx,
+                    "text": "본문 %03d" % idx,
+                }
+            )
+        big["tasks"] = tasks
+        big["messages"] = messages
+        keep = page.evaluate(
+            """text => {
+                const r = window.CommandCenterMobile.parseSnapshotText(text);
+                if (!r.ok) return {ok: false, error: r.error};
+                const t = r.snapshot.tasks, m = r.snapshot.messages;
+                return {
+                    ok: true,
+                    taskCount: t.length,
+                    taskFirst: t[0].title,
+                    taskHasNewest: t.some(x => x.title === '과제 204'),
+                    taskHasOldest: t.some(x => x.title === '과제 000'),
+                    msgCount: m.length,
+                    msgHasNewest: m.some(x => x.subject === '메시지 204'),
+                    msgHasOldest: m.some(x => x.subject === '메시지 000')
+                };
+            }""",
+            json.dumps(big, ensure_ascii=False),
+        )
+        self.assertTrue(keep["ok"], keep)
+        self.assertEqual(keep["taskCount"], 200)
+        self.assertEqual(keep["taskFirst"], "과제 204")
+        self.assertTrue(keep["taskHasNewest"])
+        self.assertFalse(keep["taskHasOldest"])
+        self.assertEqual(keep["msgCount"], 200)
+        self.assertTrue(keep["msgHasNewest"])
+        self.assertFalse(keep["msgHasOldest"])
+        self.assertEqual(errors, [])
+
+    def test_13_command_control_chars_and_same_minute_suffix(self):
+        _ctx, page, requests, errors = self.new_page()
+        page.goto(INDEX.as_uri(), wait_until="load")
+        res = page.evaluate(
+            """() => {
+                const build = window.CommandCenterMobile.buildCommand;
+                const scan = window.CommandCenterMobile.scanSensitiveText;
+                const d1 = new Date('2030-01-01T00:15:10+09:00');
+                const d1b = new Date('2030-01-01T00:15:50+09:00');
+                const d2 = new Date('2030-01-01T00:16:00+09:00');
+                const base = { type: 'STATUS_CHECK', target: 'ALL', assignee: '', mergeRef: '', detail: '' };
+                const a = build(base, d1);
+                const b = build(base, d1b);
+                const c = build(base, d1b);
+                const n = build(base, d2);
+                const other = build({ type: 'PAUSE_ALL', target: 'ALL', assignee: '', mergeRef: '', detail: '' }, d1);
+                const dirty = build({
+                    type: 'CUSTOM', target: 'ALL', assignee: '', mergeRef: '',
+                    detail: '점검\u0000\u001b[31m중\u0007\u007f입니다'
+                }, d2);
+                return {
+                    ok: a.ok && b.ok && c.ok && n.ok && other.ok && dirty.ok,
+                    ids: [a.row.msg_id, b.row.msg_id, c.row.msg_id, n.row.msg_id, other.row.msg_id],
+                    dedups: [a.row.dedup_key, b.row.dedup_key, c.row.dedup_key, n.row.dedup_key],
+                    scanIds: [
+                        scan(a.row.msg_id).length,
+                        scan(b.row.msg_id).length,
+                        scan(b.row.dedup_key).length,
+                        scan(c.row.msg_id).length
+                    ],
+                    dirtyContent: dirty.row.content,
+                    dirtyHasControl: /[\u0000-\u001f\u007f]/.test(dirty.row.content),
+                    dirtyJsonControl: /[\u0000-\u001f\u007f]/.test(dirty.jsonLine)
+                };
+            }"""
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ids"][0], "USER-MSG-20300101-0015-STATUS_CHECK")
+        self.assertEqual(res["ids"][1], "USER-MSG-20300101-0015-STATUS_CHECK-2")
+        self.assertEqual(res["ids"][2], "USER-MSG-20300101-0015-STATUS_CHECK-3")
+        self.assertEqual(res["ids"][3], "USER-MSG-20300101-0016-STATUS_CHECK")
+        self.assertEqual(res["ids"][4], "USER-MSG-20300101-0015-PAUSE_ALL")
+        self.assertEqual(res["dedups"][0], "user-msg-20300101-0015-status_check")
+        self.assertEqual(res["dedups"][1], "user-msg-20300101-0015-status_check-2")
+        self.assertEqual(res["dedups"][2], "user-msg-20300101-0015-status_check-3")
+        self.assertEqual(res["dedups"][3], "user-msg-20300101-0016-status_check")
+        self.assertEqual(res["scanIds"], [0, 0, 0, 0])
+        self.assertFalse(res["dirtyHasControl"])
+        self.assertFalse(res["dirtyJsonControl"])
+        self.assertIn("점검", res["dirtyContent"])
+        self.assertIn("입니다", res["dirtyContent"])
+
+        # Control characters in snapshot fields are stripped before rendering too.
+        payload = json.loads(self._sample_text)
+        payload["tracks"][0]["name"] = "트랙\u0000\u001b[31m오염\u0007\u007f시도"
+        self.open_sample(page, json.dumps(payload, ensure_ascii=False))
+        self.wait_for_tracks(page, 4)
+        track_title = page.locator(".track-card h3").first.text_content()
+        self.assertIsNone(re.search(r"[\u0000-\u001f\u007f]", track_title), repr(track_title))
+        self.assertIn("트랙", track_title)
+        self.assertIn("오염", track_title)
+
+        for url in requests:
+            self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
