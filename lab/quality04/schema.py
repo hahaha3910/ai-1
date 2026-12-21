@@ -1,0 +1,403 @@
+"""Schemas and validators for the QUALITY-04 explicit preference profile.
+
+Only explicit, choice-based user selections are accepted.  Free text is
+optional, bounded (<=120 chars) and scanned for personal data before it is
+stored.  Inference from conversations is never part of this schema.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any, Mapping
+
+from lab.errors import ValidationError
+
+RECORD_SCHEMA = "quality-04-preference-record/1"
+FORM_SCHEMA = "quality-04-input-form/1"
+EXAMPLE_REQUEST_SCHEMA = "quality-04-example-request/1"
+
+SCHEMA_VERSION = "quality-04-preference-profile/1"
+
+# --- preference domains (TASK 198: 디자인 스타일·가독성·기능 완성도·영상 연출/일관성) ---
+DOMAINS = (
+    "design_style",
+    "readability",
+    "feature_completeness",
+    "video_direction",
+    "video_consistency",
+)
+
+DOMAIN_LABELS = {
+    "design_style": "디자인 스타일",
+    "readability": "가독성",
+    "feature_completeness": "기능 완성도",
+    "video_direction": "영상 연출",
+    "video_consistency": "영상 일관성",
+}
+
+OPTION_SETS: dict[str, tuple[tuple[str, str], ...]] = {
+    "design_style": (
+        ("clean_minimal", "여백 중심의 단순 구성"),
+        ("structured_grid", "격자·카드형 정보 구조"),
+        ("editorial_typographic", "타이포그래피 중심 편집 구성"),
+        ("bold_high_contrast", "강한 대비의 굵은 강조"),
+        ("soft_muted", "낮은 채도와 부드러운 색조"),
+    ),
+    "readability": (
+        ("short_sentences", "짧은 문장으로 끊어 쓰기"),
+        ("bullet_first", "핵심을 먼저 글머리로 정리"),
+        ("large_type", "큰 글자와 넉넉한 줄 간격"),
+        ("clear_heading_levels", "제목 단계를 분명히 구분"),
+        ("plain_terms", "어려운 용어를 쉬운 말로 풀기"),
+    ),
+    "feature_completeness": (
+        ("offline_first", "연결 없이도 핵심 기능 동작"),
+        ("explicit_error_states", "오류 상태를 숨기지 않고 안내"),
+        ("step_by_step_wizard", "단계별 진행 안내"),
+        ("single_screen_summary", "한 화면에 요약 우선"),
+        ("before_after_compare", "전후 비교 화면 제공"),
+    ),
+    "video_direction": (
+        ("fast_cuts", "짧고 빠른 컷 전환"),
+        ("measured_pacing", "여유 있는 호흡의 전개"),
+        ("caption_emphasis", "자막으로 핵심 강조"),
+        ("narration_led", "내레이션 중심 전개"),
+        ("silent_readable", "소리 없이도 이해되는 구성"),
+    ),
+    "video_consistency": (
+        ("fixed_character_anchor", "캐릭터 기준 시트 고정"),
+        ("consistent_color_palette", "색 팔레트 일관 유지"),
+        ("same_camera_grammar", "같은 카메라 문법 반복"),
+        ("recurring_title_layout", "제목 배치 템플릿 반복"),
+        ("strict_shot_duration", "컷 길이 규칙 유지"),
+    ),
+}
+
+REASON_CODES = (
+    ("clarity", "알아보기 쉬워서"),
+    ("speed", "빨리 이해돼서"),
+    ("trust", "믿음이 가서"),
+    ("aesthetics", "보기 좋아서"),
+    ("consistency", "매번 같아서"),
+    ("accessibility", "접근성이 좋아서"),
+    ("other_text", "직접 적은 이유(짧게)"),
+)
+
+POLARITIES = ("prefer", "avoid")
+POLARITY_LABELS = {"prefer": "선호", "avoid": "비선호"}
+
+CONFIRMED = "CONFIRMED"
+HYPOTHESIS = "HYPOTHESIS"
+CONFIRMATION_STATES = (CONFIRMED, HYPOTHESIS)
+
+ORIGIN_USER = "user_explicit_selection"
+ORIGIN_SYNTHETIC = "synthetic_fixture"
+DATA_ORIGINS = (ORIGIN_USER, ORIGIN_SYNTHETIC)
+
+# --- example request media types and required context fields ---
+# TASK / GPT-MSG-1221-ALL-APPROVED: 영상·글·이미지·UI 예시 요청 시
+# 상황/대상/사용처/목적/활용법 구체화 필드 포함.
+MEDIA_TYPES = ("video", "text", "image", "ui")
+MEDIA_TYPE_LABELS = {"video": "영상", "text": "글", "image": "이미지", "ui": "UI"}
+
+EXAMPLE_CONTEXT_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("situation", "상황", "어떤 상황에서 쓰는 예시인지"),
+    ("subject", "대상", "누구에게, 또는 무엇을 대상으로 하는지"),
+    ("usage", "사용처", "어디에 붙이거나 어디서 쓰는지"),
+    ("purpose", "목적", "이 예시로 무엇을 이루려는지"),
+    ("application", "활용법", "예시를 받은 뒤 어떻게 쓸지"),
+)
+EXAMPLE_CONTEXT_FIELD_NAMES = tuple(item[0] for item in EXAMPLE_CONTEXT_FIELDS)
+EXAMPLE_FIELD_MIN_CHARS = 2
+EXAMPLE_FIELD_MAX_CHARS = 120
+_PLACEHOLDER_VALUES = frozenset(
+    {"", "-", "없음", "아무거나", "적당히", "기타", "n/a", "tbd", "미정", "추후", "상관없음"}
+)
+
+REASON_TEXT_MAX_CHARS = 120
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
+_TASK_ID_RE = PROJECT_ID_RE
+
+MAX_RECORDS_PER_STORE = 5000
+
+# --- personal data guard (explicit selections only; no personal info stored) ---
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("phone", re.compile(r"(?<!\d)01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}(?!\d)")),
+    ("rrn", re.compile(r"(?<!\d)\d{6}[-\s]?[1-4]\d{6}(?!\d)")),
+    ("url", re.compile(r"https?://", re.IGNORECASE)),
+    ("long_token", re.compile(r"\b[A-Za-z0-9_-]{32,}\b")),
+    ("mention", re.compile(r"(?<!\w)@(?!(?:staticmethod|classmethod|property)\b)[A-Za-z0-9_]{2,}")),
+)
+
+
+def _normalize_text(value: Any) -> str:
+    """NFKC-normalize and collapse whitespace/control characters."""
+    text = unicodedata.normalize("NFKC", str(value))
+    cleaned = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category in {"Cc", "Cf"} or ch in {"\u00a0", "\u3000"}:
+            cleaned.append(" ")
+        else:
+            cleaned.append(ch)
+    return " ".join("".join(cleaned).split())
+
+
+def detect_personal_data(text: Any) -> list[str]:
+    """Return the names of personal-data patterns found in ``text``."""
+    if not isinstance(text, str) or not text:
+        return []
+    norm = _normalize_text(text)
+    hits = []
+    for name, pattern in _PII_PATTERNS:
+        for match in pattern.finditer(norm):
+            token = match.group(0)
+            # Same exception as the repository secret scan: long lowercase
+            # snake_case identifiers (code names) are not opaque tokens.
+            if name == "long_token" and "_" in token and token == token.lower():
+                continue
+            if name not in hits:
+                hits.append(name)
+            break
+    return hits
+
+
+def validate_project_id(project_id: Any) -> str:
+    if not isinstance(project_id, str) or not PROJECT_ID_RE.match(project_id.strip()):
+        raise ValidationError(
+            "PROJECT_ID_INVALID: project_id must be a 2-32 char lowercase slug"
+        )
+    return project_id.strip()
+
+
+def validate_task_id(task_id: Any) -> str:
+    if task_id in (None, ""):
+        return ""
+    if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id.strip()):
+        raise ValidationError(
+            "TASK_ID_INVALID: task_id must be empty or a 2-32 char lowercase slug"
+        )
+    return task_id.strip()
+
+
+def validate_domain(domain: Any) -> str:
+    if domain not in DOMAINS:
+        raise ValidationError(f"DOMAIN_INVALID: {domain!r} is not one of {DOMAINS}")
+    return domain
+
+
+def validate_option(domain: str, option_id: Any) -> str:
+    validate_domain(domain)
+    allowed = {key for key, _ in OPTION_SETS[domain]}
+    if option_id not in allowed:
+        raise ValidationError(
+            f"OPTION_INVALID: {option_id!r} is not an option of domain {domain}"
+        )
+    return option_id
+
+
+def validate_polarity(polarity: Any) -> str:
+    if polarity not in POLARITIES:
+        raise ValidationError(f"POLARITY_INVALID: {polarity!r} must be prefer or avoid")
+    return polarity
+
+
+def validate_reason_code(code: Any) -> str:
+    allowed = {key for key, _ in REASON_CODES}
+    if code not in allowed:
+        raise ValidationError(f"REASON_CODE_INVALID: {code!r}")
+    return code
+
+
+def validate_reason_text(text: Any) -> str:
+    if text in (None, ""):
+        return ""
+    if not isinstance(text, str):
+        raise ValidationError("REASON_TEXT_INVALID: must be a string")
+    if len(text) > REASON_TEXT_MAX_CHARS:
+        raise ValidationError(
+            f"REASON_TEXT_TOO_LONG: max {REASON_TEXT_MAX_CHARS} chars"
+        )
+    if any(unicodedata.category(ch) in {"Cc", "Cf"} and ch not in {" "} for ch in text):
+        raise ValidationError("REASON_TEXT_INVALID: control characters are not allowed")
+    hits = detect_personal_data(text)
+    if hits:
+        raise ValidationError(
+            "PERSONAL_DATA_BLOCKED: reason_text contains " + ",".join(sorted(hits))
+        )
+    return _normalize_text(text)
+
+
+def option_label(domain: str, option_id: str) -> str:
+    validate_option(domain, option_id)
+    return dict(OPTION_SETS[domain])[option_id]
+
+
+def validate_expires_at(expires_at: Any) -> str:
+    if expires_at in (None, ""):
+        return ""
+    if not isinstance(expires_at, str):
+        raise ValidationError("EXPIRES_AT_INVALID: must be an ISO-8601 string")
+    from datetime import datetime
+
+    try:
+        parsed = datetime.fromisoformat(expires_at)
+    except ValueError as exc:
+        raise ValidationError("EXPIRES_AT_INVALID: not ISO-8601") from exc
+    if parsed.tzinfo is None:
+        raise ValidationError("EXPIRES_AT_INVALID: timezone offset is required")
+    return expires_at
+
+
+# --- input form (선택형 양식) ---
+def build_input_form(
+    project_id: str,
+    *,
+    task_id: str = "",
+    include_example_request: bool = True,
+) -> dict[str, Any]:
+    """Build the choice-based preference input form for a project/task."""
+    project = validate_project_id(project_id)
+    task = validate_task_id(task_id)
+    sections = []
+    for domain in DOMAINS:
+        sections.append(
+            {
+                "domain": domain,
+                "label": DOMAIN_LABELS[domain],
+                "multi_select": True,
+                "options": [
+                    {"option_id": key, "label": label} for key, label in OPTION_SETS[domain]
+                ],
+                "polarity_choices": [
+                    {"polarity": "prefer", "label": "선호해요"},
+                    {"polarity": "avoid", "label": "피하고 싶어요"},
+                ],
+                "reason_code_choices": [
+                    {"reason_code": key, "label": label} for key, label in REASON_CODES
+                ],
+                "reason_text": {
+                    "required": False,
+                    "max_chars": REASON_TEXT_MAX_CHARS,
+                    "personal_data_blocked": True,
+                },
+            }
+        )
+    form: dict[str, Any] = {
+        "schema": FORM_SCHEMA,
+        "project_id": project,
+        "task_id": task,
+        "explicit_only": True,
+        "inference_allowed": False,
+        "instructions": (
+            "본인이 직접 고른 선택만 기록합니다. 대화 원문·추측·개인정보는 넣지 마세요. "
+            "확인하지 않은 항목은 HYPOTHESIS로만 저장되고 추천·평가에는 반영되지 않습니다."
+        ),
+        "sections": sections,
+        "confirmation_policy": {
+            "user_confirmed_required": True,
+            "unconfirmed_state": HYPOTHESIS,
+            "confirmed_state": CONFIRMED,
+            "apply_requires_project_approval": True,
+        },
+        "safety": {
+            "stop_locked": True,
+            "cost_krw": 0,
+            "network_enabled": False,
+            "personal_data_collection": False,
+        },
+    }
+    if include_example_request:
+        form["example_request"] = {
+            "media_types": [
+                {"media_type": key, "label": MEDIA_TYPE_LABELS[key]} for key in MEDIA_TYPES
+            ],
+            "required_context_fields": [
+                {"field": name, "label": label, "hint": hint}
+                for name, label, hint in EXAMPLE_CONTEXT_FIELDS
+            ],
+            "min_chars": EXAMPLE_FIELD_MIN_CHARS,
+            "max_chars": EXAMPLE_FIELD_MAX_CHARS,
+            "placeholder_values_rejected": sorted(_PLACEHOLDER_VALUES - {""}),
+        }
+    return form
+
+
+# --- example request context (영상·글·이미지·UI 예시 요청 구체화) ---
+def validate_example_field(name: str, label: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(f"EXAMPLE_FIELD_MISSING: {name}({label}) is required")
+    normalized = _normalize_text(value)
+    if normalized.casefold() in _PLACEHOLDER_VALUES:
+        raise ValidationError(
+            f"EXAMPLE_FIELD_NOT_CONCRETE: {name}({label}) needs a concrete value"
+        )
+    if len(normalized) < EXAMPLE_FIELD_MIN_CHARS:
+        raise ValidationError(
+            f"EXAMPLE_FIELD_TOO_SHORT: {name}({label}) requires at least "
+            f"{EXAMPLE_FIELD_MIN_CHARS} chars"
+        )
+    if len(normalized) > EXAMPLE_FIELD_MAX_CHARS:
+        raise ValidationError(
+            f"EXAMPLE_FIELD_TOO_LONG: {name}({label}) max {EXAMPLE_FIELD_MAX_CHARS} chars"
+        )
+    hits = detect_personal_data(normalized)
+    if hits:
+        raise ValidationError(
+            f"PERSONAL_DATA_BLOCKED: {name}({label}) contains " + ",".join(sorted(hits))
+        )
+    return normalized
+
+
+def build_example_request(
+    media_type: str,
+    context: Mapping[str, Any],
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate the 5 concrete context fields for a video/text/image/ui example request."""
+    if media_type not in MEDIA_TYPES:
+        raise ValidationError(
+            f"MEDIA_TYPE_INVALID: {media_type!r} must be one of {MEDIA_TYPES}"
+        )
+    if not isinstance(context, Mapping):
+        raise ValidationError("EXAMPLE_CONTEXT_INVALID: mapping with 5 fields required")
+    unknown = sorted(set(context) - set(EXAMPLE_CONTEXT_FIELD_NAMES))
+    if unknown:
+        raise ValidationError("EXAMPLE_CONTEXT_UNKNOWN_FIELD: " + ",".join(unknown))
+    cleaned: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    for name, label, _hint in EXAMPLE_CONTEXT_FIELDS:
+        if name not in context:
+            raise ValidationError(f"EXAMPLE_FIELD_MISSING: {name}({label}) is required")
+        cleaned[name] = validate_example_field(name, label, context[name])
+        labels[name] = label
+    result: dict[str, Any] = {
+        "schema": EXAMPLE_REQUEST_SCHEMA,
+        "project_id": validate_project_id(project_id) if project_id else "",
+        "media_type": media_type,
+        "media_label": MEDIA_TYPE_LABELS[media_type],
+        "context": cleaned,
+        "context_labels": labels,
+        "concrete": True,
+        "missing_fields": [],
+        "cost_krw": 0,
+        "network_calls": 0,
+        "stop_locked": True,
+    }
+    return result
+
+
+def example_request_missing(media_type: str, context: Mapping[str, Any]) -> list[str]:
+    """Return the context fields still missing or non-concrete (for form guidance)."""
+    if media_type not in MEDIA_TYPES:
+        raise ValidationError(f"MEDIA_TYPE_INVALID: {media_type!r}")
+    missing = []
+    for name, label, _hint in EXAMPLE_CONTEXT_FIELDS:
+        value = context.get(name) if isinstance(context, Mapping) else None
+        try:
+            validate_example_field(name, label, value)
+        except ValidationError:
+            missing.append(name)
+    return missing

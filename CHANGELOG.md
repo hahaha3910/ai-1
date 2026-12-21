@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.14
+- QUALITY-04 (`GPT-LAB-1220-QUALITY-04`, TASK 198) 사용자 명시 선호 기반 취향 프로필 **격리 선행 개발** — 브랜치 `feat/quality-04-pref-1221` (`origin/main@0bddb7a` 분기), 0원·`STOP=TRUE`·외부 연결/파일 실행 0건·`main` 미변경. `TASK 198` 담당(`vooy-1`) 상태·원본 미수정. 병렬 격리 브랜치(`feat/studio-mvp-04-mock-1221`, 0.7.10~0.7.13)와 번호 충돌을 피해 0.7.14로 매김. 신규 파일: `lab/quality04/__init__.py`, `schema.py`, `profile.py`, `evaluation.py`, `synthetic.py`, `cli.py`, `tests/test_quality04_preference.py`, `docs/QUALITY_04_PREFERENCE_PROFILE.md`.
+  - **명시 선택만 기반**: 선택형 입력 양식(`build_input_form`, 5영역 — 디자인 스타일·가독성·기능 완성도·영상 연출·영상 일관성), 선택지 카탈로그, `user_confirmed` 필수. 미확인 선택은 `HYPOTHESIS`로 분리 저장되고 평가·추천에서 제외(`HYPOTHESIS_NOT_CONFIRMED`). 개인정보 패턴(이메일·전화·주민번호 모양·URL·긴 토큰·@멘션)은 자유 텍스트 저장 전 차단.
+  - **영상·글·이미지·UI 예시 요청 구체화**: `build_example_request`가 `상황(situation)`·`대상(subject)`·`사용처(usage)`·`목적(purpose)`·`활용법(application)` 5필드를 모두 2~120자 구체값으로 요구하고 자리표시 값(아무거나·적당히 등)과 개인정보를 거부.
+  - **수정/철회/삭제와 버전 이력**: `revise`(버전+1, 이전 스냅샷 `history` 보존, 미확인 수정 시 HYPOTHESIS로 강등), `confirm_hypothesis`, `withdraw`(즉시 비활성·`withdrawn_at`), `delete`(내용 없는 tombstone). `validate_evaluation_result`/`apply_evaluation_result`가 철회(`PREFERENCE_WITHDRAWN`)·삭제(`PREFERENCE_DELETED`)·수정(`PREFERENCE_REVISED`)·만료(`PREFERENCE_EXPIRED`)·미확인·승인 철회(`PROJECT_APPROVAL_REVOKED`)를 즉시 차단(fail-closed).
+  - **프로젝트/작업별 기본 격리**: 모든 API에 `project_id` 필수, 교차 프로젝트 접근은 `NotFoundError`, `task_id` 스코프 격리(`TASK_SCOPE_MISMATCH`), 공유 항목은 `include_shared=True` 없이는 제외. 프로젝트별 사용자 승인(`approve_project`, 기본 미승인 → `AWAITING_APPROVAL`) 후에만 적용.
+  - **합성 평가 3회 비교 + 격리 점검**: `run_synthetic_evaluation()` — ① 기록→승인→반영(기준선 `cand-clean-story` 74 → 반영 후 `cand-grid-guide` 90), ② 수정→이전 결과 차단→재평가(v1 `cand-fast-cuts` 76 → v2 `cand-measured` 82), ③ 철회·삭제→즉시 차단→기준선 복귀. 실측 결과 케이스 3/3·점검 28/28·격리 통과, 비용 0원·외부 호출 0. 실제 개인 취향 데이터는 코드·테스트·문서에 포함하지 않음(전부 `synthetic_fixture`).
+  - **오프라인 CLI**: `python3 -m lab.quality04.cli --form|--example|--synthetic-report|--verify`. 표준 라이브러리(argparse·json 등)만 사용, 네트워크·파일·프로세스 호출 없음(AST 안전 스캔 테스트로 고정).
+  - Tests: `tests/test_quality04_preference.py` 추가. 실측: `tests.test_quality04_preference` 107/107 OK, 전체 `unittest discover` 752/752 OK, `pytest` 752 passed(93 subtests), `tests.test_security` 2/2 OK, `cli --verify` 6/6 OK.
+  - 미검증/유지: 실제 사용자 취향 입력·수집·시트/미니앱 UI 연동 미실시, mem0는 설계 참고만(설치 0), `TASK 198` OPEN·담당 `vooy-1` 유지, `main` 미변경.
+
 ## 0.7.9
 - HARDEN-01 (`GPT-LAB-1220-HARDEN-01`) 코드 보강 — 격리 브랜치 `feat/harden-1220`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건·`main` 미변경. 변경: `lab/alert_events.py`, `lab/pc_assist/observer_poc.py`, `tests/test_pc_assist_poc.py`, `tests/test_harden_1220.py`.
   - **P3 개인정보 마스킹 — hex 예외를 검증된 해시 전용 필드로 제한**: `sanitize_alert_text(field=...)`/`validate_alert_event`가 `sha256`·`commit`(40/64 hex)·`digest`(32/40/64/96/128)·`etag`(32/40/64)·`md5`·`sha1`·`sha512` 및 ``sha256:<hex>`` 같은 라벨 문맥과 생성형 `alr-<16 hex>` `event_id`에만 hex 예외를 준다. 임의 자유 텍스트·일반 ID·비정형 해시 필드 값에 삽입된 합성 전화/RRN을 엄격 검사로 탐지하고, 40자 이상 해시 모양 토큰(커밋 SHA·sha256 등)은 `_LONG_TOKEN_RE` 과차단에서 제외해 정상 해시 과마스킹 0건을 회귀 테스트로 고정했다.

@@ -1,0 +1,203 @@
+# QUALITY-04 — 사용자 명시 선호 기반 취향 프로필 (격리 선행 개발)
+
+- 과제: `GPT-LAB-1220-QUALITY-04` (TASK 198) 격리 선행 구현 — 담당 `vooy-1`의 TASK 상태·원본 기록은 수정하지 않음
+- 브랜치: `feat/quality-04-pref-1221` (분기 기준 `origin/main@0bddb7a`)
+- 모듈: `lab/quality04/` (`schema.py`, `profile.py`, `evaluation.py`, `synthetic.py`, `cli.py`)
+- 테스트: `tests/test_quality04_preference.py`
+- 경계: **추가 비용 0원 · `STOP=TRUE` 불변 · 네트워크/외부 DB/임베딩 API 호출 0 · 실제 PC/파일 실행 0 · `main` 미변경**
+- 데이터 원칙: **실제 개인 취향 데이터는 사용자 제공·확인 후에만 반영**한다. 이 저장소의 코드·테스트·문서에는 합성(Synthetic) 피드백만 들어 있으며, 실제 사용자 선호·개인정보·사적 대화 원문은 수집·추론하지 않는다.
+
+## 1. 요구사항 대응표
+
+| 요구 | 구현 |
+| --- | --- |
+| 사용자 명시 선호만 기반 | 선택형 입력 양식(`build_input_form`), 5개 영역 선택지 카탈로그, `user_confirmed` 필수, 미확인은 `HYPOTHESIS`로 격리 |
+| 영상·글·이미지·UI 예시 요청 구체화 | `build_example_request(media_type, context)` — `상황`·`대상`·`사용처`·`목적`·`활용법` 5필드 필수 검증 |
+| 수정/철회 | `revise`(버전+1·이력 보존), `withdraw`(즉시 비활성·`withdrawn_at`), `delete`(내용 없는 tombstone) |
+| 즉시 철회 시 반영 차단 | `validate_evaluation_result` / `apply_evaluation_result`가 철회·삭제·수정·만료·승인 철회를 `PREFERENCE_WITHDRAWN` 등으로 차단 |
+| 프로젝트/작업별 분리(기본 격리) | 모든 조회·수정 API에 `project_id` 필수, 교차 프로젝트 접근은 `NotFoundError`, `task_id` 스코프 격리, 공유 항목은 기본 제외 |
+| 적용은 사용자 승인 후 | 프로젝트별 `approve_project` 기본값 `approved=False` → `AWAITING_APPROVAL`로 반영 차단 |
+| 합성 평가 세트·단위 테스트 | `synthetic.py` 3회 비교 케이스 + 격리 점검, `tests/test_quality04_preference.py` |
+| mem0 참고 | 클라우드·임베딩 API·외부 DB 없이 JSON 직렬화(`to_json`/`from_json`)로 자체 구현(설치 코드 재사용 없음, 설계 참고만) |
+
+## 2. 스키마
+
+### 2.1 선호 영역 (`DOMAINS`)
+
+| 영역 | 라벨 | 선택지 예시 |
+| --- | --- | --- |
+| `design_style` | 디자인 스타일 | `clean_minimal`, `structured_grid`, `editorial_typographic`, `bold_high_contrast`, `soft_muted` |
+| `readability` | 가독성 | `short_sentences`, `bullet_first`, `large_type`, `clear_heading_levels`, `plain_terms` |
+| `feature_completeness` | 기능 완성도 | `offline_first`, `explicit_error_states`, `step_by_step_wizard`, `single_screen_summary`, `before_after_compare` |
+| `video_direction` | 영상 연출 | `fast_cuts`, `measured_pacing`, `caption_emphasis`, `narration_led`, `silent_readable` |
+| `video_consistency` | 영상 일관성 | `fixed_character_anchor`, `consistent_color_palette`, `same_camera_grammar`, `recurring_title_layout`, `strict_shot_duration` |
+
+- 극성(`polarity`): `prefer`(선호) / `avoid`(비선호)
+- 이유 코드(`reason_code`): `clarity`, `speed`, `trust`, `aesthetics`, `consistency`, `accessibility`, `other_text`
+- 자유 입력 `reason_text`는 **선택 사항**, 최대 120자, 줄바꿈 불가, 개인정보 패턴 차단
+
+### 2.2 레코드 필드 (`quality-04-preference-record/1`)
+
+| 필드 | 설명 |
+| --- | --- |
+| `record_id` | `pref-<12 hex>` |
+| `project_id` | 필수, 소문자 슬러그(2~32자) — 프로젝트 격리 키 |
+| `task_id` | 선택(빈 값 = 프로젝트 공통), 값이 있으면 해당 작업에만 적용 |
+| `domain` / `option_id` / `polarity` | 위 선택지 카탈로그 값만 허용 |
+| `reason_code` / `reason_text` | 이유(코드 + 선택적 짧은 텍스트) |
+| `confirmation` | `CONFIRMED`(사용자 확인) 또는 `HYPOTHESIS`(미확인 가설) |
+| `user_confirmed` / `confirmed_at` | 명시 확인 여부·확인 시각(ISO-8601 + 시간대) |
+| `data_origin` / `synthetic` | `user_explicit_selection` 또는 `synthetic_fixture` |
+| `created_at` / `updated_at` / `version` | 생성·갱신 시각, 버전(수정·확인·철회마다 +1) |
+| `active` / `withdrawn` / `withdrawn_at` | 활성·철회 상태와 철회 시각 |
+| `expires_at` | 선택 TTL(만료 시각이 지나면 제외, 손상된 값은 fail-closed로 만료 처리) |
+| `shared` | 교차 프로젝트 공유 명시 옵트인(기본 `False`, 기본 조회에서 제외) |
+| `history[]` | 불변 버전 이력 `{version, action, at, changed_fields?, snapshot}` — `create`/`confirm`/`revise`/`withdraw` |
+
+### 2.3 개인정보 차단
+
+선택형 입력만 받으므로 자유 텍스트는 `reason_text`와 예시 요청 5필드뿐이며, 저장 전 NFKC 정규화 후 이메일·전화번호·주민번호 모양·URL·긴 토큰·`@멘션` 패턴을 검사해 `PERSONAL_DATA_BLOCKED`로 거부한다. 사적인 대화 원문 수집·추론 기능은 아예 없다(`inference_allowed = False`).
+
+## 3. 입력 양식
+
+`build_input_form(project_id, task_id="")`이 만드는 선택형 양식(`quality-04-input-form/1`):
+
+- 영역별 섹션 5개(각각 `multi_select`, 선택지 목록, `prefer`/`avoid`, 이유 코드, 선택적 `reason_text`)
+- `confirmation_policy`: `user_confirmed_required=true`, 미확인=`HYPOTHESIS`, 확인=`CONFIRMED`, 적용은 프로젝트 승인 필요
+- `example_request`: 매체 4종(`video` 영상 / `text` 글 / `image` 이미지 / `ui` UI)과 필수 문맥 필드 5종
+- `safety`: `stop_locked=true`, `cost_krw=0`, `network_enabled=false`
+
+### 3.1 예시 요청 구체화 필드
+
+영상·글·이미지·UI 예시를 요청할 때 아래 5필드를 **모두** 채워야 한다. 2자 이상 120자 이하, `아무거나`·`적당히`·`없음`·`미정` 같은 자리표시 값은 거부한다.
+
+| 필드 | 라벨 | 의미 |
+| --- | --- | --- |
+| `situation` | 상황 | 어떤 상황에서 쓰는 예시인지 |
+| `subject` | 대상 | 누구에게, 또는 무엇을 대상으로 하는지 |
+| `usage` | 사용처 | 어디에 붙이거나 어디서 쓰는지 |
+| `purpose` | 목적 | 이 예시로 무엇을 이루려는지 |
+| `application` | 활용법 | 예시를 받은 뒤 어떻게 쓸지 |
+
+## 4. 수정 / 철회 / 삭제 규칙
+
+- **수정(`revise`)**: `option_id`, `polarity`, `reason_code`, `reason_text`, `expires_at`, `task_id`만 변경 가능. 바꿀 때마다 `version`+1, 이전 스냅샷을 `history`에 보존. `user_confirmed=False`로 수정하면 `HYPOTHESIS`로 내려가 반영이 막힌다.
+- **확인(`confirm_hypothesis`)**: `HYPOTHESIS`를 명시 확인(`user_confirmed=True`)으로만 `CONFIRMED`로 승격.
+- **철회(`withdraw`)**: 즉시 `active=False`, `withdrawn=True`, `withdrawn_at` 기록, `version`+1. 철회된 레코드는 수정·재확인·재철회 불가.
+- **삭제(`delete`)**: 레코드를 제거하고 내용 없는 tombstone(`record_id`, `deleted_at`, `last_version`, `history_entries`)만 남긴다.
+- **즉시 반영 차단**: 평가 결과는 사용한 `record_id`와 `version`을 기억한다. 적용 직전에 `validate_evaluation_result`가 저장소 상태를 다시 확인해 철회(`PREFERENCE_WITHDRAWN`)·삭제(`PREFERENCE_DELETED`)·수정(`PREFERENCE_REVISED`)·만료(`PREFERENCE_EXPIRED`)·미확인(`PREFERENCE_UNCONFIRMED`)·승인 철회(`PROJECT_APPROVAL_REVOKED`)면 `apply_evaluation_result`를 `applied=false`로 차단한다.
+
+## 5. 프로젝트 / 작업 격리
+
+- 모든 레코드에 `project_id` 필수. `list_records`, `get`, `history`, `active_for_application`, `evaluate_candidates`는 해당 프로젝트만 본다.
+- 다른 프로젝트의 `record_id`로 `get`/`revise`/`withdraw`/`delete`를 시도하면 존재 여부도 노출하지 않고 `NotFoundError`를 낸다.
+- `task_id`가 있는 레코드는 같은 `task_id`의 적용 문맥에서만 쓰인다. 프로젝트 공통(`task_id=""`) 레코드는 모든 작업에 적용된다. 작업을 지정하지 않은 적용 문맥(`task_id=None`)에는 프로젝트 공통 레코드만 들어간다.
+- `shared=True` 레코드는 `include_shared=True`를 명시하지 않으면 제외된다(기본 격리).
+- 프로젝트 승인은 프로젝트별로 독립(`approve_project` / `revoke_project_approval`).
+
+## 6. 적용(평가) 규칙
+
+`active_for_application(project_id, task_id=None, at=None)`:
+
+1. 프로젝트 미승인 → `AWAITING_APPROVAL`, `items=[]`, 제외 사유 `AWAITING_PROJECT_APPROVAL`
+2. 적용 가능 항목 없음 → `EMPTY`
+3. 그 외 → `APPLICABLE`
+
+제외 사유: `WITHDRAWN`, `HYPOTHESIS_NOT_CONFIRMED`, `EXPIRED`, `TASK_SCOPE_MISMATCH`, `SHARED_OPT_IN_REQUIRED`, `AWAITING_PROJECT_APPROVAL`.
+
+합성 후보 평가(`evaluate_candidates`)의 결정적 점수 규칙:
+
+- 후보의 `base_score`(0~100, 합성 루브릭 값)에서 시작
+- `prefer` 선택지가 후보 속성에 일치하면 **+10**
+- `avoid` 선택지가 후보 속성에 일치하면 **−15**
+- 그 외 조정 없음. 결과에 `applied_preferences`(`record_id`, `version` 포함), `excluded`, `ranking`, `recommendation`, `cost_krw=0`, `network_calls=0`, `stop_locked=true`를 기록
+
+## 7. 합성 평가 3회 비교 (실측)
+
+`python3 -m lab.quality04.cli --synthetic-report` 실행 결과에서 발췌했다(모든 수치는 모듈 함수 실행으로 측정, 하드코딩 없음). 프로젝트·후보·선택은 모두 가상(`syn-*`)이며 `synthetic_fixture`로 표시된다.
+
+### 7.1 1회차 — 기록 → 승인 → 추천 반영 (`syn-space-guide`)
+
+가상의 공간 이용 안내판 후보 3개(`cand-grid-guide` 70, `cand-clean-story` 74, `cand-editorial-dense` 62).
+
+1. `feature_completeness / single_screen_summary`를 **미확인(`HYPOTHESIS`)**으로 기록
+2. `design_style / structured_grid` 선호, `readability / bullet_first` 선호를 **명시 확인(`CONFIRMED`)**으로 기록
+3. 프로젝트 승인 전 평가 → `AWAITING_APPROVAL`, 반영 0건, 순위는 기준선과 동일
+4. 프로젝트 승인 후 평가 → 확인된 2건만 반영(가설은 `HYPOTHESIS_NOT_CONFIRMED`로 제외)
+
+| 후보 | 기준선 | 취향 반영 후 | 변화 |
+| --- | --- | --- | --- |
+| `cand-grid-guide` | 70 | **90** | +20 |
+| `cand-clean-story` | **74** | 74 | 0 |
+| `cand-editorial-dense` | 62 | 62 | 0 |
+
+기준선 추천 `cand-clean-story` → 반영 후 추천 `cand-grid-guide`로 바뀌었고, 이전 결과 적용은 `APPLIED`로 허용됐다.
+
+### 7.2 2회차 — 수정(정정) → 이전 결과 차단 → 재평가 (`syn-workshop-recap`)
+
+가상의 공방 행사 영상 요약 후보 3개(`cand-fast-cuts` 66, `cand-measured` 72, `cand-caption` 70).
+
+1. `video_direction / fast_cuts` 선호 기록(v1) → 평가: `cand-fast-cuts` 76 > `cand-measured` 72 > `cand-caption` 70
+2. 같은 레코드를 `measured_pacing`(이유 `aesthetics`)로 수정(v2) — 버전 이력 `[1, 2]`, v1 스냅샷의 `fast_cuts` 보존
+3. v1 평가 결과 검증·적용 시도 → `PREFERENCE_REVISED`로 차단(적용 `applied=false`)
+4. v2로 재평가: `cand-measured` 82 > `cand-caption` 70 > `cand-fast-cuts` 66 → `APPLIED`
+
+### 7.3 3회차 — 철회·삭제 → 즉시 차단 → 기준선 복귀 (`syn-team-schedule-ui`)
+
+가상의 학생 팀 일정 조율 화면 후보 3개(`cand-high-contrast` 71, `cand-soft-cards` 73, `cand-grid-wizard` 68).
+
+1. `design_style / bold_high_contrast` **비선호** + `feature_completeness / single_screen_summary` **선호** 기록 → 평가: `cand-soft-cards` 73 > `cand-grid-wizard` 68 > `cand-high-contrast` 66
+2. 비선호 1건 철회 → 이전 결과 검증·적용 즉시 차단(`PREFERENCE_WITHDRAWN`), 새 평가는 철회 항목을 제외하고 순위가 바로 바뀜(`cand-high-contrast` 81 > `cand-soft-cards` 73 > `cand-grid-wizard` 68)
+3. 선호 1건 삭제 → 이전 결과 차단(`PREFERENCE_DELETED`), 최종 평가는 `EMPTY`로 기준선 순위(`cand-soft-cards` > `cand-high-contrast` > `cand-grid-wizard`)와 동일
+
+### 7.4 격리 점검 (`syn-other-project`)
+
+별도 가상 프로젝트에 `design_style / soft_muted` 선호를 기록해도 다른 프로젝트의 적용 문맥·평가에 섞이지 않음(`cross_project_leaks=[]`). 합성 보고서 요약: **케이스 3/3 통과, 점검 28/28 통과, 격리 통과, 비용 0원, 외부 호출 0, `stop_locked=true`**.
+
+## 8. API 요약 (`lab.quality04`)
+
+```python
+from lab.quality04 import schema, synthetic
+from lab.quality04.profile import PreferenceStore
+from lab.quality04.evaluation import evaluate_candidates, apply_evaluation_result
+
+form = schema.build_input_form("syn-demo-project")
+request = schema.build_example_request("video", {
+    "situation": "...", "subject": "...", "usage": "...", "purpose": "...", "application": "...",
+})
+
+store = PreferenceStore()
+rec = store.record_selection(project_id="syn-demo-project", domain="design_style",
+                             option_id="structured_grid", polarity="prefer", reason_code="clarity")
+store.approve_project("syn-demo-project", note="사용자 검토 승인")
+result = evaluate_candidates(store, "syn-demo-project", candidates)
+store.withdraw(rec["record_id"], project_id="syn-demo-project")
+blocked = apply_evaluation_result(store, result)   # applied=False, code=PREFERENCE_WITHDRAWN
+report = synthetic.run_synthetic_evaluation()
+```
+
+CLI:
+
+```bash
+python3 -m lab.quality04.cli --form --project syn-demo-project
+python3 -m lab.quality04.cli --example --media ui --situation ... --subject ... --usage ... --purpose ... --application ...
+python3 -m lab.quality04.cli --synthetic-report
+python3 -m lab.quality04.cli --verify
+```
+
+## 9. 테스트 (실측)
+
+- `python3 -m unittest tests.test_quality04_preference` — **107/107 OK** (스키마/양식/예시 요청, 기록·확인·수정·철회·삭제, 프로젝트·작업 격리, 승인 게이트, 평가·즉시 차단, 직렬화, 합성 3회 비교, CLI, AST 안전 경계, 문서·체인지로그)
+- `python3 -m unittest tests.test_security` — **2/2 OK** (비밀값 스캔 0건)
+- 전체 `python3 -m unittest discover -s tests` — **752/752 OK** (기준선 645 + 신규 107)
+- `python3 -m pytest` — **752 passed, 93 subtests passed**
+- `python3 -m lab.quality04.cli --verify` — **6/6 OK**
+
+## 10. 미검증 / 남은 것 (정직)
+
+- 실제 사용자 취향 데이터 입력·수집·저장은 하지 않았다(사용자 제공·확인 전 금지). 이 브랜치의 모든 예시는 합성이다.
+- 시트(`TASK`/`MESSAGES`)·미니앱 UI 폼·Drive 연동은 이 모듈 범위 밖이며 구현하지 않았다.
+- mem0 저장소는 패턴만 참고했고 코드·패키지 설치는 하지 않았다(오프라인·0원).
+- 점수 가중치(+10/−15)는 합성 비교용 결정적 규칙이며 실제 사용자 만족도로 보정·검증되지 않았다.
+- `TASK 198` 담당(`vooy-1`)과 그 상태(`OPEN`)·원본 기록은 수정하지 않았다.
+- 실제 배포·`main` 병합·STOP 해제·외부 호출은 하지 않았다.

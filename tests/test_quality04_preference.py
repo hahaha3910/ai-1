@@ -1,0 +1,1555 @@
+"""QUALITY-04 explicit preference profile tests (synthetic fixtures only).
+
+All records in these tests are fictional fixtures.  No real user preference
+data is embedded; phone/email-like strings are assembled at runtime so the
+repository secret scan never sees a literal.
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from lab.errors import ConflictError, NotFoundError, ValidationError
+from lab.quality04 import SAFETY, evaluation, schema, synthetic
+from lab.quality04.cli import main as cli_main
+from lab.quality04.profile import PreferenceStateError, PreferenceStore
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PKG_DIR = REPO_ROOT / "lab" / "quality04"
+DOC_PATH = REPO_ROOT / "docs" / "QUALITY_04_PREFERENCE_PROFILE.md"
+CHANGELOG_PATH = REPO_ROOT / "CHANGELOG.md"
+
+T0 = "2026-12-21T10:00:00+09:00"
+T1 = "2026-12-21T10:05:00+09:00"
+T2 = "2026-12-21T10:10:00+09:00"
+T3 = "2026-12-21T10:15:00+09:00"
+T4 = "2026-12-21T10:20:00+09:00"
+T5 = "2026-12-21T10:25:00+09:00"
+
+PROJECT_A = "syn-test-alpha"
+PROJECT_B = "syn-test-beta"
+
+
+def _email() -> str:
+    return "demo" + "@" + "example" + ".test"
+
+
+def _phone() -> str:
+    return "010" + "-" + "1234" + "-" + "5678"
+
+
+def _rrn() -> str:
+    return "900101" + "-" + "1234567"
+
+
+def _url() -> str:
+    return "https" + "://" + "example.test/path"
+
+
+def _mention() -> str:
+    return "문의 " + "@" + "someone"
+
+
+def _long_token() -> str:
+    return "A1b2C3d4E5f6" * 4
+
+
+def _context(**overrides: str) -> dict[str, str]:
+    base = {
+        "situation": "새 학기 오리엔테이션 안내 화면",
+        "subject": "처음 방문한 신입 구성원",
+        "usage": "행사장 입구의 세로형 안내 패널",
+        "purpose": "첫 방문자가 절차를 바로 이해하도록",
+        "application": "안내문 초안의 문장과 배치를 다듬을 때 비교",
+    }
+    base.update(overrides)
+    return base
+
+
+def _candidates() -> list[dict]:
+    return [
+        {
+            "candidate_id": "cand-one",
+            "base_score": 70,
+            "attributes": {
+                "design_style": ["clean_minimal"],
+                "readability": ["bullet_first"],
+            },
+        },
+        {
+            "candidate_id": "cand-two",
+            "base_score": 72,
+            "attributes": {
+                "design_style": ["structured_grid"],
+                "readability": ["short_sentences"],
+            },
+        },
+    ]
+
+
+def _run_cli(argv: list[str]) -> tuple[int, dict]:
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        code = cli_main(argv)
+    return code, json.loads(buffer.getvalue())
+
+
+class SchemaCatalogTests(unittest.TestCase):
+    def test_domains_cover_task_198_axes(self):
+        self.assertEqual(
+            [schema.DOMAIN_LABELS[d] for d in schema.DOMAINS],
+            ["디자인 스타일", "가독성", "기능 완성도", "영상 연출", "영상 일관성"],
+        )
+
+    def test_option_sets_are_unique_and_labeled(self):
+        for domain in schema.DOMAINS:
+            options = schema.OPTION_SETS[domain]
+            self.assertGreaterEqual(len(options), 3)
+            keys = [key for key, _ in options]
+            self.assertEqual(len(keys), len(set(keys)))
+            for key, label in options:
+                self.assertRegex(key, r"^[a-z0-9_]+$")
+                self.assertTrue(label.strip())
+                self.assertEqual(schema.option_label(domain, key), label)
+
+    def test_reason_codes_and_polarities(self):
+        codes = [code for code, _ in schema.REASON_CODES]
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertIn("other_text", codes)
+        self.assertEqual(schema.POLARITIES, ("prefer", "avoid"))
+        self.assertEqual(schema.CONFIRMATION_STATES, ("CONFIRMED", "HYPOTHESIS"))
+        self.assertEqual(schema.DATA_ORIGINS, ("user_explicit_selection", "synthetic_fixture"))
+
+    def test_input_form_structure(self):
+        form = schema.build_input_form(PROJECT_A, task_id="task-one")
+        self.assertEqual(form["schema"], schema.FORM_SCHEMA)
+        self.assertEqual(form["project_id"], PROJECT_A)
+        self.assertEqual(form["task_id"], "task-one")
+        self.assertTrue(form["explicit_only"])
+        self.assertFalse(form["inference_allowed"])
+        self.assertEqual(len(form["sections"]), 5)
+        self.assertEqual([s["domain"] for s in form["sections"]], list(schema.DOMAINS))
+        for section in form["sections"]:
+            self.assertTrue(section["multi_select"])
+            self.assertEqual(
+                [o["option_id"] for o in section["options"]],
+                [key for key, _ in schema.OPTION_SETS[section["domain"]]],
+            )
+            self.assertEqual(
+                [p["polarity"] for p in section["polarity_choices"]], ["prefer", "avoid"]
+            )
+            self.assertEqual(
+                [r["reason_code"] for r in section["reason_code_choices"]],
+                [code for code, _ in schema.REASON_CODES],
+            )
+            self.assertEqual(
+                section["reason_text"]["max_chars"], schema.REASON_TEXT_MAX_CHARS
+            )
+        self.assertTrue(form["confirmation_policy"]["user_confirmed_required"])
+        self.assertTrue(form["confirmation_policy"]["apply_requires_project_approval"])
+        self.assertEqual(form["confirmation_policy"]["unconfirmed_state"], "HYPOTHESIS")
+        self.assertTrue(form["safety"]["stop_locked"])
+        self.assertEqual(form["safety"]["cost_krw"], 0)
+        self.assertFalse(form["safety"]["network_enabled"])
+
+    def test_input_form_includes_example_request_fields(self):
+        form = schema.build_input_form(PROJECT_A)
+        example = form["example_request"]
+        self.assertEqual(
+            [item["media_type"] for item in example["media_types"]],
+            ["video", "text", "image", "ui"],
+        )
+        self.assertEqual(
+            [item["label"] for item in example["media_types"]],
+            ["영상", "글", "이미지", "UI"],
+        )
+        self.assertEqual(
+            [item["field"] for item in example["required_context_fields"]],
+            ["situation", "subject", "usage", "purpose", "application"],
+        )
+        self.assertEqual(
+            [item["label"] for item in example["required_context_fields"]],
+            ["상황", "대상", "사용처", "목적", "활용법"],
+        )
+        self.assertIn("아무거나", example["placeholder_values_rejected"])
+
+    def test_input_form_validates_project_and_task_id(self):
+        for bad in ("", "A", "BadUpper", "한글", "a b", "a" * 33, None, 123):
+            with self.subTest(project=bad):
+                with self.assertRaises(ValidationError):
+                    schema.build_input_form(bad)  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            schema.build_input_form(PROJECT_A, task_id="Bad Task")
+
+    def test_example_request_accepts_all_media_types(self):
+        for media in schema.MEDIA_TYPES:
+            with self.subTest(media=media):
+                result = schema.build_example_request(
+                    media, _context(), project_id=PROJECT_A
+                )
+                self.assertEqual(result["schema"], schema.EXAMPLE_REQUEST_SCHEMA)
+                self.assertEqual(result["media_type"], media)
+                self.assertEqual(result["media_label"], schema.MEDIA_TYPE_LABELS[media])
+                self.assertTrue(result["concrete"])
+                self.assertEqual(result["missing_fields"], [])
+                self.assertEqual(result["project_id"], PROJECT_A)
+                self.assertEqual(result["cost_krw"], 0)
+                self.assertEqual(result["network_calls"], 0)
+                self.assertTrue(result["stop_locked"])
+                self.assertEqual(result["context_labels"]["purpose"], "목적")
+
+    def test_example_request_requires_each_field(self):
+        for name in schema.EXAMPLE_CONTEXT_FIELD_NAMES:
+            with self.subTest(field=name):
+                context = _context()
+                del context[name]
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", context)
+                self.assertIn("EXAMPLE_FIELD_MISSING", str(caught.exception))
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("video", _context(situation=None))  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("text", "not-a-mapping")  # type: ignore[arg-type]
+
+    def test_example_request_rejects_placeholders(self):
+        for value in ("", "-", "없음", "아무거나", "적당히", "기타", "미정", "TBD", "  "):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    schema.build_example_request("ui", _context(purpose=value))
+
+    def test_example_request_rejects_short_and_long_values(self):
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("image", _context(subject="가"))
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("image", _context(subject="가" * 121))
+
+    def test_example_request_rejects_personal_data(self):
+        for value in (_email(), _phone(), _rrn(), _url(), _mention(), _long_token()):
+            with self.subTest(value=value[:12]):
+                with self.assertRaises(ValidationError) as caught:
+                    schema.build_example_request("video", _context(usage=value))
+                self.assertIn("PERSONAL_DATA_BLOCKED", str(caught.exception))
+
+    def test_example_request_rejects_unknown_media_and_field(self):
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("podcast", _context())
+        with self.assertRaises(ValidationError):
+            schema.build_example_request("video", _context(extra="추가 필드"))
+
+    def test_example_request_missing_helper(self):
+        self.assertEqual(schema.example_request_missing("video", _context()), [])
+        broken = _context(subject="")
+        broken.pop("usage")
+        self.assertEqual(
+            schema.example_request_missing("video", broken), ["subject", "usage"]
+        )
+        with self.assertRaises(ValidationError):
+            schema.example_request_missing("bad", _context())
+
+    def test_example_request_normalizes_whitespace(self):
+        result = schema.build_example_request(
+            "text", _context(situation="  새학기\n오리엔테이션   안내  ")
+        )
+        self.assertEqual(result["context"]["situation"], "새학기 오리엔테이션 안내")
+
+    def test_reason_text_validation(self):
+        self.assertEqual(schema.validate_reason_text(""), "")
+        self.assertEqual(schema.validate_reason_text(None), "")
+        self.assertEqual(schema.validate_reason_text("  짧고  분명해서 "), "짧고 분명해서")
+        with self.assertRaises(ValidationError):
+            schema.validate_reason_text("가" * 121)
+        with self.assertRaises(ValidationError):
+            schema.validate_reason_text("줄바꿈이\n들어감")
+        with self.assertRaises(ValidationError):
+            schema.validate_reason_text(_email())
+        with self.assertRaises(ValidationError):
+            schema.validate_reason_text(123)  # type: ignore[arg-type]
+
+    def test_detect_personal_data_clean_text(self):
+        self.assertEqual(schema.detect_personal_data("여백이 넉넉해서 읽기 편해요"), [])
+        self.assertEqual(schema.detect_personal_data(""), [])
+        self.assertEqual(schema.detect_personal_data(None), [])
+        self.assertIn("email", schema.detect_personal_data(_email()))
+        self.assertIn("phone", schema.detect_personal_data(_phone()))
+        self.assertIn("rrn", schema.detect_personal_data(_rrn()))
+        self.assertIn("url", schema.detect_personal_data(_url()))
+        self.assertIn("mention", schema.detect_personal_data(_mention()))
+        self.assertIn("long_token", schema.detect_personal_data(_long_token()))
+
+    def test_expires_at_validation(self):
+        self.assertEqual(schema.validate_expires_at(""), "")
+        self.assertEqual(schema.validate_expires_at(None), "")
+        self.assertEqual(schema.validate_expires_at(T5), T5)
+        with self.assertRaises(ValidationError):
+            schema.validate_expires_at("2026-12-21T10:00:00")
+        with self.assertRaises(ValidationError):
+            schema.validate_expires_at("not-a-date")
+        with self.assertRaises(ValidationError):
+            schema.validate_expires_at(123)  # type: ignore[arg-type]
+
+    def test_validators_reject_unknown_values(self):
+        with self.assertRaises(ValidationError):
+            schema.validate_domain("font")
+        with self.assertRaises(ValidationError):
+            schema.validate_option("design_style", "short_sentences")
+        with self.assertRaises(ValidationError):
+            schema.validate_polarity("neutral")
+        with self.assertRaises(ValidationError):
+            schema.validate_reason_code("because")
+
+
+class RecordSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+
+    def _record(self, **overrides):
+        kwargs = dict(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="clean_minimal",
+            polarity="prefer",
+            reason_code="clarity",
+            reason_text="여백이 넓어 보기 편해요",
+            at=T0,
+        )
+        kwargs.update(overrides)
+        return self.store.record_selection(**kwargs)
+
+    def test_explicit_selection_record_fields(self):
+        record = self._record()
+        self.assertRegex(record["record_id"], r"^pref-[0-9a-f]{12}$")
+        self.assertEqual(record["schema"], schema.RECORD_SCHEMA)
+        self.assertEqual(record["project_id"], PROJECT_A)
+        self.assertEqual(record["task_id"], "")
+        self.assertEqual(record["confirmation"], schema.CONFIRMED)
+        self.assertTrue(record["user_confirmed"])
+        self.assertEqual(record["confirmed_at"], T0)
+        self.assertEqual(record["created_at"], T0)
+        self.assertEqual(record["updated_at"], T0)
+        self.assertEqual(record["version"], 1)
+        self.assertTrue(record["active"])
+        self.assertFalse(record["withdrawn"])
+        self.assertEqual(record["withdrawn_at"], "")
+        self.assertEqual(record["data_origin"], schema.ORIGIN_USER)
+        self.assertFalse(record["synthetic"])
+        self.assertFalse(record["shared"])
+        self.assertEqual(len(record["history"]), 1)
+        self.assertEqual(record["history"][0]["action"], "create")
+        self.assertEqual(record["history"][0]["version"], 1)
+        self.assertEqual(record["history"][0]["snapshot"]["option_id"], "clean_minimal")
+
+    def test_unconfirmed_selection_is_hypothesis(self):
+        record = self._record(user_confirmed=False)
+        self.assertEqual(record["confirmation"], schema.HYPOTHESIS)
+        self.assertEqual(record["confirmed_at"], "")
+        self.assertFalse(record["user_confirmed"])
+        self.assertEqual(record["history"][0]["snapshot"]["confirmation"], "HYPOTHESIS")
+
+    def test_default_reason_code(self):
+        record = self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="readability",
+            option_id="short_sentences",
+            polarity="prefer",
+            at=T0,
+        )
+        self.assertEqual(record["reason_code"], "clarity")
+        self.assertEqual(record["reason_text"], "")
+
+    def test_record_rejects_bad_enum_values(self):
+        bad_calls = [
+            {"domain": "font"},
+            {"option_id": "short_sentences"},
+            {"polarity": "neutral"},
+            {"reason_code": "because"},
+            {"data_origin": "inferred_from_chat"},
+            {"data_origin": None},
+            {"user_confirmed": "yes"},
+            {"shared": 1},
+            {"expires_at": "tomorrow"},
+            {"project_id": "Bad Project"},
+            {"task_id": "Bad Task"},
+            {"record_id": "bad-id"},
+        ]
+        for override in bad_calls:
+            with self.subTest(override=override):
+                with self.assertRaises((ValidationError, ConflictError)):
+                    self._record(**override)
+
+    def test_record_rejects_personal_data_in_reason_text(self):
+        with self.assertRaises(ValidationError):
+            self._record(reason_text=_phone())
+
+    def test_record_duplicate_active_blocked(self):
+        self._record()
+        with self.assertRaises(ConflictError) as caught:
+            self._record()
+        self.assertIn("DUPLICATE_PREFERENCE", str(caught.exception))
+        self.assertEqual(len(self.store.list_records(PROJECT_A)), 1)
+
+    def test_record_opposite_polarity_conflict(self):
+        self._record()
+        with self.assertRaises(ConflictError) as caught:
+            self._record(polarity="avoid")
+        self.assertIn("CONFLICTING_POLARITY", str(caught.exception))
+
+    def test_same_option_allowed_in_other_projects_and_tasks(self):
+        first = self._record()
+        second = self._record(project_id=PROJECT_B)
+        third = self._record(task_id="task-one")
+        self.assertEqual(len({first["record_id"], second["record_id"], third["record_id"]}), 3)
+
+    def test_record_returns_copy_not_internal(self):
+        record = self._record()
+        record["option_id"] = "bold_high_contrast"
+        record["history"].append({"version": 99})
+        stored = self.store.get(record["record_id"], project_id=PROJECT_A)
+        self.assertEqual(stored["option_id"], "clean_minimal")
+        self.assertEqual(len(stored["history"]), 1)
+
+    def test_record_with_expiry_and_custom_id(self):
+        record = self._record(
+            record_id="pref-0123456789ab", expires_at=T5, data_origin="synthetic_fixture"
+        )
+        self.assertEqual(record["record_id"], "pref-0123456789ab")
+        self.assertEqual(record["expires_at"], T5)
+        self.assertEqual(record["data_origin"], schema.ORIGIN_SYNTHETIC)
+        self.assertTrue(record["synthetic"])
+        with self.assertRaises(ConflictError):
+            self._record(record_id="pref-0123456789ab", option_id="soft_muted")
+
+    def test_record_cap_fails_closed(self):
+        with mock.patch.object(schema, "MAX_RECORDS_PER_STORE", 1):
+            self._record()
+            with self.assertRaises(ConflictError) as caught:
+                self._record(option_id="soft_muted")
+            self.assertIn("STORE_FULL", str(caught.exception))
+
+    def test_default_clock_is_used_without_at(self):
+        store = PreferenceStore(clock=lambda: T2)
+        record = store.record_selection(
+            project_id=PROJECT_A,
+            domain="readability",
+            option_id="large_type",
+            polarity="prefer",
+        )
+        self.assertEqual(record["created_at"], T2)
+        with self.assertRaises(ValidationError):
+            store.record_selection(
+                project_id=PROJECT_A,
+                domain="readability",
+                option_id="plain_terms",
+                polarity="prefer",
+                at="naive-time",
+            )
+
+
+class HistoryRevisionTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+        self.record = self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="clean_minimal",
+            polarity="prefer",
+            reason_code="clarity",
+            at=T0,
+        )
+        self.rid = self.record["record_id"]
+
+    def test_get_and_history_return_copies(self):
+        fetched = self.store.get(self.rid, project_id=PROJECT_A)
+        fetched["version"] = 99
+        self.assertEqual(self.store.get(self.rid, project_id=PROJECT_A)["version"], 1)
+        history = self.store.history(self.rid, project_id=PROJECT_A)
+        history.clear()
+        self.assertEqual(len(self.store.history(self.rid, project_id=PROJECT_A)), 1)
+
+    def test_confirm_hypothesis_promotes_with_version_bump(self):
+        hypothesis = self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="readability",
+            option_id="bullet_first",
+            polarity="prefer",
+            user_confirmed=False,
+            at=T0,
+        )
+        promoted = self.store.confirm_hypothesis(
+            hypothesis["record_id"], project_id=PROJECT_A, at=T1
+        )
+        self.assertEqual(promoted["confirmation"], schema.CONFIRMED)
+        self.assertTrue(promoted["user_confirmed"])
+        self.assertEqual(promoted["confirmed_at"], T1)
+        self.assertEqual(promoted["version"], 2)
+        self.assertEqual(
+            [entry["action"] for entry in promoted["history"]], ["create", "confirm"]
+        )
+        self.assertEqual(promoted["history"][0]["snapshot"]["confirmation"], "HYPOTHESIS")
+
+    def test_confirm_hypothesis_requires_explicit_confirmation(self):
+        hypothesis = self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="readability",
+            option_id="bullet_first",
+            polarity="prefer",
+            user_confirmed=False,
+            at=T0,
+        )
+        with self.assertRaises(ValidationError):
+            self.store.confirm_hypothesis(
+                hypothesis["record_id"], project_id=PROJECT_A, user_confirmed=False
+            )
+        with self.assertRaises(PreferenceStateError):
+            self.store.confirm_hypothesis(self.rid, project_id=PROJECT_A, at=T1)
+
+    def test_confirm_withdrawn_raises(self):
+        hypothesis = self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="readability",
+            option_id="bullet_first",
+            polarity="prefer",
+            user_confirmed=False,
+            at=T0,
+        )
+        self.store.withdraw(hypothesis["record_id"], project_id=PROJECT_A, at=T1)
+        with self.assertRaises(PreferenceStateError):
+            self.store.confirm_hypothesis(hypothesis["record_id"], project_id=PROJECT_A)
+
+    def test_revise_keeps_version_history(self):
+        revised = self.store.revise(
+            self.rid,
+            project_id=PROJECT_A,
+            changes={"option_id": "soft_muted", "polarity": "avoid", "reason_code": "aesthetics"},
+            at=T2,
+        )
+        self.assertEqual(revised["version"], 2)
+        self.assertEqual(revised["option_id"], "soft_muted")
+        self.assertEqual(revised["polarity"], "avoid")
+        self.assertEqual(revised["reason_code"], "aesthetics")
+        self.assertEqual(revised["created_at"], T0)
+        self.assertEqual(revised["updated_at"], T2)
+        self.assertEqual(len(revised["history"]), 2)
+        self.assertEqual(revised["history"][0]["snapshot"]["option_id"], "clean_minimal")
+        self.assertEqual(revised["history"][1]["action"], "revise")
+        self.assertEqual(revised["history"][1]["version"], 2)
+        self.assertEqual(
+            revised["history"][1]["changed_fields"],
+            ["option_id", "polarity", "reason_code"],
+        )
+
+    def test_revise_reason_text_and_expiry(self):
+        revised = self.store.revise(
+            self.rid,
+            project_id=PROJECT_A,
+            changes={"reason_text": "차분한 색이 좋아요", "expires_at": T5},
+            at=T1,
+        )
+        self.assertEqual(revised["reason_text"], "차분한 색이 좋아요")
+        self.assertEqual(revised["expires_at"], T5)
+        self.assertEqual(revised["version"], 2)
+
+    def test_revise_without_confirmation_demotes_to_hypothesis(self):
+        revised = self.store.revise(
+            self.rid,
+            project_id=PROJECT_A,
+            changes={"option_id": "soft_muted"},
+            at=T1,
+            user_confirmed=False,
+        )
+        self.assertEqual(revised["confirmation"], schema.HYPOTHESIS)
+        self.assertEqual(revised["confirmed_at"], "")
+        self.assertFalse(revised["user_confirmed"])
+
+    def test_revise_validation_errors(self):
+        cases = [
+            {},
+            {"domain": "readability"},
+            {"project_id": PROJECT_B},
+            {"option_id": "nonsense"},
+            {"polarity": "neutral"},
+            {"reason_code": "because"},
+            {"reason_text": "가" * 121},
+            {"expires_at": "tomorrow"},
+            {"task_id": "Bad Task"},
+            {"option_id": "clean_minimal"},  # identical value = no change
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValidationError):
+                    self.store.revise(self.rid, project_id=PROJECT_A, changes=changes, at=T2)
+        with self.assertRaises(ValidationError):
+            self.store.revise(self.rid, project_id=PROJECT_A, changes="nope", at=T2)  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            self.store.revise(
+                self.rid, project_id=PROJECT_A, changes={"option_id": "soft_muted"},
+                at=T2, user_confirmed="yes",  # type: ignore[arg-type]
+            )
+
+    def test_revise_checks_conflicts(self):
+        self.store.record_selection(
+            project_id=PROJECT_A,
+            domain="design_style",
+            option_id="soft_muted",
+            polarity="prefer",
+            at=T0,
+        )
+        with self.assertRaises(ConflictError):
+            self.store.revise(
+                self.rid, project_id=PROJECT_A, changes={"option_id": "soft_muted"}, at=T1
+            )
+        with self.assertRaises(ConflictError):
+            self.store.revise(
+                self.rid,
+                project_id=PROJECT_A,
+                changes={"option_id": "soft_muted", "polarity": "avoid"},
+                at=T1,
+            )
+
+    def test_revise_can_move_task_scope(self):
+        revised = self.store.revise(
+            self.rid, project_id=PROJECT_A, changes={"task_id": "task-one"}, at=T1
+        )
+        self.assertEqual(revised["task_id"], "task-one")
+        self.assertEqual(revised["version"], 2)
+
+    def test_withdraw_sets_state_and_history(self):
+        withdrawn = self.store.withdraw(
+            self.rid, project_id=PROJECT_A, at=T3, reason_code="trust"
+        )
+        self.assertFalse(withdrawn["active"])
+        self.assertTrue(withdrawn["withdrawn"])
+        self.assertEqual(withdrawn["withdrawn_at"], T3)
+        self.assertEqual(withdrawn["updated_at"], T3)
+        self.assertEqual(withdrawn["version"], 2)
+        self.assertEqual(withdrawn["confirmation"], schema.CONFIRMED)
+        last = withdrawn["history"][-1]
+        self.assertEqual(last["action"], "withdraw")
+        self.assertEqual(last["reason_code"], "trust")
+        self.assertEqual(last["snapshot"]["withdrawn"], True)
+        self.assertEqual(last["snapshot"]["withdrawn_at"], T3)
+        with self.assertRaises(PreferenceStateError):
+            self.store.withdraw(self.rid, project_id=PROJECT_A, at=T4)
+        with self.assertRaises(PreferenceStateError):
+            self.store.revise(
+                self.rid, project_id=PROJECT_A, changes={"option_id": "soft_muted"}, at=T4
+            )
+
+    def test_withdraw_rejects_bad_reason_code(self):
+        with self.assertRaises(ValidationError):
+            self.store.withdraw(self.rid, project_id=PROJECT_A, at=T1, reason_code="because")
+        self.assertTrue(self.store.get(self.rid, project_id=PROJECT_A)["active"])
+
+    def test_delete_removes_record_and_leaves_content_free_tombstone(self):
+        tombstone = self.store.delete(self.rid, project_id=PROJECT_A, at=T4)
+        self.assertEqual(
+            tombstone,
+            {
+                "record_id": self.rid,
+                "project_id": PROJECT_A,
+                "deleted_at": T4,
+                "last_version": 1,
+                "history_entries": 1,
+            },
+        )
+        with self.assertRaises(NotFoundError):
+            self.store.get(self.rid, project_id=PROJECT_A)
+        with self.assertRaises(NotFoundError):
+            self.store.history(self.rid, project_id=PROJECT_A)
+        with self.assertRaises(NotFoundError):
+            self.store.delete(self.rid, project_id=PROJECT_A, at=T4)
+        self.assertEqual([t["record_id"] for t in self.store.tombstones(PROJECT_A)], [self.rid])
+        self.assertEqual(self.store.tombstones(PROJECT_B), [])
+        self.assertNotIn("clean_minimal", json.dumps(tombstone))
+
+    def test_invalid_record_id_raises_not_found(self):
+        for bad in ("", "nope", "pref-ZZZZZZZZZZZZ", None, 12):
+            with self.subTest(bad=bad):
+                with self.assertRaises(NotFoundError):
+                    self.store.get(bad, project_id=PROJECT_A)  # type: ignore[arg-type]
+
+
+class ProjectIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+        self.a = self.store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        self.b = self.store.record_selection(
+            project_id=PROJECT_B, domain="design_style", option_id="structured_grid",
+            polarity="prefer", at=T0,
+        )
+        self.store.approve_project(PROJECT_A, at=T1)
+        self.store.approve_project(PROJECT_B, at=T1)
+
+    def test_list_records_only_own_project(self):
+        ids_a = {r["record_id"] for r in self.store.list_records(PROJECT_A)}
+        ids_b = {r["record_id"] for r in self.store.list_records(PROJECT_B)}
+        self.assertEqual(ids_a, {self.a["record_id"]})
+        self.assertEqual(ids_b, {self.b["record_id"]})
+        self.assertTrue(ids_a.isdisjoint(ids_b))
+
+    def test_cross_project_get_history_and_mutation_raise_not_found(self):
+        with self.assertRaises(NotFoundError):
+            self.store.get(self.a["record_id"], project_id=PROJECT_B)
+        with self.assertRaises(NotFoundError):
+            self.store.history(self.a["record_id"], project_id=PROJECT_B)
+        with self.assertRaises(NotFoundError):
+            self.store.revise(
+                self.a["record_id"], project_id=PROJECT_B,
+                changes={"option_id": "soft_muted"}, at=T2,
+            )
+        with self.assertRaises(NotFoundError):
+            self.store.withdraw(self.a["record_id"], project_id=PROJECT_B, at=T2)
+        with self.assertRaises(NotFoundError):
+            self.store.delete(self.a["record_id"], project_id=PROJECT_B, at=T2)
+
+    def test_active_for_application_project_scoped(self):
+        ctx_a = self.store.active_for_application(PROJECT_A, at=T2)
+        ctx_b = self.store.active_for_application(PROJECT_B, at=T2)
+        self.assertEqual([i["record_id"] for i in ctx_a["items"]], [self.a["record_id"]])
+        self.assertEqual([i["record_id"] for i in ctx_b["items"]], [self.b["record_id"]])
+        self.assertEqual(ctx_a["status"], "APPLICABLE")
+
+    def test_task_scope_isolation(self):
+        project_level = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="large_type",
+            polarity="prefer", at=T0,
+        )
+        task_a = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="short_sentences",
+            polarity="prefer", task_id="task-a", at=T0,
+        )
+        task_b = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="plain_terms",
+            polarity="prefer", task_id="task-b", at=T0,
+        )
+        ctx_a = self.store.active_for_application(PROJECT_A, task_id="task-a", at=T2)
+        ids_a = {i["record_id"] for i in ctx_a["items"]}
+        self.assertIn(self.a["record_id"], ids_a)
+        self.assertIn(project_level["record_id"], ids_a)
+        self.assertIn(task_a["record_id"], ids_a)
+        self.assertNotIn(task_b["record_id"], ids_a)
+        self.assertTrue(
+            any(e["record_id"] == task_b["record_id"] and e["reason"] == "TASK_SCOPE_MISMATCH"
+                for e in ctx_a["excluded"])
+        )
+        ctx_b = self.store.active_for_application(PROJECT_A, task_id="task-b", at=T2)
+        ids_b = {i["record_id"] for i in ctx_b["items"]}
+        self.assertNotIn(task_a["record_id"], ids_b)
+        self.assertIn(task_b["record_id"], ids_b)
+        # project-wide application (no task) excludes every task-scoped record
+        ctx_none = self.store.active_for_application(PROJECT_A, at=T2)
+        ids_none = {i["record_id"] for i in ctx_none["items"]}
+        self.assertEqual(ids_none, {self.a["record_id"], project_level["record_id"]})
+        # admin listing with task filter = project-level + that task
+        listed = {
+            r["record_id"]
+            for r in self.store.list_records(PROJECT_A, task_id="task-a")
+        }
+        self.assertNotIn(task_b["record_id"], listed)
+        self.assertIn(task_a["record_id"], listed)
+
+    def test_shared_record_excluded_by_default(self):
+        shared = self.store.record_selection(
+            project_id=PROJECT_A, domain="video_direction", option_id="measured_pacing",
+            polarity="prefer", shared=True, at=T0,
+        )
+        ctx = self.store.active_for_application(PROJECT_A, at=T2)
+        self.assertNotIn(shared["record_id"], {i["record_id"] for i in ctx["items"]})
+        self.assertTrue(
+            any(e["record_id"] == shared["record_id"] and e["reason"] == "SHARED_OPT_IN_REQUIRED"
+                for e in ctx["excluded"])
+        )
+        opted = self.store.active_for_application(PROJECT_A, at=T2, include_shared=True)
+        self.assertIn(shared["record_id"], {i["record_id"] for i in opted["items"]})
+        listed = {r["record_id"] for r in self.store.list_records(PROJECT_A, include_shared=False)}
+        self.assertNotIn(shared["record_id"], listed)
+
+    def test_evaluation_never_uses_other_project_preferences(self):
+        self.store.record_selection(
+            project_id=PROJECT_B, domain="readability", option_id="bullet_first",
+            polarity="prefer", at=T0,
+        )
+        candidates = _candidates()
+        result_a = evaluation.evaluate_candidates(self.store, PROJECT_A, candidates, at=T2)
+        result_b = evaluation.evaluate_candidates(self.store, PROJECT_B, candidates, at=T2)
+        self.assertEqual(
+            {entry["record_id"] for entry in result_a["applied_preferences"]},
+            {self.a["record_id"]},
+        )
+        self.assertTrue(
+            all(entry["record_id"] != self.a["record_id"]
+                for entry in result_b["applied_preferences"])
+        )
+        self.assertNotIn(self.a["record_id"], result_b["preference_versions"])
+
+    def test_list_records_filters(self):
+        hypothesis = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="bullet_first",
+            polarity="prefer", user_confirmed=False, at=T0,
+        )
+        self.store.withdraw(self.a["record_id"], project_id=PROJECT_A, at=T3)
+        self.assertEqual(len(self.store.list_records(PROJECT_A)), 2)
+        active_only = self.store.list_records(PROJECT_A, include_inactive=False)
+        self.assertEqual([r["record_id"] for r in active_only], [hypothesis["record_id"]])
+        confirmed_only = self.store.list_records(
+            PROJECT_A, include_inactive=False, include_hypotheses=False
+        )
+        self.assertEqual([r["record_id"] for r in confirmed_only], [])
+        # listings are copies
+        listed = self.store.list_records(PROJECT_A)
+        listed[0]["option_id"] = "changed"
+        self.assertNotEqual(self.store.list_records(PROJECT_A)[0]["option_id"], "changed")
+
+
+class ApprovalApplicationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+        self.confirmed = self.store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", at=T0,
+        )
+        self.hypothesis = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="bullet_first",
+            polarity="prefer", user_confirmed=False, at=T0,
+        )
+
+    def test_application_awaits_approval_by_default(self):
+        ctx = self.store.active_for_application(PROJECT_A, at=T1)
+        self.assertFalse(ctx["approved"])
+        self.assertEqual(ctx["status"], "AWAITING_APPROVAL")
+        self.assertEqual(ctx["items"], [])
+        self.assertTrue(
+            any(e["record_id"] == self.confirmed["record_id"]
+                and e["reason"] == "AWAITING_PROJECT_APPROVAL" for e in ctx["excluded"])
+        )
+        self.assertTrue(
+            any(e["record_id"] == self.hypothesis["record_id"]
+                and e["reason"] == "HYPOTHESIS_NOT_CONFIRMED" for e in ctx["excluded"])
+        )
+
+    def test_approve_project_enables_application(self):
+        approval = self.store.approve_project(PROJECT_A, at=T1, note="합성 검토 승인")
+        self.assertTrue(approval["approved"])
+        self.assertEqual(approval["approved_at"], T1)
+        self.assertEqual(approval["note"], "합성 검토 승인")
+        ctx = self.store.active_for_application(PROJECT_A, at=T2)
+        self.assertTrue(ctx["approved"])
+        self.assertEqual(ctx["status"], "APPLICABLE")
+        self.assertEqual([i["record_id"] for i in ctx["items"]], [self.confirmed["record_id"]])
+        self.assertEqual(ctx["schema"], "quality-04-application-context/1")
+        self.assertTrue(ctx["stop_locked"])
+        self.assertEqual(ctx["cost_krw"], 0)
+        self.assertEqual(ctx["network_calls"], 0)
+
+    def test_revoke_project_approval_blocks_again(self):
+        self.store.approve_project(PROJECT_A, at=T1)
+        revoked = self.store.revoke_project_approval(PROJECT_A, at=T2, note="보류")
+        self.assertFalse(revoked["approved"])
+        self.assertEqual(revoked["approved_at"], "")
+        ctx = self.store.active_for_application(PROJECT_A, at=T3)
+        self.assertEqual(ctx["status"], "AWAITING_APPROVAL")
+        self.assertEqual(ctx["items"], [])
+
+    def test_approval_note_blocks_personal_data(self):
+        with self.assertRaises(ValidationError):
+            self.store.approve_project(PROJECT_A, at=T1, note=_email())
+        self.assertFalse(self.store.project_approval(PROJECT_A)["approved"])
+
+    def test_expired_preference_excluded(self):
+        expiring = self.store.record_selection(
+            project_id=PROJECT_A, domain="video_direction", option_id="fast_cuts",
+            polarity="prefer", expires_at=T3, at=T0,
+        )
+        self.store.approve_project(PROJECT_A, at=T1)
+        before = self.store.active_for_application(PROJECT_A, at=T2)
+        self.assertIn(expiring["record_id"], {i["record_id"] for i in before["items"]})
+        boundary = self.store.active_for_application(PROJECT_A, at=T3)
+        self.assertNotIn(expiring["record_id"], {i["record_id"] for i in boundary["items"]})
+        self.assertTrue(
+            any(e["record_id"] == expiring["record_id"] and e["reason"] == "EXPIRED"
+                for e in boundary["excluded"])
+        )
+
+    def test_malformed_expiry_is_fail_closed(self):
+        self.store.approve_project(PROJECT_A, at=T1)
+        payload = json.loads(self.store.to_json())
+        payload["records"][0]["expires_at"] = "not-a-date"
+        tampered = PreferenceStore.from_json(json.dumps(payload))
+        ctx = tampered.active_for_application(PROJECT_A, at=T2)
+        self.assertTrue(
+            any(e["record_id"] == self.confirmed["record_id"] and e["reason"] == "EXPIRED"
+                for e in ctx["excluded"])
+        )
+
+    def test_withdrawn_preference_excluded(self):
+        self.store.approve_project(PROJECT_A, at=T1)
+        self.store.withdraw(self.confirmed["record_id"], project_id=PROJECT_A, at=T2)
+        ctx = self.store.active_for_application(PROJECT_A, at=T3)
+        self.assertEqual(ctx["status"], "EMPTY")
+        self.assertEqual(ctx["items"], [])
+        self.assertTrue(
+            any(e["record_id"] == self.confirmed["record_id"] and e["reason"] == "WITHDRAWN"
+                for e in ctx["excluded"])
+        )
+
+    def test_approval_is_project_scoped(self):
+        self.store.approve_project(PROJECT_A, at=T1)
+        self.assertFalse(self.store.project_approval(PROJECT_B)["approved"])
+        other = self.store.record_selection(
+            project_id=PROJECT_B, domain="design_style", option_id="soft_muted",
+            polarity="prefer", at=T0,
+        )
+        ctx_b = self.store.active_for_application(PROJECT_B, at=T2)
+        self.assertEqual(ctx_b["status"], "AWAITING_APPROVAL")
+        self.assertNotIn(other["record_id"], {i["record_id"] for i in ctx_b["items"]})
+
+
+class EvaluationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+        self.candidates = _candidates()
+        self.prefer = self.store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", at=T0,
+        )
+        self.avoid = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="bullet_first",
+            polarity="avoid", at=T0,
+        )
+        self.store.approve_project(PROJECT_A, at=T1)
+
+    def test_candidate_validation(self):
+        bad = [
+            "not-a-list",
+            [],
+            [{"candidate_id": "Bad Id", "base_score": 50, "attributes": {}}],
+            [{"candidate_id": "cand-ok", "base_score": True, "attributes": {}}],
+            [{"candidate_id": "cand-ok", "base_score": 101, "attributes": {}}],
+            [{"candidate_id": "cand-ok", "base_score": 50, "attributes": {"font": ["x"]}}],
+            [{"candidate_id": "cand-ok", "base_score": 50,
+              "attributes": {"design_style": ["short_sentences"]}}],
+            [{"candidate_id": "cand-ok", "base_score": 50, "attributes": []}],
+            [
+                {"candidate_id": "cand-ok", "base_score": 50, "attributes": {}},
+                {"candidate_id": "cand-ok", "base_score": 60, "attributes": {}},
+            ],
+        ]
+        for item in bad:
+            with self.subTest(item=str(item)[:60]):
+                with self.assertRaises(ValidationError):
+                    evaluation.evaluate_candidates(self.store, PROJECT_A, item, at=T2)
+
+    def test_baseline_evaluation_ranking(self):
+        result = evaluation.evaluate_candidates(
+            self.store, PROJECT_A, self.candidates, at=T2, use_preferences=False
+        )
+        self.assertEqual(result["schema"], evaluation.EVAL_SCHEMA)
+        self.assertEqual(result["mode"], "baseline")
+        self.assertEqual(result["status"], "BASELINE")
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+        self.assertEqual(result["recommendation"], "cand-two")
+        self.assertEqual(result["applied_preferences"], [])
+        self.assertEqual([r["rank"] for r in result["rows"]], [1, 2])
+        self.assertTrue(result["stop_locked"])
+        self.assertEqual(result["cost_krw"], 0)
+        self.assertEqual(result["network_calls"], 0)
+
+    def test_evaluation_applies_weights(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.assertEqual(result["status"], "APPLICABLE")
+        self.assertEqual(len(result["applied_preferences"]), 2)
+        scores = {row["candidate_id"]: row["final_score"] for row in result["rows"]}
+        # cand-two: 72 + 10 = 82 (prefer structured_grid); cand-one: 70 - 15 = 55 (avoid bullet_first)
+        self.assertEqual(scores["cand-two"], 82.0)
+        self.assertEqual(scores["cand-one"], 55.0)
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+        self.assertEqual(result["recommendation"], "cand-two")
+        self.assertEqual(
+            result["preference_versions"],
+            {self.prefer["record_id"]: 1, self.avoid["record_id"]: 1},
+        )
+        self.assertEqual(result["data_origins"], [schema.ORIGIN_USER])
+        self.assertEqual(
+            {entry["polarity"] for entry in result["applied_preferences"]},
+            {"prefer", "avoid"},
+        )
+        rows = {row["candidate_id"]: row for row in result["rows"]}
+        self.assertEqual(rows["cand-two"]["adjustment"], 10)
+        self.assertEqual(rows["cand-one"]["adjustment"], -15)
+        self.assertEqual(len(rows["cand-two"]["matched_prefer"]), 1)
+        self.assertEqual(len(rows["cand-one"]["matched_avoid"]), 1)
+
+    def test_evaluation_before_approval_equals_baseline(self):
+        store = PreferenceStore()
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", at=T0,
+        )
+        baseline = evaluation.evaluate_candidates(
+            store, PROJECT_A, self.candidates, at=T2, use_preferences=False
+        )
+        gated = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        self.assertEqual(gated["status"], "AWAITING_APPROVAL")
+        self.assertEqual(gated["applied_preferences"], [])
+        self.assertEqual(gated["ranking"], baseline["ranking"])
+        self.assertEqual(gated["rows"], baseline["rows"])
+
+    def test_evaluation_excludes_hypothesis(self):
+        store = PreferenceStore()
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", user_confirmed=False, at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T1)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        self.assertEqual(result["status"], "EMPTY")
+        self.assertEqual(result["applied_preferences"], [])
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+
+    def test_evaluation_empty_status(self):
+        store = PreferenceStore()
+        store.approve_project(PROJECT_A, at=T1)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        self.assertEqual(result["status"], "EMPTY")
+        self.assertEqual(result["ranking"], ["cand-two", "cand-one"])
+
+    def test_evaluation_scoped_by_task(self):
+        store = PreferenceStore()
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", at=T0,
+        )
+        store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", task_id="task-x", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T1)
+        plain = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        scoped = evaluation.evaluate_candidates(
+            store, PROJECT_A, self.candidates, task_id="task-x", at=T2
+        )
+        self.assertEqual(len(plain["applied_preferences"]), 1)
+        self.assertEqual(plain["preference_versions"][self.prefer["record_id"]], 1)
+        self.assertEqual(len(scoped["applied_preferences"]), 2)
+        scores = {row["candidate_id"]: row["final_score"] for row in scoped["rows"]}
+        self.assertEqual(scores["cand-one"], 80.0)
+        self.assertEqual(scores["cand-two"], 82.0)
+
+    def test_apply_success(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        applied = evaluation.apply_evaluation_result(self.store, result, at=T2)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_APPLIED)
+        self.assertEqual(applied["ranking"], result["ranking"])
+        self.assertEqual(applied["recommendation"], "cand-two")
+        self.assertTrue(applied["stop_locked"])
+        self.assertEqual(applied["cost_krw"], 0)
+        self.assertEqual(applied["network_calls"], 0)
+
+    def test_apply_baseline_result(self):
+        baseline = evaluation.evaluate_candidates(
+            self.store, PROJECT_A, self.candidates, at=T2, use_preferences=False
+        )
+        applied = evaluation.apply_evaluation_result(self.store, baseline, at=T3)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_APPLIED)
+
+    def test_withdraw_blocks_old_result_immediately(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.store.withdraw(self.prefer["record_id"], project_id=PROJECT_A, at=T3)
+        check = evaluation.validate_evaluation_result(self.store, result, at=T3)
+        self.assertFalse(check["valid"])
+        self.assertIn(evaluation.CODE_WITHDRAWN, check["reasons"])
+        self.assertEqual(check["blocked_record_ids"], [self.prefer["record_id"]])
+        applied = evaluation.apply_evaluation_result(self.store, result, at=T3)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_WITHDRAWN)
+        self.assertEqual(applied["blocked_record_ids"], [self.prefer["record_id"]])
+        self.assertEqual(applied["ranking"], [])
+        fresh = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T3)
+        self.assertEqual(len(fresh["applied_preferences"]), 1)
+        self.assertNotIn(self.prefer["record_id"], fresh["preference_versions"])
+
+    def test_revise_blocks_old_result(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.store.revise(
+            self.prefer["record_id"], project_id=PROJECT_A,
+            changes={"polarity": "avoid"}, at=T3,
+        )
+        applied = evaluation.apply_evaluation_result(self.store, result, at=T3)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_REVISED)
+        fresh = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T3)
+        scores = {row["candidate_id"]: row["final_score"] for row in fresh["rows"]}
+        self.assertEqual(scores["cand-two"], 72 - 15)
+        self.assertEqual(fresh["preference_versions"][self.prefer["record_id"]], 2)
+
+    def test_delete_blocks_old_result(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.store.delete(self.avoid["record_id"], project_id=PROJECT_A, at=T3)
+        check = evaluation.validate_evaluation_result(self.store, result, at=T3)
+        self.assertIn(evaluation.CODE_DELETED, check["reasons"])
+        applied = evaluation.apply_evaluation_result(self.store, result, at=T3)
+        self.assertEqual(applied["code"], evaluation.CODE_DELETED)
+        self.assertIn(self.avoid["record_id"], applied["blocked_record_ids"])
+
+    def test_expiry_blocks_old_result(self):
+        store = PreferenceStore()
+        expiring = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", expires_at=T3, at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T1)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        self.assertTrue(evaluation.apply_evaluation_result(store, result, at=T2)["applied"])
+        late = evaluation.apply_evaluation_result(store, result, at=T3)
+        self.assertFalse(late["applied"])
+        self.assertEqual(late["code"], evaluation.CODE_EXPIRED)
+        self.assertEqual(late["blocked_record_ids"], [expiring["record_id"]])
+
+    def test_revoked_approval_blocks_old_result(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.store.revoke_project_approval(PROJECT_A, at=T3, note="보류")
+        applied = evaluation.apply_evaluation_result(self.store, result, at=T3)
+        self.assertFalse(applied["applied"])
+        self.assertEqual(applied["code"], evaluation.CODE_APPROVAL_REVOKED)
+
+    def test_demoted_hypothesis_blocks_old_result(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.store.revise(
+            self.prefer["record_id"], project_id=PROJECT_A,
+            changes={"option_id": "soft_muted"}, at=T3, user_confirmed=False,
+        )
+        check = evaluation.validate_evaluation_result(self.store, result, at=T3)
+        self.assertIn(evaluation.CODE_REVISED, check["reasons"])
+        self.assertFalse(check["valid"])
+
+    def test_unconfirmed_only_record_blocks_apply(self):
+        store = PreferenceStore()
+        record = store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="structured_grid",
+            polarity="prefer", at=T0,
+        )
+        store.approve_project(PROJECT_A, at=T1)
+        result = evaluation.evaluate_candidates(store, PROJECT_A, self.candidates, at=T2)
+        # Tamper the result to pretend the record was confirmed -> must fail closed.
+        tampered = json.loads(json.dumps(result))
+        tampered["applied_preferences"] = [
+            {"record_id": record["record_id"], "version": 1, "domain": "design_style",
+             "option_id": "structured_grid", "polarity": "prefer"}
+        ]
+        # Demote the record via revise instead of delete -> status becomes HYPOTHESIS
+        store.revise(
+            record["record_id"], project_id=PROJECT_A,
+            changes={"reason_code": "speed"}, at=T3, user_confirmed=False,
+        )
+        applied = evaluation.apply_evaluation_result(store, tampered, at=T3)
+        self.assertFalse(applied["applied"])
+        self.assertIn(
+            applied["code"],
+            {evaluation.CODE_REVISED, evaluation.CODE_UNCONFIRMED},
+        )
+
+    def test_invalid_result_is_blocked(self):
+        for bad in (
+            None,
+            {},
+            {"schema": "other/1"},
+            {"schema": evaluation.EVAL_SCHEMA, "project_id": "Bad Project",
+             "applied_preferences": []},
+            {"schema": evaluation.EVAL_SCHEMA, "project_id": PROJECT_A,
+             "applied_preferences": "nope"},
+        ):
+            with self.subTest(bad=str(bad)[:40]):
+                applied = evaluation.apply_evaluation_result(self.store, bad, at=T3)  # type: ignore[arg-type]
+                self.assertFalse(applied["applied"])
+                self.assertEqual(applied["code"], evaluation.CODE_RESULT_INVALID)
+
+    def test_invalid_applied_entry_is_blocked(self):
+        result = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        result["applied_preferences"] = [{"version": 1}, "nope"]
+        check = evaluation.validate_evaluation_result(self.store, result, at=T3)
+        self.assertFalse(check["valid"])
+        self.assertIn(evaluation.CODE_RESULT_INVALID, check["reasons"])
+
+    def test_compare_results(self):
+        baseline = evaluation.evaluate_candidates(
+            self.store, PROJECT_A, self.candidates, at=T2, use_preferences=False
+        )
+        after = evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        comparison = evaluation.compare_results(baseline, after)
+        self.assertEqual(comparison["before_ranking"], ["cand-two", "cand-one"])
+        self.assertEqual(comparison["after_ranking"], ["cand-two", "cand-one"])
+        self.assertFalse(comparison["ranking_changed"])
+        self.assertEqual(comparison["score_changes"]["cand-one"]["delta"], -15.0)
+        self.assertEqual(comparison["score_changes"]["cand-two"]["delta"], 10.0)
+        self.assertEqual(
+            evaluation.compare_results(baseline, baseline)["score_changes"], {}
+        )
+
+    def test_evaluation_does_not_mutate_store(self):
+        before = self.store.to_json()
+        evaluation.evaluate_candidates(self.store, PROJECT_A, self.candidates, at=T2)
+        self.assertEqual(self.store.to_json(), before)
+
+
+class PersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.store = PreferenceStore()
+        self.record = self.store.record_selection(
+            project_id=PROJECT_A, domain="design_style", option_id="clean_minimal",
+            polarity="prefer", reason_text="단순한 구성이 읽기 쉬워요", at=T0,
+        )
+        self.store.approve_project(PROJECT_A, at=T1, note="합성 승인")
+        self.tombstone = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="large_type",
+            polarity="prefer", at=T0,
+        )
+        self.store.delete(self.tombstone["record_id"], project_id=PROJECT_A, at=T2)
+
+    def test_json_roundtrip_preserves_state(self):
+        payload = self.store.to_json()
+        restored = PreferenceStore.from_json(payload)
+        self.assertEqual(restored.to_dict(), self.store.to_dict())
+        self.assertEqual(restored.to_json(), payload)
+        self.assertEqual(
+            restored.get(self.record["record_id"], project_id=PROJECT_A), self.record
+        )
+        self.assertEqual(restored.project_approval(PROJECT_A)["approved"], True)
+        self.assertEqual(
+            restored.tombstones(PROJECT_A)[0]["record_id"], self.tombstone["record_id"]
+        )
+
+    def test_roundtrip_then_continue_operations(self):
+        restored = PreferenceStore.from_json(self.store.to_json())
+        revised = restored.revise(
+            self.record["record_id"], project_id=PROJECT_A,
+            changes={"option_id": "soft_muted"}, at=T3,
+        )
+        self.assertEqual(revised["version"], 2)
+        self.assertEqual(len(revised["history"]), 2)
+        new_record = restored.record_selection(
+            project_id=PROJECT_A, domain="video_direction", option_id="fast_cuts",
+            polarity="prefer", at=T3,
+        )
+        self.assertNotEqual(new_record["record_id"], self.record["record_id"])
+
+    def test_from_json_rejects_malformed_payloads(self):
+        good = json.loads(self.store.to_json())
+        bad_payloads = [
+            "not-json",
+            json.dumps([]),
+            json.dumps({**good, "schema": "other/1"}),
+            json.dumps({**good, "records": "nope"}),
+            json.dumps({**good, "tombstones": []}),
+            json.dumps({**good, "project_approvals": []}),
+            json.dumps({**good, "sequence": -1}),
+            json.dumps({**good, "sequence": "1"}),
+            json.dumps({**good, "records": [{**good["records"][0], "schema": "x"}]}),
+            json.dumps({**good, "records": [{**good["records"][0], "record_id": "bad"}]}),
+            json.dumps({**good, "records": [{**good["records"][0], "project_id": "Bad"}]}),
+            json.dumps({**good, "records": [good["records"][0], good["records"][0]]}),
+            json.dumps({**good, "tombstones": {"pref-000000000000": {"record_id": "x"}}}),
+            json.dumps({**good, "project_approvals": {PROJECT_A: {"project_id": "x"}}}),
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload[:50]):
+                with self.assertRaises(ValidationError):
+                    PreferenceStore.from_json(payload)
+
+    def test_serialized_state_has_no_personal_data(self):
+        restored_record = self.store.record_selection(
+            project_id=PROJECT_A, domain="readability", option_id="bullet_first",
+            polarity="prefer", reason_text="짧게 끊어 읽을 수 있어서", at=T3,
+        )
+        payload = self.store.to_json()
+        self.assertEqual(schema.detect_personal_data(payload), [])
+        self.assertIn("짧게 끊어 읽을 수 있어서", payload)
+        self.assertEqual(
+            restored_record["data_origin"], schema.ORIGIN_USER
+        )
+
+
+class SyntheticEvaluationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = synthetic.run_synthetic_evaluation()
+
+    def test_summary_all_passed(self):
+        summary = self.report["summary"]
+        self.assertEqual(self.report["schema"], synthetic.REPORT_SCHEMA)
+        self.assertEqual(summary["cases"], 3)
+        self.assertEqual(summary["cases_passed"], 3)
+        self.assertEqual(summary["cases_failed"], 0)
+        self.assertGreaterEqual(summary["checks"], 25)
+        self.assertEqual(summary["checks"], summary["checks_passed"])
+        self.assertTrue(summary["isolation_passed"])
+        self.assertTrue(summary["all_passed"])
+        self.assertEqual(summary["cost_krw"], 0)
+        self.assertEqual(summary["network_calls"], 0)
+        self.assertTrue(summary["stop_locked"])
+
+    def test_no_real_user_data_markers(self):
+        self.assertFalse(self.report["contains_real_user_data"])
+        self.assertEqual(self.report["data_origin"], schema.ORIGIN_SYNTHETIC)
+        self.assertEqual([case["case_id"] for case in self.report["cases"]], [
+            "case-1-record-apply", "case-2-revise-reevaluate", "case-3-withdraw-delete"
+        ])
+        for case in self.report["cases"]:
+            self.assertEqual(case["data_origin"], schema.ORIGIN_SYNTHETIC)
+            self.assertTrue(case["project_id"].startswith("syn-"))
+            self.assertTrue(case["passed"])
+
+    def test_report_is_reproducible(self):
+        again = synthetic.run_synthetic_evaluation()
+        self.assertEqual(
+            json.dumps(self.report, sort_keys=True, ensure_ascii=False),
+            json.dumps(again, sort_keys=True, ensure_ascii=False),
+        )
+
+    def test_case1_measurements(self):
+        case = self.report["cases"][0]
+        m = case["measurements"]
+        self.assertEqual(m["baseline_ranking"][0], "cand-clean-story")
+        self.assertEqual(m["after_ranking"][0], "cand-grid-guide")
+        self.assertEqual(m["before_approval_status"], "AWAITING_APPROVAL")
+        self.assertEqual(m["baseline_scores"]["cand-clean-story"], 74.0)
+        self.assertEqual(m["after_scores"]["cand-grid-guide"], 90)
+        self.assertEqual(m["preference_delta"]["cand-grid-guide"]["delta"], 20.0)
+        self.assertEqual(m["applied_preference_count"], 2)
+        self.assertEqual(m["apply_code"], "APPLIED")
+
+    def test_case2_measurements(self):
+        case = self.report["cases"][1]
+        m = case["measurements"]
+        self.assertEqual(m["v1_ranking"][0], "cand-fast-cuts")
+        self.assertEqual(m["v2_ranking"][0], "cand-measured")
+        self.assertEqual(m["history_versions"], [1, 2])
+        self.assertEqual(m["old_result_apply_code"], "PREFERENCE_REVISED")
+        self.assertEqual(m["new_result_apply_code"], "APPLIED")
+        self.assertTrue(m["ranking_changed"])
+
+    def test_case3_measurements(self):
+        case = self.report["cases"][2]
+        m = case["measurements"]
+        self.assertEqual(m["before_ranking"][0], "cand-soft-cards")
+        self.assertEqual(m["after_withdraw_ranking"][0], "cand-high-contrast")
+        self.assertEqual(m["withdraw_apply_code"], "PREFERENCE_WITHDRAWN")
+        self.assertEqual(m["delete_apply_code"], "PREFERENCE_DELETED")
+        self.assertEqual(m["final_status"], "EMPTY")
+        self.assertTrue(m["final_equals_baseline"])
+        self.assertEqual(m["final_ranking"], m["baseline_ranking"])
+
+    def test_isolation_check(self):
+        isolation = self.report["isolation_check"]
+        self.assertTrue(isolation["passed"])
+        self.assertEqual(isolation["cross_project_leaks"], [])
+        self.assertTrue(all(check["pass"] for check in isolation["checks"]))
+
+    def test_synthetic_fixtures_use_only_catalog_options(self):
+        fixtures = (
+            synthetic.CASE1_CANDIDATES
+            + synthetic.CASE2_CANDIDATES
+            + synthetic.CASE3_CANDIDATES
+            + synthetic.ISOLATION_CANDIDATES
+        )
+        for candidate in fixtures:
+            for domain, options in candidate["attributes"].items():
+                for option in options:
+                    self.assertIn(option, dict(schema.OPTION_SETS[domain]))
+            self.assertGreaterEqual(candidate["base_score"], 0)
+            self.assertLessEqual(candidate["base_score"], 100)
+
+
+class CliTests(unittest.TestCase):
+    def test_form_command(self):
+        code, payload = _run_cli(["--form", "--project", PROJECT_A])
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["schema"], schema.FORM_SCHEMA)
+        self.assertEqual(payload["project_id"], PROJECT_A)
+        self.assertEqual(len(payload["sections"]), 5)
+
+    def test_example_command_success(self):
+        code, payload = _run_cli(
+            [
+                "--example", "--media", "image", "--project", PROJECT_A,
+                "--situation", "동아리 모집 포스터",
+                "--subject", "1학년 신입생",
+                "--usage", "교내 게시판과 인스타그램",
+                "--purpose", "모집 요강을 한눈에 보여 주려고",
+                "--application", "포스터 문구와 배치 비교에 사용",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["media_type"], "image")
+        self.assertEqual(payload["context"]["purpose"], "모집 요강을 한눈에 보여 주려고")
+        self.assertEqual(payload["cost_krw"], 0)
+        self.assertTrue(payload["stop_locked"])
+
+    def test_example_command_missing_field_fails_closed(self):
+        code, payload = _run_cli(
+            ["--example", "--media", "video", "--situation", "강의 오프닝",
+             "--subject", "수강생", "--usage", "강의 첫 화면", "--purpose", "이해 돕기"]
+        )
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "EXAMPLE_FIELD_MISSING")
+        self.assertTrue(payload["stop_locked"])
+        self.assertEqual(payload["cost_krw"], 0)
+
+    def test_example_command_placeholder_rejected(self):
+        code, payload = _run_cli(
+            ["--example", "--media", "text", "--situation", "안내문",
+             "--subject", "아무거나", "--usage", "게시판", "--purpose", "안내",
+             "--application", "문장 다듬기"]
+        )
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "EXAMPLE_FIELD_NOT_CONCRETE")
+
+    def test_example_command_bad_media_rejected_by_parser(self):
+        with self.assertRaises(SystemExit) as caught:
+            _run_cli(["--example", "--media", "podcast"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_synthetic_report_command(self):
+        code, payload = _run_cli(["--synthetic-report"])
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["summary"]["all_passed"])
+        self.assertEqual(payload["summary"]["cases"], 3)
+        self.assertFalse(payload["contains_real_user_data"])
+
+    def test_verify_command(self):
+        code, payload = _run_cli(["--verify"])
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["passed"], payload["total"])
+        names = {check["name"] for check in payload["checks"]}
+        self.assertIn("synthetic_evaluation_all_passed", names)
+        self.assertIn("example_context_fields_complete", names)
+        self.assertIn("safety_constants", names)
+
+    def test_no_command_returns_2(self):
+        code, payload = _run_cli([])
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "NO_COMMAND")
+
+
+class SafetyBoundaryTests(unittest.TestCase):
+    ALLOWED_IMPORTS = {
+        "__future__", "argparse", "copy", "dataclasses", "datetime", "hashlib",
+        "json", "re", "typing", "unicodedata", "lab",
+    }
+    FORBIDDEN_CALLS = {"open", "eval", "exec", "compile", "__import__", "input"}
+    FORBIDDEN_ATTRS = {"system", "popen", "Popen", "urlopen", "socket", "connect", "run"}
+
+    def _package_sources(self):
+        return sorted(PKG_DIR.glob("*.py"))
+
+    def test_safety_constants(self):
+        self.assertEqual(
+            SAFETY,
+            {
+                "stop_locked": True,
+                "cost_krw": 0,
+                "network_enabled": False,
+                "real_pc_control": False,
+                "personal_data_collection": False,
+                "inference_allowed": False,
+            },
+        )
+
+    def test_ast_import_whitelist(self):
+        files = self._package_sources()
+        self.assertGreaterEqual(len(files), 5)
+        for path in files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertIn(alias.name.split(".")[0], self.ALLOWED_IMPORTS, path.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        continue
+                    self.assertIn((node.module or "").split(".")[0], self.ALLOWED_IMPORTS, path.name)
+
+    def test_no_forbidden_calls_or_attributes(self):
+        for path in self._package_sources():
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    if isinstance(func, ast.Name):
+                        self.assertNotIn(func.id, self.FORBIDDEN_CALLS, path.name)
+                    elif isinstance(func, ast.Attribute):
+                        self.assertNotIn(func.attr, self.FORBIDDEN_ATTRS, path.name)
+
+    def test_no_network_or_process_references(self):
+        for path in self._package_sources():
+            text = path.read_text(encoding="utf-8")
+            for needle in ("http://", "https://", "urllib", "socket", "subprocess", "requests"):
+                self.assertNotIn(needle, text, f"{path.name}: {needle}")
+
+    def test_package_sources_contain_no_personal_data(self):
+        for path in self._package_sources():
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(schema.detect_personal_data(text), [], path.name)
+        self.assertEqual(schema.detect_personal_data(json.dumps(self.report_safe())), [])
+        self.assertEqual(schema.detect_personal_data(synthetic.run_synthetic_evaluation()), [])
+
+    def report_safe(self):
+        return synthetic.run_synthetic_evaluation()["summary"]
+
+
+class DocAndChangelogTests(unittest.TestCase):
+    def test_document_exists_with_required_sections(self):
+        self.assertTrue(DOC_PATH.exists(), "docs/QUALITY_04_PREFERENCE_PROFILE.md missing")
+        text = DOC_PATH.read_text(encoding="utf-8")
+        for needle in (
+            "QUALITY-04",
+            "사용자 명시",
+            "상황",
+            "대상",
+            "사용처",
+            "목적",
+            "활용법",
+            "수정",
+            "철회",
+            "버전",
+            "프로젝트",
+            "격리",
+            "합성",
+            "HYPOTHESIS",
+            "CONFIRMED",
+            "AWAITING_APPROVAL",
+            "STOP=TRUE",
+            "0원",
+            "미검증",
+        ):
+            self.assertIn(needle, text, f"missing section keyword: {needle}")
+
+    def test_document_states_no_real_user_data(self):
+        text = DOC_PATH.read_text(encoding="utf-8")
+        self.assertIn("실제 개인 취향 데이터", text)
+        self.assertIn("합성", text)
+        self.assertEqual(schema.detect_personal_data(text), [])
+
+    def test_changelog_mentions_quality04(self):
+        text = CHANGELOG_PATH.read_text(encoding="utf-8")
+        self.assertIn("QUALITY-04", text)
+        self.assertIn("feat/quality-04-pref-1221", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
