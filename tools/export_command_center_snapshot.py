@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""오프라인 로컬 변환기: 시트 내보내기(TASK/MESSAGES) -> 관제실 스냅샷 JSON.
+
+`command-center-mobile/sample_snapshot.json`과 호환되는
+`command-center-mobile.snapshot.v1` 스냅샷 1개를 만든다.
+
+경계 (이 파일이 지키는 선):
+- 표준 라이브러리만 사용한다. 네트워크 호출 0 (소켓/HTTP 클라이언트 import 없음).
+- 입력은 로컬 파일(`--tasks`, `--messages`, `--agents`) 또는 내장 합성 입력(`--sample`)뿐이다.
+- 시트에 쓰지 않는다. 외부로 아무것도 보내지 않는다. 비용 0원.
+- 민감정보(API 키, Bearer, 개인키 헤더, 이메일, 한국 휴대폰, 32자+ 토큰)는
+  `[REDACTED]`로 마스킹하고 개수만 `meta.redactedCount`에 남긴다. 원문은 출력하지 않는다.
+- `__proto__` / `constructor` / `prototype` 키는 읽는 즉시 버린다.
+- 추정 진행률·임의 점수는 만들지 않는다. 입력 시트에 적힌 상태 건수와 시각만 집계한다.
+- 실패하면 아무것도 쓰지 않는다(fail-closed, 종료 코드 2).
+- `command-center-mobile/` 아래 파일은 덮어쓰지 않는다(기존 모바일 앱 보호).
+
+CLI 예시:
+    python3 tools/export_command_center_snapshot.py --sample --now 2026-12-22T01:00:00+09:00
+    python3 tools/export_command_center_snapshot.py --tasks task.csv --messages messages.tsv \\
+        --mode auto --out /tmp/snapshot.json
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+SCHEMA_ID = "command-center-mobile.snapshot.v1"
+STALE_THRESHOLD_HOURS = 72
+KST = timezone(timedelta(hours=9))
+REDACTED = "[REDACTED]"
+DEFAULT_ORIGIN_MAIN = "0bddb7a"
+
+MAX_INPUT_BYTES = 5 * 1024 * 1024
+# command-center-mobile/app.js의 입력 상한(500,000자 / 1.5MB)과 맞춘다.
+MAX_SNAPSHOT_CHARS = 500000
+MAX_SNAPSHOT_BYTES = 1500000
+MAX_ITEMS = {"tracks": 20, "agents": 30, "tasks": 200, "messages": 200}
+
+DANGEROUS_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+NOT_AGENT_IDS = frozenset({"", "all", "user", "none", "-"})
+STATUS_ORDER = ("OPEN", "IN_PROGRESS", "BLOCKED", "DONE")
+UNASSIGNED_TRACK = "UNASSIGNED"
+MIN_TOKEN_ENTROPY = 3.0
+
+# 앱(app.js)이 그대로 쓰는 길이 상한과 맞춘다.
+_LEN = {
+    "id": 80,
+    "name": 80,
+    "role": 100,
+    "status": 24,
+    "status_long": 120,
+    "tone": 16,
+    "time": 40,
+    "note": 160,
+    "note_long": 200,
+    "title": 160,
+    "subject": 160,
+    "text": 400,
+    "short": 40,
+    "origin": 16,
+}
+
+
+class ExportError(ValueError):
+    """변환이 안전하게 끝낼 수 없을 때. 메시지에 원문 입력값을 넣지 않는다."""
+
+
+# ---------------------------------------------------------------------------
+# 민감정보 패턴 (필드 단위 레닥션)
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("bearer", re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._\-]{16,}")),
+    ("api-key-sk", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
+    ("google-api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
+    (
+        "github-token",
+        re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"),
+    ),
+    ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
+    ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")),
+    ("phone-kr", re.compile(r"(?<![0-9])01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}(?![0-9])")),
+)
+
+# 32자 이상 토큰. 앱의 long-token 규칙과 같은 문자 집합을 쓰되, 여기서는 엔트로피를 본다.
+_LONG_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])"
+    r"(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-]))"
+    r"(?=[A-Za-z0-9_\-]*[0-9])"
+    r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
+    r"[A-Za-z0-9_\-]{32,}"
+)
+
+# 직렬화된 최종 JSON에 대해 앱(app.js)의 scanSensitiveText와 같은 규칙으로 한 번 더 훑는다.
+# 앱이 불러오기를 차단하는 패턴이 스냅샷에 하나라도 남으면 안 되기 때문이다.
+_APP_PARITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
+    ("api-key-sk", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
+    ("github-token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}")),
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("bearer", re.compile(r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}")),
+    ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
+    ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")),
+    ("phone-kr", re.compile(r"\b01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}\b")),
+    (
+        "long-token",
+        re.compile(
+            r"\b(?=[A-Za-z0-9_\-]{32,}\b)(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}\b"
+        ),
+    ),
+)
+
+
+def _to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def shannon_entropy(text: str) -> float:
+    """문자 분포의 섀넌 엔트로피(비트/문자)."""
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(text)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _redact_long_tokens(text: str) -> tuple[str, int]:
+    count = 0
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal count
+        token = match.group(0)
+        if shannon_entropy(token) >= MIN_TOKEN_ENTROPY:
+            count += 1
+            return REDACTED
+        return token
+
+    out = _LONG_TOKEN_RE.sub(_repl, text)
+    return out, count
+
+
+def redact_text(value: Any) -> tuple[str, int]:
+    """민감정보를 `[REDACTED]`로 바꾸고 치환 횟수를 돌려준다.
+
+    1) 종류별 민감정보 패턴, 2) 32자+ 고엔트로피 토큰, 3) 앱과 같은 규칙의 안전망 순서로
+    적용한다. 3)은 엔트로피가 낮아도 앱이 차단하는 32자+ 숫자 포함 토큰을 마저 가린다.
+    """
+    text = _to_text(value)
+    total = 0
+    for _kind, pattern in _SENSITIVE_RULES:
+        text, n = pattern.subn(REDACTED, text)
+        total += n
+    text, n = _redact_long_tokens(text)
+    total += n
+    for _kind, pattern in _APP_PARITY_RULES:
+        text, n = pattern.subn(REDACTED, text)
+        total += n
+    return text, total
+
+
+def _sweep_text(text: str) -> tuple[str, int]:
+    """직렬화된 JSON 전체에 앱과 동일한 규칙을 적용한다(앱 차단 패턴 0 보장)."""
+    total = 0
+    for _kind, pattern in _APP_PARITY_RULES:
+        text, n = pattern.subn(REDACTED, text)
+        total += n
+    return text, total
+
+
+def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
+    """앱과 같은 규칙으로 남은 민감정보 패턴을 찾는다. 원문은 담지 않는다."""
+    src = _to_text(text)
+    findings: list[dict[str, Any]] = []
+    for kind, pattern in _APP_PARITY_RULES:
+        for match in pattern.finditer(src):
+            token = match.group(0)
+            if token == "":
+                continue
+            findings.append({"kind": kind, "start": match.start(), "length": len(token)})
+            if len(findings) >= 50:
+                return findings
+    return findings
+
+
+class _Redactor:
+    """필드 정리 + 민감정보 마스킹 + 개수 누적."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def text(self, value: Any, max_len: int = 500) -> str:
+        redacted, n = redact_text(value)
+        self.count += n
+        collapsed = re.sub(r"\s+", " ", redacted).strip()
+        return collapsed[:max_len]
+
+
+# ---------------------------------------------------------------------------
+# 시간 처리 (표시는 항상 KST)
+# ---------------------------------------------------------------------------
+
+
+def _excel_serial_to_datetime(serial: float) -> datetime | None:
+    if not (20000 <= serial < 80000):
+        return None
+    base = datetime(1899, 12, 30, tzinfo=KST)
+    try:
+        dt = base + timedelta(days=serial)
+    except OverflowError:
+        return None
+    return dt.replace(microsecond=0)
+
+
+def parse_datetime_text(text: str) -> datetime | None:
+    """시트에서 온 여러 시각 표기를 인식해 KST aware datetime으로 돌려준다."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    s = re.sub(r"\s*KST\s*$", "", raw, flags=re.IGNORECASE).strip()
+    s = s.replace("/", "-")
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        dt = None
+    if dt is None:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
+def normalize_timestamp(value: Any, redactor: _Redactor | None = None) -> tuple[str, datetime | None]:
+    """(ISO-8601 KST 문자열, aware datetime 또는 None). 해석 불가면 원문을 짧게 남긴다."""
+    if value is None or isinstance(value, bool):
+        return "", None
+    if isinstance(value, (int, float)):
+        dt = _excel_serial_to_datetime(float(value))
+        if dt is not None:
+            return dt.isoformat(timespec="seconds"), dt
+        raw = _to_text(value)
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return "", None
+        if re.fullmatch(r"\d{5}(?:\.\d+)?", raw):
+            dt = _excel_serial_to_datetime(float(raw))
+            if dt is not None:
+                return dt.isoformat(timespec="seconds"), dt
+    if redactor is not None:
+        cleaned = redactor.text(raw, _LEN["time"])
+    else:
+        cleaned, _n = redact_text(raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()[: _LEN["time"]]
+    dt = parse_datetime_text(cleaned)
+    if dt is None:
+        return cleaned, None
+    return dt.isoformat(timespec="seconds"), dt
+
+
+# ---------------------------------------------------------------------------
+# 키 정규화 / 프로토타입 오염 키 차단
+# ---------------------------------------------------------------------------
+
+
+def normalize_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", _to_text(key).strip().lower()).strip("_")
+
+
+def _is_dangerous_key(key: Any) -> bool:
+    raw = _to_text(key).strip().lower()
+    if raw in DANGEROUS_KEYS:
+        return True
+    return normalize_key(raw) in DANGEROUS_KEYS
+
+
+def _json_object_hook(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or _is_dangerous_key(key):
+            continue
+        nk = normalize_key(key)
+        if not nk or nk in DANGEROUS_KEYS:
+            continue
+        out[nk] = value
+    return out
+
+
+def normalize_rows(rows: Iterable[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    """행 목록에서 위험 키를 버리고 키를 정규화한다(스칼라 값만 남긴다)."""
+    if rows is None:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ExportError("입력 행이 객체 형식이 아닙니다.")
+        out: dict[str, Any] = {}
+        for key, value in row.items():
+            if _is_dangerous_key(key):
+                continue
+            nk = normalize_key(key)
+            if not nk or nk in DANGEROUS_KEYS:
+                continue
+            if isinstance(value, (dict, list, tuple, set)):
+                continue
+            out[nk] = value
+        normalized.append(out)
+    return normalized
+
+
+# ---------------------------------------------------------------------------
+# 입력 파싱 (CSV / TSV / JSON)
+# ---------------------------------------------------------------------------
+
+
+def detect_mode(source_name: str, text: str) -> str:
+    ext = Path(source_name or "").suffix.lower()
+    if ext == ".json":
+        return "json"
+    if ext == ".tsv":
+        return "tsv"
+    if ext == ".csv":
+        return "csv"
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        raise ExportError("입력이 비어 있습니다.")
+    first = stripped.splitlines()[0]
+    if first.lstrip().startswith(("{", "[")):
+        return "json"
+    if "\t" in first and "," not in first:
+        return "tsv"
+    if "," in first:
+        return "csv"
+    if "\t" in first:
+        return "tsv"
+    raise ExportError("입력 형식을 판별하지 못했습니다. --mode csv|tsv|json 을 지정하세요.")
+
+
+def _rows_from_json_data(data: Any, source_name: str) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        hint = (source_name or "").lower()
+        preferred = ("messages", "rows", "tasks", "data", "items")
+        if "message" in hint:
+            preferred = ("messages", "rows", "tasks", "data", "items")
+        elif "task" in hint:
+            preferred = ("tasks", "rows", "messages", "data", "items")
+        elif "agent" in hint:
+            preferred = ("agents", "rows", "tasks", "messages", "data", "items")
+        for key in preferred:
+            if isinstance(data.get(key), list):
+                return data[key]
+        for value in data.values():
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                return value
+        if any(k in data for k in ("id", "task_id", "msg_id", "agent_id")):
+            return [data]
+    raise ExportError("JSON 입력에서 행 배열을 찾지 못했습니다.")
+
+
+def _parse_json_rows(text: str, source_name: str) -> list[dict[str, str]]:
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        raise ExportError("JSON 입력이 비어 있습니다.")
+    try:
+        data = json.loads(stripped, object_pairs_hook=_json_object_hook)
+    except json.JSONDecodeError as exc:
+        # 원문 일부를 노출하지 않는다.
+        raise ExportError(f"JSON 문법 오류입니다 (줄 {exc.lineno}, 열 {exc.colno}).") from None
+    rows = _rows_from_json_data(data, source_name)
+    if not rows:
+        raise ExportError("JSON 입력에 변환할 행이 없습니다.")
+    out: list[dict[str, str]] = []
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise ExportError(f"JSON {index}번째 행이 객체가 아닙니다.")
+        out.append({k: _to_text(v) for k, v in row.items() if not isinstance(v, (dict, list))})
+    return out
+
+
+def _parse_delimited_rows(text: str, mode: str, source_name: str) -> list[dict[str, str]]:
+    delimiter = "\t" if mode == "tsv" else ","
+    body = text.lstrip("\ufeff")
+    reader = csv.reader(io.StringIO(body), delimiter=delimiter)
+    header: list[str | None] | None = None
+    rows: list[dict[str, str]] = []
+    for raw_row in reader:
+        if not raw_row or all((cell or "").strip() == "" for cell in raw_row):
+            continue
+        if header is None:
+            header = []
+            seen: set[str] = set()
+            for cell in raw_row:
+                if _is_dangerous_key(cell):
+                    header.append(None)
+                    continue
+                key = normalize_key(cell)
+                if not key or key in DANGEROUS_KEYS or key in seen:
+                    header.append(None)
+                    continue
+                seen.add(key)
+                header.append(key)
+            if not any(header):
+                raise ExportError("헤더 행이 비어 있습니다.")
+            continue
+        row: dict[str, str] = {}
+        for i, key in enumerate(header):
+            if key is None or i >= len(raw_row):
+                continue
+            row[key] = (raw_row[i] or "").strip()
+        rows.append(row)
+    if header is None:
+        raise ExportError("입력이 비어 있습니다.")
+    if not rows:
+        raise ExportError("데이터 행이 없습니다(헤더만 있거나 빈 입력).")
+    return rows
+
+
+def parse_rows(text: str, mode: str = "auto", *, source_name: str = "") -> list[dict[str, str]]:
+    """CSV/TSV/JSON 텍스트를 정규화된 행 목록으로 바꾼다."""
+    if not isinstance(text, str):
+        raise ExportError("입력은 텍스트여야 합니다.")
+    if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
+        raise ExportError("입력이 너무 큽니다(최대 5MB).")
+    eff_mode = detect_mode(source_name, text) if mode == "auto" else mode
+    if eff_mode == "json":
+        return _parse_json_rows(text, source_name)
+    if eff_mode in ("csv", "tsv"):
+        return _parse_delimited_rows(text, eff_mode, source_name)
+    raise ExportError(f"지원하지 않는 입력 형식입니다: {eff_mode}")
+
+
+def _require_columns(rows: Sequence[Mapping[str, Any]], kind: str, required: Sequence[tuple[str, Sequence[str]]]) -> None:
+    keys: set[str] = set()
+    for row in rows:
+        keys.update(row.keys())
+    for label, aliases in required:
+        if not any(alias in keys for alias in aliases):
+            raise ExportError(f"{kind} 입력에 필수 열이 없습니다: {label}")
+
+
+def _pick(row: Mapping[str, Any], aliases: Sequence[str]) -> Any:
+    for alias in aliases:
+        value = row.get(alias)
+        if value is not None and _to_text(value).strip() != "":
+            return value
+    return ""
+
+
+def normalize_status(value: Any) -> str:
+    raw = _to_text(value).strip().upper()
+    raw = re.sub(r"[\s\-]+", "_", raw).strip("_")
+    if raw == "INPROGRESS":
+        return "IN_PROGRESS"
+    if raw == "IN_PROGRESS":
+        return "IN_PROGRESS"
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# 행 -> 스냅샷 레코드
+# ---------------------------------------------------------------------------
+
+TASK_REQUIRED = (
+    ("id", ("id", "task_id")),
+    ("status", ("status", "state")),
+)
+MESSAGE_REQUIRED = (("msg_id", ("msg_id", "id")),)
+
+
+def _map_tasks(
+    rows: Sequence[Mapping[str, Any]],
+    redactor: _Redactor,
+    generated_dt: datetime,
+    stale_hours: int,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for index, row in enumerate(rows, start=2):
+        raw_id = _pick(row, ("id", "task_id"))
+        if _to_text(raw_id).strip() == "":
+            raise ExportError(f"TASK {index}번째 행에 id 값이 비어 있습니다.")
+        raw_status = _pick(row, ("status", "state"))
+        if _to_text(raw_status).strip() == "":
+            raise ExportError(f"TASK {index}번째 행에 status 값이 비어 있습니다.")
+        updated_raw = _pick(
+            row,
+            ("updated_at", "updated", "last_updated", "modified_at", "created_at", "created", "timestamp", "time"),
+        )
+        updated_iso, updated_dt = normalize_timestamp(updated_raw, redactor)
+        is_stale: bool | None
+        if updated_dt is None:
+            is_stale = None
+        else:
+            is_stale = (generated_dt - updated_dt) > timedelta(hours=stale_hours)
+        records.append(
+            {
+                "id": redactor.text(raw_id, _LEN["id"]),
+                "title": redactor.text(_pick(row, ("instruction", "title", "task", "content", "summary")), _LEN["title"]),
+                "owner": redactor.text(_pick(row, ("to_ai", "owner", "assignee", "target")), _LEN["id"]),
+                "status": redactor.text(normalize_status(raw_status), _LEN["status"]),
+                "updated_at": updated_iso,
+                "research_id": redactor.text(_pick(row, ("research_id", "track", "project")), _LEN["id"]),
+                "task_type": redactor.text(_pick(row, ("task_type", "type")), _LEN["short"]),
+                "isStale": is_stale,
+                "_updated_dt": updated_dt,
+                "_from_ai": redactor.text(_pick(row, ("from_ai", "from", "requester")), _LEN["id"]),
+            }
+        )
+    return records
+
+
+def _map_messages(rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for index, row in enumerate(rows, start=2):
+        raw_id = _pick(row, ("msg_id", "id"))
+        if _to_text(raw_id).strip() == "":
+            raise ExportError(f"MESSAGES {index}번째 행에 msg_id 값이 비어 있습니다.")
+        time_iso, time_dt = normalize_timestamp(_pick(row, ("created_at", "time", "timestamp", "created")), redactor)
+        msg_type = redactor.text(_pick(row, ("msg_type", "type")), _LEN["status"])
+        target = redactor.text(_pick(row, ("target_id", "target", "to_ai")), _LEN["id"])
+        subject_parts = []
+        if msg_type:
+            subject_parts.append(f"[{msg_type}]")
+        if target:
+            subject_parts.append(f"→ {target}")
+        records.append(
+            {
+                "id": redactor.text(raw_id, _LEN["id"]),
+                "time": time_iso,
+                "sender": redactor.text(_pick(row, ("sender_id", "sender", "from_ai")), _LEN["id"]),
+                "subject": " ".join(subject_parts)[: _LEN["subject"]],
+                "text": redactor.text(_pick(row, ("content", "text", "message", "instruction")), _LEN["text"]),
+                "_time_dt": time_dt,
+            }
+        )
+    return records
+
+
+def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> dict[str, dict[str, str]]:
+    index: dict[str, dict[str, str]] = {}
+    for row in agent_rows:
+        agent_id = redactor.text(_pick(row, ("agent_id", "id")), _LEN["id"])
+        if not agent_id:
+            continue
+        name = redactor.text(_pick(row, ("display_name", "name")), _LEN["name"]) or agent_id
+        role = redactor.text(_pick(row, ("role", "position")), _LEN["role"])
+        note = redactor.text(_pick(row, ("notes", "note")), _LEN["note"])
+        verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at", "last_active_at")), redactor)
+        index[agent_id] = {
+            "name": name,
+            "role": role,
+            "note": note,
+            "last_verified_at": verified_iso,
+            "_verified_dt": verified_dt,  # type: ignore[dict-item]
+        }
+    return index
+
+
+def _slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or "track"
+
+
+def _is_agent_id(value: str) -> bool:
+    return value.strip().lower() not in NOT_AGENT_IDS
+
+
+# ---------------------------------------------------------------------------
+# 스냅샷 조립
+# ---------------------------------------------------------------------------
+
+
+def build_snapshot(
+    task_rows: Sequence[Mapping[str, Any]] | None = None,
+    message_rows: Sequence[Mapping[str, Any]] | None = None,
+    agent_rows: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    mode: str = "csv",
+    generated_at: datetime | str | None = None,
+    synthetic: bool = False,
+    stale_threshold_hours: int = STALE_THRESHOLD_HOURS,
+    origin_main: str = DEFAULT_ORIGIN_MAIN,
+    stop: bool = True,
+    main_unchanged: bool = True,
+    cost_krw: int = 0,
+) -> dict[str, Any]:
+    """정규화된 TASK/MESSAGES(/AGENTS) 행으로 스냅샷 딕셔너리를 만든다."""
+    tasks_in = normalize_rows(task_rows)
+    messages_in = normalize_rows(message_rows)
+    agents_in = normalize_rows(agent_rows)
+    if task_rows is None and message_rows is None:
+        raise ExportError("변환할 TASK/MESSAGES 입력이 없습니다.")
+    if not tasks_in and not messages_in:
+        raise ExportError("변환할 TASK/MESSAGES 행이 없습니다.")
+    if stale_threshold_hours <= 0:
+        raise ExportError("staleThresholdHours는 양수여야 합니다.")
+
+    if generated_at is None:
+        generated_dt = datetime.now(KST).replace(microsecond=0)
+    elif isinstance(generated_at, datetime):
+        generated_dt = generated_at.astimezone(KST).replace(microsecond=0)
+    else:
+        parsed = parse_datetime_text(str(generated_at))
+        if parsed is None:
+            raise ExportError("--now 시각을 해석할 수 없습니다. ISO-8601 형식으로 주세요.")
+        generated_dt = parsed.replace(microsecond=0)
+    generated_iso = generated_dt.isoformat(timespec="seconds")
+
+    if tasks_in:
+        _require_columns(tasks_in, "TASK", TASK_REQUIRED)
+    if messages_in:
+        _require_columns(messages_in, "MESSAGES", MESSAGE_REQUIRED)
+
+    redactor = _Redactor()
+
+    origin_clean = redactor.text(origin_main, _LEN["origin"])
+    stop_txt = "STOP=TRUE" if stop else "STOP=FALSE"
+    main_txt = "origin/main 무변경" if main_unchanged else "origin/main 변경 감지"
+    cost_txt = "0원" if cost_krw == 0 else f"비용 {cost_krw}원"
+    prefix = "합성 샘플" if synthetic else "로컬 파일 오프라인 변환"
+    gates = {
+        "stop": bool(stop),
+        "main_unchanged": bool(main_unchanged),
+        "origin_main": origin_clean,
+        "cost_krw": int(cost_krw),
+        "note": f"{prefix} · {stop_txt} · {main_txt}({origin_clean}) · {cost_txt} · 외부 요청 0",
+    }
+
+    tasks_full = _map_tasks(tasks_in, redactor, generated_dt, stale_threshold_hours)
+    messages_full = _map_messages(messages_in, redactor)
+    agent_index = _agent_sheet_index(agents_in, redactor)
+    stale_delta = timedelta(hours=stale_threshold_hours)
+
+    # --- AI 목록: AGENTS 시트 + TASK(to_ai/from_ai) + MESSAGES(sender/target) ---
+    agent_ids: set[str] = set(agent_index.keys())
+    for task in tasks_full:
+        for candidate in (task["owner"], task["_from_ai"]):
+            if _is_agent_id(candidate):
+                agent_ids.add(candidate)
+    for message in messages_full:
+        for candidate in (message["sender"],):  # type: ignore[union-attr]
+            if _is_agent_id(candidate):
+                agent_ids.add(candidate)
+
+    # --- AI별 집계 (상태 건수, 마지막 활동, 72시간+ 경과) ---
+    # AI id를 맵의 키로 쓰지 않고 목록(id 필드)으로 둔다 — 입력에서 온 id가
+    # constructor/__proto__ 같은 키가 되어 소비자(JS)에서 문제를 일으키지 않게 한다.
+    agent_aggregates: list[dict[str, Any]] = []
+    agents_out: list[dict[str, Any]] = []
+    for agent_id in sorted(agent_ids):
+        owned = [t for t in tasks_full if t["owner"] == agent_id]
+        counts = {status: 0 for status in STATUS_ORDER}
+        for task in owned:
+            if task["status"] in counts:
+                counts[task["status"]] += 1
+        sent = [m for m in messages_full if m["sender"] == agent_id]
+        activity: list[datetime] = []
+        activity.extend(t["_updated_dt"] for t in owned if t["_updated_dt"] is not None)
+        activity.extend(m["_time_dt"] for m in sent if m["_time_dt"] is not None)
+        sheet_entry = agent_index.get(agent_id)
+        if sheet_entry is not None and sheet_entry.get("_verified_dt") is not None:
+            activity.append(sheet_entry["_verified_dt"])  # type: ignore[arg-type]
+        last_dt = max(activity) if activity else None
+        is_stale_agent: bool | None = None if last_dt is None else (generated_dt - last_dt) > stale_delta
+        stale_task_count = sum(1 for t in owned if t["isStale"] is True)
+
+        if counts["IN_PROGRESS"] > 0:
+            state = "working"
+        elif counts["BLOCKED"] > 0:
+            state = "blocked"
+        elif counts["OPEN"] > 0:
+            state = "waiting"
+        elif counts["DONE"] > 0:
+            state = "waiting"
+        else:
+            state = "unknown"
+
+        agents_out.append(
+            {
+                "id": agent_id,
+                "name": sheet_entry["name"] if sheet_entry else agent_id,
+                "role": sheet_entry["role"] if sheet_entry else "",
+                "state": state,
+                "last_active_at": last_dt.isoformat(timespec="seconds") if last_dt else "",
+                "note": sheet_entry["note"] if sheet_entry else "",
+                "task_counts": dict(counts),
+                "isStale": is_stale_agent,
+            }
+        )
+        agent_aggregates.append(
+            {
+                "id": agent_id,
+                "counts": dict(counts),
+                "lastActivityAt": last_dt.isoformat(timespec="seconds") if last_dt else None,
+                "isStale": is_stale_agent,
+                "staleTaskCount": stale_task_count,
+            }
+        )
+
+    # --- 트랙: TASK의 research_id별 상태 건수 집계 (브랜치·커밋은 시트에 없으므로 비움) ---
+    track_groups: dict[str, list[dict[str, Any]]] = {}
+    for task in tasks_full:
+        key = task["research_id"] or UNASSIGNED_TRACK
+        track_groups.setdefault(key, []).append(task)
+    track_items: list[tuple[datetime | None, str, dict[str, Any]]] = []
+    used_track_ids: set[str] = set()
+    for seq, (name, group) in enumerate(sorted(track_groups.items()), start=1):
+        counts = {status: 0 for status in STATUS_ORDER}
+        for task in group:
+            if task["status"] in counts:
+                counts[task["status"]] += 1
+        owners: dict[str, int] = {}
+        for task in group:
+            if task["owner"]:
+                owners[task["owner"]] = owners.get(task["owner"], 0) + 1
+        owner = ""
+        if owners:
+            owner = sorted(owners.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        group_times = [t["_updated_dt"] for t in group if t["_updated_dt"] is not None]
+        max_dt = max(group_times) if group_times else None
+        if counts["BLOCKED"] > 0:
+            tone = "danger"
+        elif counts["OPEN"] + counts["IN_PROGRESS"] > 0:
+            tone = "warn"
+        elif counts["DONE"] > 0:
+            tone = "ok"
+        else:
+            tone = "neutral"
+        track_id = "track-" + _slug(name)
+        if track_id in used_track_ids:
+            track_id = f"{track_id}-{seq}"
+        used_track_ids.add(track_id)
+        track_items.append(
+            (
+                max_dt,
+                name,
+                {
+                    "id": track_id[: _LEN["id"]],
+                    "name": name[: _LEN["name"]],
+                    "branch": "",
+                    "commit": "",
+                    "status": " · ".join(f"{s} {counts[s]}" for s in STATUS_ORDER)[: _LEN["status_long"]],
+                    "status_tone": tone,
+                    "gate": f"{stop_txt} 유지 · {cost_txt}"[: _LEN["status_long"]],
+                    "owner": owner[: _LEN["id"]],
+                    "updated_at": max_dt.isoformat(timespec="seconds") if max_dt else "",
+                    "note": "TASK research_id 집계 (상태 건수만 기록)",
+                },
+            )
+        )
+    track_items.sort(
+        key=lambda item: (
+            item[0] is not None,
+            item[0].timestamp() if item[0] is not None else float("-inf"),
+            item[1],
+        ),
+        reverse=True,
+    )
+    tracks_out = [item[2] for item in track_items[:MAX_ITEMS["tracks"]]]
+
+    # --- 목록 상한(앱 상한과 동일) ---
+    ordered_tasks = sorted(
+        tasks_full,
+        key=lambda t: (
+            t["_updated_dt"] is not None,
+            t["_updated_dt"].timestamp() if t["_updated_dt"] is not None else float("-inf"),
+            t["id"],
+        ),
+        reverse=True,
+    )
+    tasks_out = [
+        {k: v for k, v in task.items() if not k.startswith("_")}
+        for task in ordered_tasks[: MAX_ITEMS["tasks"]]
+    ]
+
+    ordered_messages = sorted(
+        messages_full,
+        key=lambda m: (
+            m["_time_dt"] is not None,
+            m["_time_dt"].timestamp() if m["_time_dt"] is not None else float("-inf"),
+        ),
+    )
+    messages_out = [
+        {k: v for k, v in message.items() if not k.startswith("_")}
+        for message in ordered_messages[-MAX_ITEMS["messages"] :]
+    ]
+
+    # --- 전체 집계 ---
+    by_status = {status: 0 for status in STATUS_ORDER}
+    other_status = 0
+    stale_tasks = 0
+    unknown_time_tasks = 0
+    for task in tasks_full:
+        if task["status"] in by_status:
+            by_status[task["status"]] += 1
+        else:
+            other_status += 1
+        if task["isStale"] is True:
+            stale_tasks += 1
+        if task["isStale"] is None:
+            unknown_time_tasks += 1
+    message_times = [m["_time_dt"] for m in messages_full if m["_time_dt"] is not None]
+    last_message_dt = max(message_times) if message_times else None
+
+    aggregates = {
+        "staleThresholdHours": stale_threshold_hours,
+        "tasks": {
+            "total": len(tasks_full),
+            "byStatus": {**by_status, "OTHER": other_status},
+            "stale": stale_tasks,
+            "unknownTime": unknown_time_tasks,
+        },
+        "agents": agent_aggregates,
+        "messages": {
+            "total": len(messages_full),
+            "lastMessageAt": last_message_dt.isoformat(timespec="seconds") if last_message_dt else None,
+        },
+    }
+
+    meta = {
+        "generator": "tools/export_command_center_snapshot.py",
+        "mode": mode,
+        "offline": True,
+        "networkCalls": 0,
+        "synthetic": bool(synthetic),
+        "redactedCount": redactor.count,
+        "staleThresholdHours": stale_threshold_hours,
+        "itemLimits": dict(MAX_ITEMS),
+        "sourceRowCounts": {
+            "tasks": len(tasks_in),
+            "messages": len(messages_in),
+            "agents": len(agents_in),
+        },
+    }
+
+    return {
+        "schema": SCHEMA_ID,
+        "schemaVersion": SCHEMA_ID,
+        "synthetic": bool(synthetic),
+        "generated_at": generated_iso,
+        "generatedAt": generated_iso,
+        "staleThresholdHours": stale_threshold_hours,
+        "gates": gates,
+        "meta": meta,
+        "tracks": tracks_out,
+        "agents": agents_out,
+        "tasks": tasks_out,
+        "messages": messages_out,
+        "aggregates": aggregates,
+    }
+
+
+def serialize_snapshot(snapshot: Mapping[str, Any]) -> str:
+    """스냅샷을 JSON 텍스트로 직렬화하고, 앱이 차단할 패턴이 0임을 확인한다."""
+    if not isinstance(snapshot, Mapping):
+        raise ExportError("스냅샷은 객체여야 합니다.")
+    data: dict[str, Any] = json.loads(json.dumps(snapshot, ensure_ascii=False))
+    meta = data.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        data["meta"] = meta
+    meta["redactedCount"] = int(meta.get("redactedCount", 0) or 0)
+    for _attempt in range(4):
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        swept, count = _sweep_text(text)
+        if count == 0:
+            break
+        try:
+            data = json.loads(swept)
+        except json.JSONDecodeError:
+            raise ExportError("민감정보 마스킹 결과가 JSON 형식을 깨뜨려 출력을 중단했습니다.") from None
+        meta = data.setdefault("meta", {})
+        meta["redactedCount"] = int(meta.get("redactedCount", 0) or 0) + count
+    else:
+        raise ExportError("민감정보 마스킹이 수렴하지 않아 출력을 중단했습니다.")
+    final_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    findings = scan_sensitive_text(final_text)
+    if findings:
+        kinds = ", ".join(sorted({str(f["kind"]) for f in findings}))
+        raise ExportError(f"민감정보 패턴이 남아 있어 출력을 중단했습니다: {kinds}")
+    if len(final_text) > MAX_SNAPSHOT_CHARS or len(final_text.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
+        raise ExportError("스냅샷이 관제실 앱의 입력 상한(500,000자 / 1.5MB)을 넘어 출력을 중단했습니다.")
+    return final_text
+
+
+# ---------------------------------------------------------------------------
+# 내장 합성 입력 (--sample)
+# ---------------------------------------------------------------------------
+
+
+def sample_rows(now: datetime | None = None) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
+    """합성 TASK/MESSAGES/AGENTS 행. 실제 시트 값·개인정보 없음."""
+    base = (now or datetime.now(KST)).astimezone(KST).replace(microsecond=0)
+
+    def ago(hours: float) -> str:
+        return (base - timedelta(hours=hours)).isoformat(timespec="seconds")
+
+    agent_rows = [
+        {"agent_id": "syn-agent-01", "display_name": "합성 AI A", "role": "주 연구 실행 · 코드 개발", "notes": "합성 샘플"},
+        {"agent_id": "syn-agent-02", "display_name": "합성 AI B", "role": "독립 교차검증", "notes": "합성 샘플"},
+        {"agent_id": "syn-agent-03", "display_name": "합성 AI C", "role": "보안 교차검증", "notes": "합성 샘플"},
+        {"agent_id": "syn-agent-04", "display_name": "합성 AI D", "role": "UI · 접근성", "notes": "합성 샘플"},
+        {"agent_id": "syn-agent-05", "display_name": "합성 AI E", "role": "문서 · 기준", "notes": "합성 샘플 · 3일 이상 활동 없음"},
+    ]
+
+    task_rows = [
+        {
+            "id": "syn-task-001",
+            "created_at": ago(80),
+            "from_ai": "syn-agent-01",
+            "to_ai": "syn-agent-02",
+            "research_id": "QUALITY-04",
+            "task_type": "VERIFY",
+            "instruction": "합성 과제: 교차검증 대기",
+            "priority": "HIGH",
+            "status": "OPEN",
+        },
+        {
+            "id": "syn-task-002",
+            "created_at": ago(78),
+            "from_ai": "syn-agent-01",
+            "to_ai": "syn-agent-03",
+            "research_id": "D-PREP",
+            "task_type": "VERIFY",
+            "instruction": "합성 과제: 실제 PC 시험 승인 대기",
+            "priority": "HIGH",
+            "status": "BLOCKED",
+        },
+        {
+            "id": "syn-task-003",
+            "created_at": ago(1),
+            "from_ai": "syn-agent-02",
+            "to_ai": "syn-agent-01",
+            "research_id": "COMMAND_CENTER",
+            "task_type": "BUILD",
+            "instruction": "합성 과제: 모바일 관제실 PoC",
+            "priority": "HIGH",
+            "status": "IN_PROGRESS",
+        },
+        {
+            "id": "syn-task-004",
+            "created_at": ago(3),
+            "from_ai": "syn-agent-01",
+            "to_ai": "syn-agent-04",
+            "research_id": "COMMAND_CENTER",
+            "task_type": "UI",
+            "instruction": "합성 과제: UI 접근성 점검",
+            "priority": "MEDIUM",
+            "status": "IN_PROGRESS",
+        },
+        {
+            "id": "syn-task-005",
+            "created_at": ago(90),
+            "from_ai": "syn-agent-01",
+            "to_ai": "syn-agent-05",
+            "research_id": "QUALITY-04",
+            "task_type": "DOC",
+            "instruction": "합성 과제: 완료된 문서 정리",
+            "priority": "LOW",
+            "status": "DONE",
+        },
+        {
+            "id": "syn-task-006",
+            "created_at": ago(30),
+            "from_ai": "syn-agent-02",
+            "to_ai": "syn-agent-01",
+            "research_id": "QUALITY-04",
+            "task_type": "BUILD",
+            "instruction": "합성 과제: 변환기 단위 테스트",
+            "priority": "HIGH",
+            "status": "DONE",
+        },
+        {
+            "id": "syn-task-007",
+            "created_at": ago(5),
+            "from_ai": "syn-agent-01",
+            "to_ai": "syn-agent-02",
+            "research_id": "COMMAND_CENTER",
+            "task_type": "VERIFY",
+            "instruction": "합성 과제: 스냅샷 스키마 대조",
+            "priority": "MEDIUM",
+            "status": "OPEN",
+        },
+        {
+            "id": "syn-task-008",
+            "created_at": ago(50),
+            "from_ai": "syn-agent-03",
+            "to_ai": "syn-agent-01",
+            "research_id": "D-PREP",
+            "task_type": "DOC",
+            "instruction": "합성 과제: 문서 초안",
+            "priority": "LOW",
+            "status": "DONE",
+        },
+    ]
+
+    message_rows = [
+        {
+            "msg_id": "syn-msg-001",
+            "created_at": ago(6),
+            "sender_id": "syn-agent-02",
+            "target_id": "ALL",
+            "research_id": "QUALITY-04",
+            "msg_type": "REPORT",
+            "content": "[합성 샘플] 교차검증 결과 P0~P2 0건으로 기록됨. 실제 데이터 아님.",
+            "round_count": "0",
+            "dedup_key": "syn-dedup-001",
+        },
+        {
+            "msg_id": "syn-msg-002",
+            "created_at": ago(4),
+            "sender_id": "syn-agent-01",
+            "target_id": "ALL",
+            "research_id": "COMMAND_CENTER",
+            "msg_type": "REPORT",
+            "content": "[합성 샘플] 오프라인 스냅샷 변환기 초안을 기록함. 실제 데이터 아님.",
+            "round_count": "0",
+            "dedup_key": "syn-dedup-002",
+        },
+        {
+            "msg_id": "syn-msg-003",
+            "created_at": ago(2),
+            "sender_id": "syn-agent-03",
+            "target_id": "syn-agent-01",
+            "research_id": "D-PREP",
+            "msg_type": "TASK",
+            "content": "[합성 샘플] 승인 대기 항목을 확인함. 실제 데이터 아님.",
+            "round_count": "0",
+            "dedup_key": "syn-dedup-003",
+        },
+        {
+            "msg_id": "syn-msg-004",
+            "created_at": ago(1),
+            "sender_id": "syn-agent-04",
+            "target_id": "ALL",
+            "research_id": "COMMAND_CENTER",
+            "msg_type": "NOTE",
+            "content": "[합성 샘플] 접근성 점검 항목을 진행 중으로 기록함. 실제 데이터 아님.",
+            "round_count": "0",
+            "dedup_key": "syn-dedup-004",
+        },
+        {
+            "msg_id": "syn-msg-005",
+            "created_at": ago(0.5),
+            "sender_id": "syn-agent-01",
+            "target_id": "ALL",
+            "research_id": "QUALITY-04",
+            "msg_type": "SYSTEM",
+            "content": "[합성 샘플] 합성 입력 변환 시험 완료. 실제 데이터 아님.",
+            "round_count": "0",
+            "dedup_key": "syn-dedup-005",
+        },
+    ]
+    return task_rows, message_rows, agent_rows
+
+
+# ---------------------------------------------------------------------------
+# 파일 입출력 + 상위 export 함수
+# ---------------------------------------------------------------------------
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def write_output(text: str, out: str | os.PathLike[str] | None, *, force: bool = False) -> None:
+    """표준 출력 또는 파일에 쓴다. 보호 경로·기존 파일은 거부하고, 원자적으로 교체한다."""
+    if out is None or str(out) == "-":
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return
+    target = Path(out)
+    try:
+        resolved = target.resolve(strict=False)
+    except OSError:
+        raise ExportError("출력 경로를 해석할 수 없습니다.") from None
+    protected = (_repo_root() / "command-center-mobile").resolve()
+    if resolved == protected or protected in resolved.parents:
+        raise ExportError("보호 경로(command-center-mobile/)에는 쓸 수 없습니다. 기존 모바일 앱 파일은 덮어쓰지 않습니다.")
+    if resolved.exists() and resolved.is_dir():
+        raise ExportError("출력 경로가 디렉터리입니다.")
+    if resolved.exists() and not force:
+        raise ExportError("출력 파일이 이미 있습니다. 덮어쓰려면 --force를 지정하세요.")
+    parent = resolved.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(parent), prefix=".snapshot-", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, resolved)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_rows(path: str | os.PathLike[str], mode: str, *, source_name: str = "") -> list[dict[str, str]]:
+    file_path = Path(path)
+    try:
+        if not file_path.is_file():
+            raise ExportError("입력 파일을 찾을 수 없습니다.")
+        size = file_path.stat().st_size
+        if size > MAX_INPUT_BYTES:
+            raise ExportError("입력이 너무 큽니다(최대 5MB).")
+        text = file_path.read_text(encoding="utf-8-sig")
+    except ExportError:
+        raise
+    except (OSError, UnicodeDecodeError):
+        raise ExportError("입력 파일을 읽을 수 없습니다(UTF-8 텍스트 파일이어야 합니다).") from None
+    return parse_rows(text, mode, source_name=source_name or file_path.name)
+
+
+def export(
+    *,
+    tasks_path: str | os.PathLike[str] | None = None,
+    messages_path: str | os.PathLike[str] | None = None,
+    agents_path: str | os.PathLike[str] | None = None,
+    mode: str = "auto",
+    sample: bool = False,
+    synthetic: bool = False,
+    now: datetime | str | None = None,
+    stale_threshold_hours: int = STALE_THRESHOLD_HOURS,
+    origin_main: str = DEFAULT_ORIGIN_MAIN,
+    stop: bool = True,
+    main_unchanged: bool = True,
+    cost_krw: int = 0,
+) -> dict[str, Any]:
+    """파일(또는 --sample)을 읽어 스냅샷 딕셔너리를 만든다."""
+    if sample and (tasks_path or messages_path or agents_path):
+        raise ExportError("--sample 과 --tasks/--messages/--agents 는 함께 쓸 수 없습니다.")
+    if not sample and not (tasks_path or messages_path or agents_path):
+        raise ExportError("--tasks/--messages 또는 --sample 중 하나 이상이 필요합니다.")
+    if mode not in ("auto", "csv", "tsv", "json"):
+        raise ExportError("지원하지 않는 --mode 입니다.")
+
+    if isinstance(now, datetime):
+        generated_dt: datetime | None = now.astimezone(KST).replace(microsecond=0)
+    elif now is None:
+        generated_dt = datetime.now(KST).replace(microsecond=0)
+    else:
+        parsed = parse_datetime_text(str(now))
+        if parsed is None:
+            raise ExportError("--now 시각을 해석할 수 없습니다. ISO-8601 형식으로 주세요.")
+        generated_dt = parsed.replace(microsecond=0)
+
+    if sample:
+        task_rows, message_rows, agent_rows = sample_rows(generated_dt)
+        return build_snapshot(
+            task_rows,
+            message_rows,
+            agent_rows,
+            mode="sample",
+            generated_at=generated_dt,
+            synthetic=True,
+            stale_threshold_hours=stale_threshold_hours,
+            origin_main=origin_main,
+            stop=stop,
+            main_unchanged=main_unchanged,
+            cost_krw=cost_krw,
+        )
+
+    task_rows = _load_rows(tasks_path, mode) if tasks_path else []
+    message_rows = _load_rows(messages_path, mode) if messages_path else []
+    agent_rows = _load_rows(agents_path, mode) if agents_path else []
+    if not task_rows and not message_rows:
+        raise ExportError("변환할 TASK/MESSAGES 행이 없습니다.")
+    return build_snapshot(
+        task_rows,
+        message_rows,
+        agent_rows,
+        mode=mode,
+        generated_at=generated_dt,
+        synthetic=bool(synthetic),
+        stale_threshold_hours=stale_threshold_hours,
+        origin_main=origin_main,
+        stop=stop,
+        main_unchanged=main_unchanged,
+        cost_krw=cost_krw,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="export_command_center_snapshot.py",
+        description=(
+            "공동 AI 연구소 TASK/MESSAGES 시트 내보내기(CSV·TSV·JSON)를 관제실 모바일 오프라인 "
+            "스냅샷 JSON(command-center-mobile.snapshot.v1)으로 바꾼다. 로컬 파일만 읽고 외부로 "
+            "아무것도 보내지 않는다."
+        ),
+        epilog=(
+            "예: %(prog)s --sample --now 2026-12-22T01:00:00+09:00 | "
+            "%(prog)s --tasks task.csv --messages messages.tsv --out snapshot.json"
+        ),
+    )
+    parser.add_argument("--tasks", metavar="PATH", help="TASK 시트를 내보낸 로컬 파일")
+    parser.add_argument("--messages", metavar="PATH", help="MESSAGES 시트를 내보낸 로컬 파일")
+    parser.add_argument("--agents", metavar="PATH", help="(선택) AGENTS 시트를 내보낸 로컬 파일")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "csv", "tsv", "json"),
+        default="auto",
+        help="입력 형식. auto는 파일 확장자와 첫 줄로 판별한다 (기본 auto)",
+    )
+    parser.add_argument("--sample", action="store_true", help="내장 합성 입력으로 스냅샷을 만든다")
+    parser.add_argument("--out", metavar="PATH", help="출력 파일 경로. 생략하거나 '-'이면 표준 출력")
+    parser.add_argument("--force", action="store_true", help="기존 출력 파일 덮어쓰기 허용(보호 경로는 항상 거부)")
+    parser.add_argument("--now", metavar="ISO", help="generated_at 기준 시각(미지정 시 현재 시각 KST)")
+    parser.add_argument("--synthetic", action="store_true", help="입력이 합성 데이터임을 스냅샷에 표시")
+    parser.add_argument("--origin-main", default=DEFAULT_ORIGIN_MAIN, help="origin/main 기준 커밋(기본 0bddb7a)")
+    parser.add_argument("--stop", choices=("true", "false"), default="true", help="STOP 게이트 값(기본 true)")
+    parser.add_argument("--main-unchanged", choices=("true", "false"), default="true", help="origin/main 무변경 여부(기본 true)")
+    parser.add_argument("--cost-krw", type=int, default=0, help="이번 변환 비용(원, 기본 0)")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        snapshot = export(
+            tasks_path=args.tasks,
+            messages_path=args.messages,
+            agents_path=args.agents,
+            mode=args.mode,
+            sample=bool(args.sample),
+            synthetic=bool(args.synthetic),
+            now=args.now,
+            origin_main=args.origin_main,
+            stop=args.stop == "true",
+            main_unchanged=args.main_unchanged == "true",
+            cost_krw=args.cost_krw,
+        )
+        text = serialize_snapshot(snapshot)
+        write_output(text, args.out, force=bool(args.force))
+    except ExportError as exc:
+        print(f"오류: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"오류: 파일 처리에 실패했습니다({exc.strerror or type(exc).__name__}).", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
