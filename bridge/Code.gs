@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- *  AI LAB BRIDGE — Google Apps Script 웹앱 (Code.gs)  v1.4.1
+ *  AI LAB BRIDGE — Google Apps Script 웹앱 (Code.gs)  v1.4.2
  *  공동 AI 연구소 (Pickle × ChatGPT) Google Sheets 브리지 (Worker Bridge)
  * ----------------------------------------------------------------------------
  *  구조
@@ -34,6 +34,19 @@
  *      쿼리 worker_token 은 WORKER_TOKEN_IN_QUERY 로 거부한다.
  *      모든 경로에서 expires_at · scope(worker:poll/worker:report) · worker_id 바인딩을 검증한다.
  *    - 스프레드시트 ID 는 코드에 하드코딩하지 않고 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
+ *
+ *  ★ v1.4.2 변경 — 클로드 1 P2 4건 보강 (CLAUDE1-MSG-1221-01 / PKL2-CLAUDE-001)
+ *    - (a) workerPropMap_ fail-closed: LEASES/DONE/ATTEMPTS 등 작업자 상태 JSON 파싱 실패·
+ *      비객체 값 시 빈 맵 {} 로 대체하지 않고 STATE_CORRUPT 오류 + LAB_WORKER_STOP=TRUE 전환.
+ *      (활성 lease·완료 원장 소실로 인한 중복 실행 차단)
+ *    - (b) saveWorkerPropMaps_: 상태 맵 저장 전 UTF-8 바이트 크기(8KB 상한)를 전부 검사해
+ *      하나라도 넘거나 쓰기 실패 시 아무것도 남기지 않는다(전부 성공/전부 거부 + 롤백 + 읽기 검증).
+ *      크기 초과·저장 실패 시 LAB_WORKER_STOP=TRUE 로 fail-closed.
+ *    - (c) bumpWriteBudget_: LockService 스크립트 잠금 안에서 get→put 을 원자적으로 수행하고
+ *      CacheService 장애 시 WRITE_BUDGET_UNAVAILABLE 로 fail-closed (기존 fail-open 제거).
+ *    - (d) authenticate_/authenticateWorker_: 인증 실패 횟수를 CacheService 로 카운트해
+ *      10분 내 10회 초과 시 AUTH_RATE_LIMITED 로 일시 거부(종류별 API 키/작업자 토큰 분리).
+ *      성공/실패 감사 로그는 키 종류·사유 코드만 남기고 키/토큰/해시 값은 절대 남기지 않는다.
  *
  *  ★ v1.4.1 변경 — P0 #2~#4 보강·STOP fail-closed (GPT-DEV-038 / MUSE1-RP-001)
  *    - [P0 #2] 일반 API 키의 워커 작업 투입 차단: TASK append 에서 task_type 이
@@ -97,7 +110,7 @@
  */
 
 const CONFIG = {
-  VERSION: '1.4.1',
+  VERSION: '1.4.2',
   SERVICE: 'ai-lab-worker-bridge',
 
   // 공동 AI 연구소 스프레드시트 ID 는 스크립트 속성 LAB_SPREADSHEET_ID 에서만 읽는다.
@@ -138,8 +151,21 @@ const CONFIG = {
     CKPT_SEQ_PROP: 'LAB_WORKER_CKPT_SEQ',
     MAX_DONE_ENTRIES: 60,
     MAX_HANDOFFS: 20,
-    MAX_CHECKPOINTS: 20
+    MAX_CHECKPOINTS: 20,
+    // v1.4.2 (b): Apps Script 속성 값 한도 9KB 전에 8KB(UTF-8 바이트)에서 거부한다
+    MAX_STATE_PROP_BYTES: 8 * 1024
   },
+
+  // v1.4.2 (d): 인증 실패 레이트 리밋 (CacheService 카운터, 종류별 분리)
+  AUTH_GUARD: {
+    WINDOW_SECONDS: 600,
+    MAX_FAILURES: 10,
+    API_FAIL_KEY: 'LAB_AUTH_FAIL_API',
+    WORKER_FAIL_KEY: 'LAB_AUTH_FAIL_WORKER'
+  },
+
+  // v1.4.2 (c): 분당 쓰기 예산 카운터 키
+  WRITE_BUDGET_KEY: 'LAB_WRITE_COUNT',
 
   // 공동 연구 주제 기본값
   DEFAULT_RESEARCH_TOPIC: '실물 연계 포켓몬 카드 NFT와 실물 농구 카드 차익 거래',
@@ -444,19 +470,25 @@ function authenticate_(params) {
   const props = PropertiesService.getScriptProperties();
   const shared = props.getProperty(CONFIG.PROPS.API_KEY);
   if (!shared) {
+    authAudit_('failure', 'api_key', 'SERVER_NOT_CONFIGURED');
     throw new AppError('SERVER_NOT_CONFIGURED', 'LAB_API_KEY 가 Script Properties 에 설정되지 않았습니다. Apps Script 프로젝트 설정 > 스크립트 속성에 LAB_API_KEY 를 추가하세요.');
   }
+  // v1.4.2 (d): 인증 실패가 짧은 시간에 많으면 키 비교 전에 일시 거부한다 (Cache 장애 시 fail-closed)
+  authGuardCheck_('api');
   const presented = (params && params.api_key !== undefined && params.api_key !== null) ? String(params.api_key).trim() : '';
   if (!presented) {
+    authAudit_('failure', 'api_key', 'UNAUTHORIZED_MISSING');
     throw new AppError('UNAUTHORIZED', 'api_key 가 없습니다. POST 본문(JSON)의 api_key 필드에 인증키를 넣어 주세요. (Apps Script 는 Authorization 헤더를 읽을 수 없습니다)');
   }
   if (secureEquals_(presented, String(shared).trim())) {
     // v1.4.1 (P0 #2): 공용 키는 신원이 고정되지 않는다 — 워커 작업 투입/TASK 수정 불가
+    authAudit_('success', 'shared', 'OK');
     return { caller_ai: null, key_type: 'shared', enqueue_allowed: false };
   }
   // v1.4.1 (P0 #2): 선택 — 워커 작업 투입 전용 생산자 키 (LAB_ENQUEUE_API_KEY)
   const enqueueKey = props.getProperty(CONFIG.PROPS.ENQUEUE_API_KEY);
   if (enqueueKey && secureEquals_(presented, String(enqueueKey).trim())) {
+    authAudit_('success', 'enqueue', 'OK');
     return { caller_ai: null, key_type: 'enqueue', enqueue_allowed: true };
   }
   // 선택: AI 별 신원 고정 키 (신원이 고정된 승인된 키 — 워커 작업 투입 허용)
@@ -467,10 +499,102 @@ function authenticate_(params) {
   for (let i = 0; i < aiKeys.length; i++) {
     const stored = props.getProperty(aiKeys[i][0]);
     if (stored && secureEquals_(presented, String(stored).trim())) {
+      authAudit_('success', 'ai', 'OK');
       return { caller_ai: aiKeys[i][1], key_type: 'ai', enqueue_allowed: true };
     }
   }
+  // v1.4.2 (d): 실패 횟수 카운트 + 감사 로그(키 값은 남기지 않는다)
+  authGuardRecordFailure_('api');
+  authAudit_('failure', 'api_key', 'UNAUTHORIZED');
   throw new AppError('UNAUTHORIZED', 'api_key 가 올바르지 않습니다.');
+}
+
+/* ---- v1.4.2 (d): 인증 실패 레이트 리밋 + 감사 로그 -------------------------------
+ * - Apps Script 는 요청 IP·헤더를 볼 수 없으므로 카운터는 인증 종류(api/worker)별 전역이다.
+ * - 10분 창에서 실패가 10회 이상이면(즉 10회 초과 시도) 해당 종류의 모든 인증을 창이 끝날 때까지
+ *   AUTH_RATE_LIMITED 로 거부한다. 인증 성공은 카운터를 지우지 않는다.
+ * - CacheService 장애 시 AUTH_GUARD_UNAVAILABLE 로 fail-closed 한다.
+ * - 감사 로그에는 outcome/key_type/reason 만 남긴다 — 제출된 키·토큰·해시·저장 값은 절대 남기지 않는다.
+ * ---------------------------------------------------------------------------- */
+function authAudit_(outcome, keyType, reason) {
+  try {
+    Logger.log('AUTH_AUDIT ' + JSON.stringify({
+      outcome: String(outcome),
+      key_type: String(keyType),
+      reason: String(reason || '')
+    }));
+  } catch (e) { /* 로그 실패가 인증을 막지 않는다 */ }
+}
+
+function authGuardUnavailable_(cause) {
+  try {
+    Logger.log('AUTH_GUARD_UNAVAILABLE cache_error=' + String((cause && cause.message) || cause || '').slice(0, 120));
+  } catch (ignore) { /* noop */ }
+  return new AppError('AUTH_GUARD_UNAVAILABLE', '인증 시도 제한 확인(CacheService)에 실패해 요청을 처리할 수 없습니다. 잠시 후 다시 시도하세요.', { retryable: true, retry_after_seconds: 30 });
+}
+
+function authFailStateKey_(kind) {
+  return kind === 'worker' ? CONFIG.AUTH_GUARD.WORKER_FAIL_KEY : CONFIG.AUTH_GUARD.API_FAIL_KEY;
+}
+
+function authGuardCache_() {
+  try {
+    return CacheService.getScriptCache();
+  } catch (e) {
+    throw authGuardUnavailable_(e);
+  }
+}
+
+function authFailureState_(kind) {
+  const cache = authGuardCache_();
+  let raw;
+  try {
+    raw = cache.get(authFailStateKey_(kind));
+  } catch (e) {
+    throw authGuardUnavailable_(e);
+  }
+  if (raw === null || raw === undefined || String(raw) === '') return { count: 0, first_at_ms: 0 };
+  let parsed = null;
+  try { parsed = JSON.parse(String(raw)); } catch (e) { parsed = null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { count: 0, first_at_ms: 0 };
+  const count = Number(parsed.count || 0);
+  const first = Number(parsed.first_at_ms || 0);
+  if (!isFinite(count) || count < 0 || Math.floor(count) !== count || !isFinite(first) || first < 0) {
+    return { count: 0, first_at_ms: 0 };
+  }
+  return { count: count, first_at_ms: first };
+}
+
+function authGuardCheck_(kind) {
+  const state = authFailureState_(kind);
+  const now = Date.now();
+  const windowMs = CONFIG.AUTH_GUARD.WINDOW_SECONDS * 1000;
+  if (state.count >= CONFIG.AUTH_GUARD.MAX_FAILURES && state.first_at_ms > 0 && now - state.first_at_ms < windowMs) {
+    const retryAfter = Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000));
+    authAudit_('blocked', kind === 'worker' ? 'worker_token' : 'api_key', 'AUTH_RATE_LIMITED');
+    throw new AppError('AUTH_RATE_LIMITED', '인증 실패가 짧은 시간에 너무 많습니다(' + CONFIG.AUTH_GUARD.WINDOW_SECONDS + '초 내 최대 ' + CONFIG.AUTH_GUARD.MAX_FAILURES + '회). ' + retryAfter + '초 뒤 다시 시도하세요.', { retryable: true, retry_after_seconds: retryAfter });
+  }
+}
+
+function authGuardRecordFailure_(kind) {
+  // 실패 기록은 best-effort — 캐시 쓰기가 실패해도 원래의 인증 오류를 그대로 돌려준다.
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = authFailStateKey_(kind);
+    const now = Date.now();
+    const windowMs = CONFIG.AUTH_GUARD.WINDOW_SECONDS * 1000;
+    const state = authFailureState_(kind);
+    let next;
+    let ttl;
+    if (!state.first_at_ms || now - state.first_at_ms >= windowMs) {
+      next = { count: 1, first_at_ms: now };
+      ttl = CONFIG.AUTH_GUARD.WINDOW_SECONDS;
+    } else {
+      next = { count: state.count + 1, first_at_ms: state.first_at_ms };
+      ttl = Math.max(1, Math.ceil((state.first_at_ms + windowMs - now) / 1000));
+    }
+    cache.put(key, JSON.stringify(next), ttl);
+  } catch (e) { /* 기록 실패가 원래 인증 오류를 덮지 않는다 */ }
 }
 
 // 길이·내용 차이를 타이밍으로 최대한 덜 드러내는 비교
@@ -698,8 +822,11 @@ function withRetry_(fn, label) {
  *  동시 쓰기 잠금 (LockService.getScriptLock) + 쓰기 예산
  * ========================================================================== */
 function mutate_(fn) {
-  bumpWriteBudget_();
-  return withScriptLock_(fn);
+  // v1.4.2 (c): 쓰기 예산 get→put 을 스크립트 잠금 안에서 실행해 동시 요청 레이스를 막는다.
+  return withScriptLock_(function () {
+    bumpWriteBudget_();
+    return fn();
+  });
 }
 
 function withScriptLock_(fn) {
@@ -721,17 +848,34 @@ function withScriptLock_(fn) {
 }
 
 function bumpWriteBudget_() {
+  // v1.4.2 (c): 반드시 mutate_ 의 LockService 잠금 안에서 호출한다(동시 get→put 레이스 금지).
+  // CacheService 장애·카운터 손상 시에는 fail-closed — 쓰기를 허용하지 않는다(기존 fail-open 제거).
+  let current = 0;
+  let cache = null;
   try {
-    const cache = CacheService.getScriptCache();
-    const key = 'LAB_WRITE_COUNT';
-    const current = Number(cache.get(key) || '0') || 0;
+    cache = CacheService.getScriptCache();
+    const key = CONFIG.WRITE_BUDGET_KEY;
+    const raw = cache.get(key);
+    if (raw === null || raw === undefined || String(raw).trim() === '') {
+      current = 0;
+    } else {
+      const text = String(raw).trim();
+      if (!/^\d+$/.test(text)) {
+        throw new AppError('WRITE_BUDGET_UNAVAILABLE', '쓰기 예산 카운터가 손상되었습니다. 잠시 후 다시 시도하세요.', { retryable: true, retry_after_seconds: 60 });
+      }
+      current = Number(text);
+    }
     if (current >= CONFIG.MAX_WRITES_PER_MINUTE) {
       throw new AppError('RATE_LIMITED', '쓰기 요청이 짧은 시간에 너무 많습니다(분당 최대 ' + CONFIG.MAX_WRITES_PER_MINUTE + '회). 무한 반복을 막기 위한 제한입니다. 1분 뒤 다시 시도하세요.', { retryable: true, retry_after_seconds: 60 });
     }
     cache.put(key, String(current + 1), 60);
   } catch (err) {
     if (err instanceof AppError) throw err;
-    // CacheService 장애 시에는 요청을 막지 않는다
+    // v1.4.2 (c): CacheService 장애 시 fail-closed — 예산 확인이 불가능하면 쓰지 않는다
+    try {
+      Logger.log('WRITE_BUDGET_UNAVAILABLE cache_error=' + String((err && err.message) || err || '').slice(0, 120));
+    } catch (ignore) { /* noop */ }
+    throw new AppError('WRITE_BUDGET_UNAVAILABLE', '쓰기 예산 확인(CacheService)에 실패해 요청을 처리할 수 없습니다. 잠시 후 다시 시도하세요.', { retryable: true, retry_after_seconds: 30 });
   }
 }
 
@@ -1920,18 +2064,110 @@ function kstFromMs_(ms) {
   return Utilities.formatDate(new Date(n), 'Asia/Seoul', 'yyyy-MM-dd HH:mm');
 }
 
+// v1.4.2 (a): 손상된 작업자 상태를 빈 맵으로 대체(fail-open)하지 않는다.
+// 조용히 {} 를 돌려주면 활성 lease·완료 원장(DONE)·시도 횟수가 사라져 같은 작업이 중복 실행/중복 완료될 수 있다.
+function workerStateCorrupt_(propName, reason) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE');
+  } catch (ignore) { /* STOP 기록 실패도 아래 예외로 fail-closed 유지 */ }
+  try {
+    Logger.log('WORKER_STATE_CORRUPT prop=' + String(propName) + ' reason=' + String(reason || 'invalid'));
+  } catch (ignore2) { /* noop */ }
+  throw new AppError('STATE_CORRUPT', '작업자 상태 속성 ' + String(propName) + ' 가 손상되어 해석할 수 없습니다. 빈 상태로 대체하지 않고 LAB_WORKER_STOP=TRUE 로 전환했습니다. 스크립트 속성을 점검·복구한 뒤 LAB_WORKER_STOP=FALSE 로 재개하세요.', { state_prop: String(propName) });
+}
+
 function workerPropMap_(propName) {
   const raw = PropertiesService.getScriptProperties().getProperty(propName);
-  if (!raw) return {};
+  if (raw === null || raw === undefined || String(raw).trim() === '') return {};
+  let obj;
   try {
-    const obj = JSON.parse(raw);
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
-  } catch (e) { /* 아래에서 빈 맵 반환 */ }
-  return {};
+    obj = JSON.parse(String(raw));
+  } catch (e) {
+    return workerStateCorrupt_(propName, 'json_parse_error');
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return workerStateCorrupt_(propName, 'not_object');
+  }
+  return obj;
+}
+
+// UTF-8 바이트 길이 (Apps Script 속성 9KB 한도는 바이트 기준으로 보수적으로 계산)
+function utf8ByteLength_(text) {
+  const s = String(text === null || text === undefined ? '' : text);
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+function serializeWorkerState_(propName, obj) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(obj || {});
+  } catch (e) {
+    throw new AppError('WORKER_STATE_UNSERIALIZABLE', '작업자 상태 ' + String(propName) + ' 를 직렬화할 수 없습니다.', {});
+  }
+  if (serialized === undefined || serialized === null) serialized = '{}';
+  const bytes = utf8ByteLength_(serialized);
+  if (bytes > CONFIG.WORKER.MAX_STATE_PROP_BYTES) {
+    try { PropertiesService.getScriptProperties().setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE'); } catch (ignore) { /* noop */ }
+    try {
+      Logger.log('WORKER_STATE_TOO_LARGE prop=' + String(propName) + ' bytes=' + bytes + ' limit=' + CONFIG.WORKER.MAX_STATE_PROP_BYTES);
+    } catch (ignore2) { /* noop */ }
+    throw new AppError('WORKER_STATE_TOO_LARGE', '작업자 상태 ' + String(propName) + ' 가 한도(' + CONFIG.WORKER.MAX_STATE_PROP_BYTES + '바이트)를 넘어 저장하지 않았습니다(' + bytes + '바이트). LAB_WORKER_STOP=TRUE 로 전환했습니다.', { state_prop: String(propName), bytes: bytes, limit: CONFIG.WORKER.MAX_STATE_PROP_BYTES });
+  }
+  return serialized;
+}
+
+// v1.4.2 (b): 여러 상태 맵을 전부 성공/전부 거부로 원자적으로 저장한다.
+// 1) 모든 맵을 직렬화하고 크기(8KB)를 먼저 검사 — 하나라도 넘거나 직렬화 불가면 아무 속성도 쓰지 않는다.
+// 2) 순차 저장 후 읽기 검증. 중간 실패·되읽기 불일치 시 이미 쓴 값을 이전 값으로 되돌리기(롤백)하고 실패로 처리.
+// 3) 크기 초과·저장 실패 시 LAB_WORKER_STOP=TRUE 로 fail-closed.
+function saveWorkerPropMaps_(updates) {
+  const list = Array.isArray(updates) ? updates : Object.keys(updates || {}).map(function (k) { return { name: k, obj: updates[k] }; });
+  const props = PropertiesService.getScriptProperties();
+  const prepared = [];
+  const prev = {};
+  for (let i = 0; i < list.length; i++) {
+    const name = String(list[i].name);
+    const value = serializeWorkerState_(name, list[i].obj);
+    prepared.push({ name: name, value: value });
+    prev[name] = props.getProperty(name);
+  }
+  const written = [];
+  try {
+    for (let w = 0; w < prepared.length; w++) {
+      props.setProperty(prepared[w].name, prepared[w].value);
+      written.push(prepared[w].name);
+    }
+    for (let r = 0; r < prepared.length; r++) {
+      if (props.getProperty(prepared[r].name) !== prepared[r].value) {
+        throw new Error('readback_mismatch:' + prepared[r].name);
+      }
+    }
+  } catch (e) {
+    for (let k = written.length - 1; k >= 0; k--) {
+      try {
+        if (prev[written[k]] === null || prev[written[k]] === undefined) props.deleteProperty(written[k]);
+        else props.setProperty(written[k], prev[written[k]]);
+      } catch (ignoreRollback) { /* best-effort rollback */ }
+    }
+    try { props.setProperty(CONFIG.PROPS.WORKER_STOP, 'TRUE'); } catch (ignoreStop) { /* noop */ }
+    try {
+      Logger.log('WORKER_STATE_SAVE_FAILED rollback=' + written.length + ' reason=' + String((e && e.message) || e || '').slice(0, 120));
+    } catch (ignoreLog) { /* noop */ }
+    throw new AppError('WORKER_STATE_SAVE_FAILED', '작업자 상태 저장에 실패해 변경을 모두 되돌렸습니다. LAB_WORKER_STOP=TRUE 로 전환했습니다. 잠시 후 다시 시도하세요.', { retryable: true });
+  }
+  return true;
 }
 
 function saveWorkerPropMap_(propName, obj) {
-  PropertiesService.getScriptProperties().setProperty(propName, JSON.stringify(obj || {}));
+  return saveWorkerPropMaps_([{ name: propName, obj: obj }]);
 }
 
 function workerNextFence_() {
@@ -1993,12 +2229,17 @@ function workerTokenList_() {
 }
 
 function authenticateWorker_(params, requiredScope) {
+  // v1.4.2 (d): 인증 실패가 짧은 시간에 많으면 토큰 비교 전에 일시 거부한다 (Cache 장애 시 fail-closed)
+  authGuardCheck_('worker');
   // v1.3: POST JSON 본문의 worker_token 필드로만 받는다 (쿼리·헤더 토큰 없음).
   const presented = str_(params && params.worker_token);
   if (!presented) {
+    authAudit_('failure', 'worker_token', 'WORKER_TOKEN_REQUIRED');
     throw new AppError('WORKER_TOKEN_REQUIRED', 'worker_token 이 없습니다. POST JSON 본문의 worker_token 필드에 작업자 토큰을 넣어 주세요.', {});
   }
   if (presented.length < CONFIG.WORKER.TOKEN_MIN_LENGTH) {
+    authGuardRecordFailure_('worker');
+    authAudit_('failure', 'worker_token', 'WORKER_TOKEN_INVALID');
     throw new AppError('WORKER_TOKEN_INVALID', '작업자 토큰 형식이 올바르지 않습니다.', {});
   }
   const digest = sha256Hex_(presented);
@@ -2012,34 +2253,51 @@ function authenticateWorker_(params, requiredScope) {
       break;
     }
   }
-  if (!match) throw new AppError('WORKER_TOKEN_INVALID', '등록되지 않은 작업자 토큰입니다.', {});
-  if (match.revoked === true) throw new AppError('WORKER_TOKEN_REVOKED', '폐기된 작업자 토큰입니다.', {});
+  if (!match) {
+    authGuardRecordFailure_('worker');
+    authAudit_('failure', 'worker_token', 'WORKER_TOKEN_INVALID');
+    throw new AppError('WORKER_TOKEN_INVALID', '등록되지 않은 작업자 토큰입니다.', {});
+  }
+  if (match.revoked === true) {
+    authAudit_('failure', 'worker_token', 'WORKER_TOKEN_REVOKED');
+    throw new AppError('WORKER_TOKEN_REVOKED', '폐기된 작업자 토큰입니다.', {});
+  }
   const expiresMs = workerExpiryMs_(match.expires_at);
-  if (!expiresMs) throw new AppError('SERVER_NOT_CONFIGURED', '토큰 항목에 expires_at 이 없습니다 — 단기 토큰은 만료 시각이 필수입니다.', {});
+  if (!expiresMs) {
+    authAudit_('failure', 'worker_token', 'SERVER_NOT_CONFIGURED');
+    throw new AppError('SERVER_NOT_CONFIGURED', '토큰 항목에 expires_at 이 없습니다 — 단기 토큰은 만료 시각이 필수입니다.', {});
+  }
   if (Date.now() >= expiresMs) {
+    authAudit_('failure', 'worker_token', 'WORKER_TOKEN_EXPIRED');
     throw new AppError('WORKER_TOKEN_EXPIRED', '작업자 토큰이 만료되었습니다 — 새 토큰을 발급하세요.', {});
   }
   const scopes = Array.isArray(match.scopes) ? match.scopes : (match.scopes ? [match.scopes] : []);
   if (scopes.map(function (s) { return str_(s); }).indexOf(requiredScope) < 0) {
+    authAudit_('failure', 'worker_token', 'WORKER_SCOPE_DENIED');
     throw new AppError('WORKER_SCOPE_DENIED', '이 토큰에는 ' + requiredScope + ' 권한이 없습니다.', { required_scope: requiredScope });
   }
   const tokenWorker = low_(match.worker_id);
   const tokenAgent = low_(match.agent_id);
   // v1.4.0: worker_id·agent_id 필수 바인딩 — 하나라도 없으면 토큰 자체를 거부(fail-closed)
   if (!tokenWorker || !tokenAgent) {
+    authAudit_('failure', 'worker_token', 'TOKEN_BINDING_MISSING');
     throw new AppError('TOKEN_BINDING_MISSING', '작업자 토큰에 worker_id/agent_id 바인딩이 없습니다 — scripts/issue_worker_token.py --worker-id <id> --agent-id <id> 로 새 토큰을 발행해 LAB_WORKER_TOKENS 를 교체하세요.', {});
   }
   if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(tokenWorker) || !/^[a-z0-9][a-z0-9._-]{0,31}$/.test(tokenAgent)) {
+    authAudit_('failure', 'worker_token', 'SERVER_NOT_CONFIGURED');
     throw new AppError('SERVER_NOT_CONFIGURED', 'LAB_WORKER_TOKENS 의 worker_id/agent_id 바인딩 형식이 올바르지 않습니다.', {});
   }
   const requested = low_(params && params.worker_id);
   if (requested && tokenWorker !== requested) {
+    authAudit_('failure', 'worker_token', 'WORKER_ID_MISMATCH');
     throw new AppError('WORKER_ID_MISMATCH', '토큰이 다른 worker_id 에 묶여 있습니다.', {});
   }
   const requestedAgent = low_(params && params.agent_id);
   if (requestedAgent && tokenAgent !== requestedAgent) {
+    authAudit_('failure', 'worker_token', 'WORKER_AGENT_MISMATCH');
     throw new AppError('WORKER_AGENT_MISMATCH', '토큰이 다른 agent_id 에 묶여 있습니다.', {});
   }
+  authAudit_('success', 'worker_token', 'OK');
   return {
     token_id: str_(match.token_id),
     worker_id: tokenWorker,
@@ -2205,9 +2463,11 @@ function workerLeaseTasks_(workerId, agentId, limit) {
     const id = str_(values[r][cId]);
     if (id) rowById[id] = r + 1;
   }
+  let reaped = false;
   Object.keys(leases).forEach(function (taskId) {
     const lease = leases[taskId] || {};
     if (Number(lease.expires_at_ms || 0) > now) return;
+    reaped = true;
     const nextAttempt = (Number(attempts[taskId] || 0) || Number(lease.attempt || 1)) + 1;
     attempts[taskId] = nextAttempt;
     delete leases[taskId];
@@ -2270,9 +2530,13 @@ function workerLeaseTasks_(workerId, agentId, limit) {
     });
   }
 
-  if (picked.length) {
-    saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-    saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
+  if (picked.length || reaped) {
+    // v1.4.2 (b): 회수한 만료 lease 삭제와 attempts 증가를 함께 원자적으로 저장한다
+    // (picked 가 비어도 만료 lease 삭제를 빠뜨리면 다음 poll 에서 같은 lease 를 다시 회수해 attempts 가 계속 늘어난다).
+    saveWorkerPropMaps_([
+      { name: CONFIG.WORKER.LEASES_PROP, obj: leases },
+      { name: CONFIG.WORKER.ATTEMPTS_PROP, obj: attempts }
+    ]);
   } else if (Object.keys(attempts).length) {
     saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
   }
@@ -2330,8 +2594,10 @@ function workerCheckpoint_(params, auth) {
     const keys = Object.keys(checkpoints);
     while (keys.length > CONFIG.WORKER.MAX_CHECKPOINTS) { delete checkpoints[keys.shift()]; }
     lease.expires_at_ms = now + CONFIG.WORKER.LEASE_TTL_SECONDS * 1000;
-    saveWorkerPropMap_(CONFIG.WORKER.CHECKPOINTS_PROP, checkpoints);
-    saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
+    saveWorkerPropMaps_([
+      { name: CONFIG.WORKER.CHECKPOINTS_PROP, obj: checkpoints },
+      { name: CONFIG.WORKER.LEASES_PROP, obj: leases }
+    ]);
     return { ok: true, checkpoint_seq: seq, lease_id: lease.lease_id, fencing_token: lease.fencing_token, lease_expires_at: kstFromMs_(lease.expires_at_ms) };
   });
 }
@@ -2470,9 +2736,11 @@ function workerComplete_(params, auth) {
       delete attempts[tid];
       const doneKeys = Object.keys(done);
       while (doneKeys.length > CONFIG.WORKER.MAX_DONE_ENTRIES) { delete done[doneKeys.shift()]; }
-      saveWorkerPropMap_(CONFIG.WORKER.DONE_PROP, done);
-      saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-      saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
+      saveWorkerPropMaps_([
+        { name: CONFIG.WORKER.DONE_PROP, obj: done },
+        { name: CONFIG.WORKER.LEASES_PROP, obj: leases },
+        { name: CONFIG.WORKER.ATTEMPTS_PROP, obj: attempts }
+      ]);
       return { ok: true, status: 'DONE', task_status: 'done', attempt: attempt, dedup_key: dedupKey, lease_id: lease.lease_id, fencing_token: fencing };
     }
 
@@ -2483,16 +2751,20 @@ function workerComplete_(params, auth) {
       if (cOut >= 0) {
         lookup.sheet.getRange(lookup.rowIndex, cOut + 1).setValue(escapeCell_('FAILED ' + statusRaw + ' · attempt ' + attempt + '회 한도 초과 · ' + errorText + ' · 사용자 확인 필요'));
       }
-      saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-      saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
+      saveWorkerPropMaps_([
+        { name: CONFIG.WORKER.LEASES_PROP, obj: leases },
+        { name: CONFIG.WORKER.ATTEMPTS_PROP, obj: attempts }
+      ]);
       return { ok: true, status: 'FAILED', task_status: 'blocked', attempt: nextAttempt, dedup_key: dedupKey };
     }
     lookup.sheet.getRange(lookup.rowIndex, cStatus + 1).setValue('OPEN');
     if (cOut >= 0) {
       lookup.sheet.getRange(lookup.rowIndex, cOut + 1).setValue(escapeCell_('RETRY ' + nextAttempt + '/' + CONFIG.WORKER.MAX_ATTEMPTS + ' · ' + statusRaw + ' · ' + errorText));
     }
-    saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-    saveWorkerPropMap_(CONFIG.WORKER.ATTEMPTS_PROP, attempts);
+    saveWorkerPropMaps_([
+      { name: CONFIG.WORKER.LEASES_PROP, obj: leases },
+      { name: CONFIG.WORKER.ATTEMPTS_PROP, obj: attempts }
+    ]);
     return { ok: true, status: 'RETRY_QUEUED', task_status: 'open', attempt: nextAttempt, dedup_key: dedupKey };
   });
 }
@@ -2564,8 +2836,10 @@ function workerHandoff_(params, auth) {
         lookup.sheet.getRange(lookup.rowIndex, cOut + 1).setValue(escapeCell_('HANDOFF → ' + (toWorker || 'any worker') + ' · ' + reason));
       }
     }
-    saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
-    saveWorkerPropMap_(CONFIG.WORKER.HANDOFFS_PROP, handoffs);
+    saveWorkerPropMaps_([
+      { name: CONFIG.WORKER.LEASES_PROP, obj: leases },
+      { name: CONFIG.WORKER.HANDOFFS_PROP, obj: handoffs }
+    ]);
     return { ok: true, handoff_id: handoffId, task_id: tid, task_status: 'handoff_pending', fencing_token: fencing, handoff_expires_at: kstFromMs_(handoffs[handoffId].expires_at_ms) };
   });
 }
@@ -2648,8 +2922,10 @@ function workerHandoffAccept_(params, auth) {
     record.accepted_by = workerId;
     record.accepted_at = nowKst_();
     record.accepted_agent_id = low_(auth.agent_id);
-    saveWorkerPropMap_(CONFIG.WORKER.HANDOFFS_PROP, handoffs);
-    saveWorkerPropMap_(CONFIG.WORKER.LEASES_PROP, leases);
+    saveWorkerPropMaps_([
+      { name: CONFIG.WORKER.HANDOFFS_PROP, obj: handoffs },
+      { name: CONFIG.WORKER.LEASES_PROP, obj: leases }
+    ]);
     return {
       ok: true,
       status: 'ACCEPTED',

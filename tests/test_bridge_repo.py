@@ -111,12 +111,15 @@ class BridgeRepoSourceTests(unittest.TestCase):
         self.assertNotRegex(self.readme, r"\b1[A-Za-z0-9_-]{25,}\b")
         self.assertNotIn("script.google.com/macros/s/", self.readme)
 
-    # ---- v1.4.1 (GPT-DEV-038 / MUSE1-RP-001) -------------------------
-    def test_version_is_141(self):
-        self.assertIn("VERSION: '1.4.1'", self.code)
-        self.assertIn("Code.gs)  v1.4.1", self.code)
-        self.assertIn("v1.4.1", self.readme)
+    # ---- v1.4.2 (CLAUDE1-MSG-1221-01 / PKL2-CLAUDE-001 P2 4건) -------------
+    def test_version_is_142(self):
+        self.assertIn("VERSION: '1.4.2'", self.code)
+        self.assertIn("Code.gs)  v1.4.2", self.code)
+        self.assertIn("v1.4.2", self.readme)
         self.assertIn("SECURITY_HARDENING_038.md", self.readme)
+        self.assertIn("BRIDGE_P2_HARDENING_1221.md", self.readme)
+        # v1.4.1 가드레일은 그대로 유지
+        self.assertIn("v1.4.1", self.code)
 
     def test_stop_is_fail_closed(self):
         stop_fn = re.search(r"function workerStopActive_\(\) \{(.*?)\n\}", self.code, re.S)

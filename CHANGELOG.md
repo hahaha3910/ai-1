@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.10
+- 브리지 P2 보강(`CLAUDE1-MSG-1221-01` / `PKL2-CLAUDE-001`) — 격리 브랜치 `feat/bridge-p2-hardening-1221`, 기반 `main@0bddb7a`. 0원·유료/외부 API 0건·실제 Apps Script 배포/실행 0건·`main` 미변경·실사용자 데이터 0. 변경: `bridge/Code.gs`(v1.4.1→v1.4.2), `bridge/README.md`, `tests/bridge_gas_mocks.js`(신규), `tests/test_bridge_p2_hardening.py`(신규), `tests/test_bridge_repo.py`, `docs/BRIDGE_P2_HARDENING_1221.md`(신규).
+  - **(a) `workerPropMap_` fail-closed**: `LEASES`/`DONE`/`ATTEMPTS` 등 작업자 상태 JSON 파싱 실패·비객체(배열·문자열·null·숫자) 값을 `{}` 로 대체하던 fail-open을 제거. `workerStateCorrupt_` 가 `LAB_WORKER_STOP=TRUE` 로 전환하고 `STATE_CORRUPT` 오류를 반환한다(빈/미설정 속성만 정상 `{}`). 활성 lease·완료 원장 소실로 인한 중복 실행을 차단.
+  - **(b) `saveWorkerPropMaps_` 원자적 저장 + 8KB 가드**: `MAX_STATE_PROP_BYTES = 8 * 1024`(UTF-8 바이트). 모든 맵을 먼저 직렬화·크기 검사해 하나라도 넘거나 직렬화 불가면 아무 속성도 쓰지 않는다(`WORKER_STATE_TOO_LARGE`). 순차 저장 뒤 되읽기 검증, 중간 실패·불일치 시 이전 값으로 롤백(없던 값은 삭제) 후 `WORKER_STATE_SAVE_FAILED`. 크기 초과·저장 실패 시 `LAB_WORKER_STOP=TRUE`. 다중 상태 저장 7곳을 `saveWorkerPropMaps_` 로 통합, `saveWorkerPropMap_` 은 단일 래퍼로 유지.
+  - **(c) `bumpWriteBudget_` 잠금 내부 이동 + Cache 장애 fail-closed**: `mutate_` 가 `withScriptLock_` 안에서 `bumpWriteBudget_()` 를 호출해 `LAB_WRITE_COUNT` get→put 을 원자화. `CacheService` 장애·카운터 손상(`^\d+$` 아님) 시 `WRITE_BUDGET_UNAVAILABLE`(retryable)로 거부(기존 fail-open 제거). 분당 20회 초과는 `RATE_LIMITED` 유지.
+  - **(d) 인증 실패 레이트 리밋 + 감사 로그**: `authenticate_`(`LAB_AUTH_FAIL_API`)·`authenticateWorker_`(`LAB_AUTH_FAIL_WORKER`) 종류별 `CacheService` 카운터. 10분(600초) 창에서 실패 10회 도달(10회 초과 시도부터) `AUTH_RATE_LIMITED`(`retry_after_seconds`), 카운터 Cache 장애 시 `AUTH_GUARD_UNAVAILABLE` fail-closed. `AUTH_AUDIT {"outcome","key_type","reason"}` 로그는 키 종류(`shared`/`enqueue`/`ai`/`api_key`/`worker_token`)와 사유 코드만 남기고 제출 키·토큰·해시·저장 값은 기록하지 않는다.
+  - **(b) 부수 수정**: `workerLeaseTasks_` 가 만료 lease 를 회수했는데 새 `picked` 가 없으면 삭제된 `LEASES` 를 저장하지 않던 버그를 고쳐 `reaped` 일 때도 `LEASES`·`ATTEMPTS` 를 함께 저장한다(재회수로 attempts 가 가중되지 않음).
+  - Tests: `tests/test_bridge_p2_hardening.py` **21건**(정적 5 + quickjs 모의 실행 16). quickjs 미설치 환경(CI)에서는 런타임 16건 skip, 정적 5건은 항상 실행. 합성 키/토큰·가짜 시트만 사용(`tests/bridge_gas_mocks.js`, 실제 시트 ID·비밀 값 없음).
+  - 한계(정직): 실패 카운터는 Apps Script가 IP를 볼 수 없어 인증 종류별 전역이고 인증 성공이 카운터를 지우지 않는다. 캐시 `get` 전체 장애 시 읽기도 `AUTH_GUARD_UNAVAILABLE` 로 fail-closed. 시트 행 갱신 뒤 속성 저장이 실패하면 시트 쓰기는 롤백하지 못하고 STOP 전환으로 운영자 점검을 요구한다. 실제 배포·실행·시트 쓰기 0.
+
 ## 0.7.9
 - HARDEN-01 (`GPT-LAB-1220-HARDEN-01`) 코드 보강 — 격리 브랜치 `feat/harden-1220`, 0원·`STOP=TRUE`·실제 PC/배포/실발송 0건·`main` 미변경. 변경: `lab/alert_events.py`, `lab/pc_assist/observer_poc.py`, `tests/test_pc_assist_poc.py`, `tests/test_harden_1220.py`.
   - **P3 개인정보 마스킹 — hex 예외를 검증된 해시 전용 필드로 제한**: `sanitize_alert_text(field=...)`/`validate_alert_event`가 `sha256`·`commit`(40/64 hex)·`digest`(32/40/64/96/128)·`etag`(32/40/64)·`md5`·`sha1`·`sha512` 및 ``sha256:<hex>`` 같은 라벨 문맥과 생성형 `alr-<16 hex>` `event_id`에만 hex 예외를 준다. 임의 자유 텍스트·일반 ID·비정형 해시 필드 값에 삽입된 합성 전화/RRN을 엄격 검사로 탐지하고, 40자 이상 해시 모양 토큰(커밋 SHA·sha256 등)은 `_LONG_TOKEN_RE` 과차단에서 제외해 정상 해시 과마스킹 0건을 회귀 테스트로 고정했다.

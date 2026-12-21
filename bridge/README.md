@@ -4,12 +4,27 @@
 연결하는 **Google Apps Script 웹앱 코드**다. 이 저장소의 `bridge/Code.gs`가 검토·배포용 원본이며,
 시트 ID·API 키·작업자 토큰 같은 비밀 값은 **전부 스크립트 속성(Script Properties)에만** 둔다.
 
-- 버전: **1.4.1** (GPT-DEV-038 — 워커 투입 권한 분리·handoff 보안·완료 무결성·STOP fail-closed)
+- 버전: **1.4.2** (CLAUDE1-MSG-1221-01 / PKL2-CLAUDE-001 — 클로드 1 P2 4건 보강: 상태 fail-closed·원자적 저장·쓰기 예산 잠금/fail-closed·인증 실패 레이트 리밋·감사 로그)
 - 비용: 투자금 0원 · 유료 API 0원 (Apps Script·Google Sheets 무료 범위)
 - 공개 포트 없음: 이 웹앱은 사용자가 직접 배포한 `/exec` URL 하나만 쓴다.
-- 마이그레이션·롤백: `docs/SECURITY_HARDENING_037.md`, `docs/SECURITY_HARDENING_038.md`
+- 마이그레이션·롤백: `docs/SECURITY_HARDENING_037.md`, `docs/SECURITY_HARDENING_038.md`, `docs/BRIDGE_P2_HARDENING_1221.md`
 
 ## 1. 이 버전에서 바뀐 점
+
+### v1.4.2 (CLAUDE1-MSG-1221-01 / PKL2-CLAUDE-001) — P2 4건 보강 (0원·비배포)
+
+| 항목 | v1.4.1 | v1.4.2 |
+| --- | --- | --- |
+| (a) `workerPropMap_` 손상된 JSON | 조용히 `{}` 반환(fail-open) — 활성 lease·완료 원장 소실 가능 | **`STATE_CORRUPT` 오류 + `LAB_WORKER_STOP=TRUE`**(fail-closed). 비객체 JSON(배열·문자열·null·숫자)도 손상. 빈/미설정 속성만 `{}` |
+| (b) `saveWorkerPropMap_` 여러 속성 저장 | 속성별 `setProperty` — 중간 실패·9KB 초과 시 상태 불일치 | **`saveWorkerPropMaps_` 원자적 저장**: UTF-8 바이트 **8KB** 상한(`MAX_STATE_PROP_BYTES: 8 * 1024`)을 먼저 전부 검사해 전부 성공/전부 거부. 쓰기 실패·되읽기 불일치 시 **롤백** 후 `WORKER_STATE_SAVE_FAILED`, 크기 초과 시 `WORKER_STATE_TOO_LARGE` + STOP |
+| (c) `bumpWriteBudget_` | `LockService` 잠금 밖 `get→put`(동시 요청이 분당 20회 초과 가능) · `CacheService` 장애 시 fail-open | **잠금 안으로 이동**(원자적 get→put) · 캐시 장애·카운터 손상 시 **`WRITE_BUDGET_UNAVAILABLE` fail-closed** · 상한 초과는 `RATE_LIMITED` 유지 |
+| (d) 인증 실패 제한·감사 로그 | 없음 | `CacheService` 카운터로 **10분 창 내 인증 실패 10회 도달(즉 10회 초과 시도부터) `AUTH_RATE_LIMITED`** 로 일시 거부. API 키(`LAB_AUTH_FAIL_API`)와 작업자 토큰(`LAB_AUTH_FAIL_WORKER`) 카운터는 분리. 성공/실패/차단 감사 로그는 **`outcome`·`key_type`·`reason` 코드만** 기록하고 키·토큰·해시 값은 절대 기록하지 않음. 캐시 장애 시 `AUTH_GUARD_UNAVAILABLE` fail-closed |
+
+- 감사 로그 형식: `AUTH_AUDIT {"outcome":"success|failure|blocked","key_type":"shared|enqueue|ai|api_key|worker_token","reason":"OK|UNAUTHORIZED|..."}`
+- 한계(정직): Apps Script는 요청 IP·헤더를 볼 수 없어 실패 카운터는 인증 종류별 **전역**이다. 공격자의 실패가 쌓이면 같은 종류의 정상 인증도 창이 끝날 때까지 거부된다(창 600초 안전 제한). 인증 성공은 실패 카운터를 지우지 않는다.
+- 상태 저장 실패 시의 한계: 시트 행 갱신 뒤 속성 저장이 실패하는 경우 시트 쓰기 자체는 되돌리지 못하므로 `LAB_WORKER_STOP=TRUE` 로 추가 배포·인수를 멈추고 운영자가 점검한다.
+- (b) 부수 수정: `workerLeaseTasks_` 가 만료 lease 를 회수한 뒤 새로 받을 작업(`picked`)이 없으면 삭제된 `LEASES` 를 저장하지 않던 문제를 함께 고쳤다. 이제 회수 시 `LEASES`·`ATTEMPTS` 를 함께 원자적으로 저장해 다음 poll 에서 같은 lease 를 다시 회수(시도 횟수 가중)하지 않는다.
+- 캐시(`CacheService`) 전체 장애 시에는 인증 가드와 쓰기 예산이 모두 fail-closed 이므로 읽기(`read`/`info`)도 `AUTH_GUARD_UNAVAILABLE` 로 거부된다.
 
 ### v1.4.1 (GPT-DEV-038 / MUSE1-RP-001) — P0 #2~#4 + STOP fail-closed
 
@@ -105,7 +120,7 @@ Apps Script 편집기 왼쪽 톱니바퀴 **프로젝트 설정 > 스크립트 �
 ### 2-4. 웹앱 배포 (사용자 승인 후)
 
 1. 편집기 오른쪽 위 **배포 > 새 배포** → 유형 **웹 앱**.
-2. 설명(예: `worker-bridge v1.4.1`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
+2. 설명(예: `worker-bridge v1.4.2`), 실행 계정 **나**, 액세스 **모든 사용자(Anyone)** 로 설정한다.
    (ChatGPT Action과 로컬 작업자가 로그인 없이 호출하려면 Anyone이어야 한다. URL은 공개될 수 있으므로
    위 시크릿 값 검증이 유일한 관문이다.)
 3. 배포 후 나오는 **웹 앱 URL(`.../exec`)** 을 복사해 본인 PC의 작업자 설정에만 넣는다.
@@ -142,12 +157,17 @@ python3 -m unittest discover -s tests
 
 # 비밀 스캔만
 python3 -m unittest tests.test_security -v
+
+# 브리지 P2 보강 회귀(정적 + quickjs 모의 실행; quickjs 없으면 런타임 검사는 skip)
+python3 -m unittest tests.test_bridge_p2_hardening -v
 ```
 
 - `tests/test_security.py`가 이 저장소의 모든 텍스트 파일에서 이메일·전화번호·API 키·긴 불투명 ID(시트 ID 포함)를
   스캔해 0건이어야 통과한다.
-- Apps Script 모의 실행 테스트(`gas_mocks.js` + `test_bridge.py`, `test_openapi.py`)는 실제 시트 ID가 들어간
-  테스트 전용 파일이 필요해 이 저장소 밖(작업 공간 `work/ai-lab-bridge/tests/`)에만 둔다.
+- `tests/test_bridge_p2_hardening.py`는 합성 키/토큰만 쓰는 `tests/bridge_gas_mocks.js`로 `bridge/Code.gs`를
+  실제 실행해 v1.4.2 P2 4건을 검증한다(실제 시트 ID·비밀 값 없음).
+- Apps Script 모의 실행 테스트(`gas_mocks.js` + `test_bridge.py`, `test_openapi.py`) 중 실제 시트 ID가 들어간
+  테스트 전용 파일은 이 저장소 밖(작업 공간 `work/ai-lab-bridge/tests/`)에만 둔다.
 
 ### 응답 코드 요약
 
@@ -178,6 +198,13 @@ python3 -m unittest tests.test_security -v
 | `TASK_CORE_FIELD_IMMUTABLE` | `to_ai`·`task_type`·`instruction`·`target_worker_id` 변경 시도 (v1.4.1) |
 | `SERVER_NOT_CONFIGURED` | `LAB_SPREADSHEET_ID`·`LAB_API_KEY`·`LAB_WORKER_TOKENS` 등 필수 속성이 없음 |
 | `UNAUTHORIZED` | 일반 브리지 작업의 `api_key`가 없거나 틀림 |
+| `STATE_CORRUPT` | (v1.4.2) 작업자 상태 속성(LEASES/DONE/ATTEMPTS 등) JSON 파싱 실패·비객체 — 빈 맵으로 대체하지 않고 `LAB_WORKER_STOP=TRUE` 전환 |
+| `WORKER_STATE_TOO_LARGE` | (v1.4.2) 상태 맵 직렬화가 8KB(UTF-8 바이트) 상한 초과 — 저장 전 전부 거부 + `LAB_WORKER_STOP=TRUE` |
+| `WORKER_STATE_SAVE_FAILED` | (v1.4.2) 속성 저장 중 실패·되읽기 불일치 — 쓴 값 롤백 + `LAB_WORKER_STOP=TRUE` |
+| `WRITE_BUDGET_UNAVAILABLE` | (v1.4.2) `CacheService` 장애·카운터 손상으로 쓰기 예산 확인 불가 — fail-closed |
+| `RATE_LIMITED` | (v1.4.2) 분당 쓰기 요청 상한(`MAX_WRITES_PER_MINUTE` 20회) 초과 |
+| `AUTH_RATE_LIMITED` | (v1.4.2) 10분 창 내 인증 실패 10회 도달(10회 초과 시도부터) — 인증 종류별 전역 일시 거부, `retry_after_seconds` 포함 |
+| `AUTH_GUARD_UNAVAILABLE` | (v1.4.2) 인증 실패 카운터(`CacheService`) 장애 — fail-closed |
 
 ## 4. 보안 주의사항
 
@@ -189,3 +216,7 @@ python3 -m unittest tests.test_security -v
   **v1.4.1 부터는 `FALSE` 가 아닌 모든 값이 정지**이므로, 재개하려면 반드시 `FALSE` 를 명시해야 한다.
 - 워커 작업 투입은 공용 키가 아닌 AI 신원 고정 키 또는 `LAB_ENQUEUE_API_KEY` 로만 한다(v1.4.1).
   공용 키만 있는 환경에서 워커 시험을 하려면 `LAB_ENQUEUE_API_KEY` 를 하나 추가하는 것이 가장 안전하다.
+- (v1.4.2) `workerPropMap_` 가 `STATE_CORRUPT` 를 내거나 상태 저장이 `WORKER_STATE_TOO_LARGE`/`WORKER_STATE_SAVE_FAILED` 로 거부되면
+  `LAB_WORKER_STOP` 은 자동으로 `TRUE` 가 된다. 스크립트 속성(LEASES/DONE/ATTEMPTS 등)을 점검·복구한 뒤 명시적으로 `FALSE` 로 재개한다.
+- (v1.4.2) 인증 감사 로그(`AUTH_AUDIT ...`)에는 키 종류(`shared`/`enqueue`/`ai`/`api_key`/`worker_token`)와 사유 코드만 남긴다.
+  제출된 키·토큰·해시 값은 로그·응답·오류 메시지에 남기지 않는다.
