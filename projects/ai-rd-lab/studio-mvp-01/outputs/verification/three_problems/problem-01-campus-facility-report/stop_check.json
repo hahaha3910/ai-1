@@ -1,0 +1,15 @@
+{
+  "schema": "studio-mvp-01-stop-check/1",
+  "syntheticOnly": true,
+  "stop_ok": true,
+  "stopRes": {
+    "status": "HALTED_STOP",
+    "outcome": "STOP",
+    "event": "stop"
+  },
+  "status": "HALTED_STOP",
+  "outcome": "STOP",
+  "haltReason": "stop_before_round_2",
+  "roundsRun": 1,
+  "approveWhileStopped": "InvalidTransitionError"
+}

@@ -1,0 +1,28 @@
+{
+  "schema": "studio-mvp-01-static-checks/1",
+  "syntheticOnly": true,
+  "ok": true,
+  "findings": [],
+  "file_bytes": {
+    "index.html": 24956,
+    "assets/styles.css": 9303,
+    "assets/studio_core.js": 98740,
+    "assets/studio_app.js": 99468,
+    "assets/studio_integrations.js": 43420,
+    "assets/synthetic_scenarios.js": 15676,
+    "assets/studio_data.js": 1738635
+  },
+  "csp_ok": true,
+  "local_refs_ok": true,
+  "script_refs": [
+    "assets/studio_core.js",
+    "assets/studio_data.js",
+    "assets/synthetic_scenarios.js",
+    "assets/studio_integrations.js",
+    "assets/studio_app.js"
+  ],
+  "style_refs": [
+    "assets/styles.css"
+  ],
+  "iframe_sandbox_ok": true
+}

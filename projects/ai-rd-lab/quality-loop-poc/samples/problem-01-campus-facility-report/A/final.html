@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>캠퍼스 시설 불편 신고 (가상 시제품)</title>
+<style>
+
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; color: #1f2933; background: #f5f7fa; line-height: 1.6; }
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+.hero, header:not(.hero) { max-width: 760px; margin: 0 auto; padding: 20px 16px 0; }
+.card { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 24px; margin-bottom: 20px; }
+h1 { font-size: 1.5rem; margin: 0 0 8px; }
+h2 { font-size: 1.2rem; margin: 0 0 12px; }
+.lead { color: #334e68; }
+.muted, .hint { color: #52606d; font-size: 0.9rem; }
+.field { margin-bottom: 16px; }
+.label { font-weight: 600; margin: 0 0 6px; }
+input[type="text"], input[type="tel"], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #9fb3c8; border-radius: 8px; font: inherit; background: #fff; }
+.options { display: flex; flex-wrap: wrap; gap: 8px; }
+.opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid #bcccdc; border-radius: 8px; }
+.check { display: flex; align-items: center; gap: 8px; }
+.actions { margin-top: 20px; }
+button { background: #1f6feb; color: #ffffff; border: 0; border-radius: 8px; padding: 12px 20px; font: inherit; font-weight: 600; cursor: pointer; }
+button:disabled { background: #8da2b5; cursor: not-allowed; }
+.status { margin-top: 12px; min-height: 1.5em; font-weight: 600; color: #1a4d2e; }
+.status.error { color: #8a1c1c; }
+ol.steps li { margin-bottom: 6px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }
+
+</style>
+</head>
+<body>
+<header class="hero" id="guide">
+  <h1>캠퍼스 시설 불편 신고</h1>
+  <p class="lead">한빛대학교(가상) 재학생·교직원이 교내 시설 불편을 접수하면 담당 부서가 처리 상태를 안내합니다.</p>
+  <p class="muted">신고 범위: 조명·냉난방·수도·무선 인터넷·출입문·엘리베이터·강의실 비품</p>
+</header>
+<main id="main">
+
+    <section class="card" id="report">
+      <h2>불편 시설 신고서</h2>
+      <p class="muted">* 표시는 필수 입력 항목입니다.</p>
+      <form id="report-form" novalidate>
+      <div class="field">
+        <p class="label">건물 *</p>
+        <input id="building" name="building" type="text" placeholder="예: 한빛관" autocomplete="off">
+      </div>
+      <div class="field">
+        <p class="label">층 *</p>
+        <input id="floor" name="floor" type="text" inputmode="numeric" placeholder="예: 3">
+      </div>
+      <div class="field">
+        <p class="label">호실·구역 *</p>
+        <input id="room" name="room" type="text" placeholder="예: 302호 앞 복도">
+      </div>
+      <div class="field">
+        <p class="label">시설 유형 *</p>
+        <select id="category" name="category">
+          <option value="">선택해 주세요</option>
+          <option value="lighting">조명</option>
+          <option value="hvac">냉난방</option>
+          <option value="water">수도·배수</option>
+          <option value="wifi">무선 인터넷</option>
+          <option value="door">출입문·잠금장치</option>
+          <option value="elevator">엘리베이터</option>
+          <option value="other">기타</option>
+        </select>
+      </div>
+      <div class="field">
+        <p class="label">긴급도 *</p>
+        <div class="options" role="radiogroup" aria-label="긴급도">
+          <label class="opt"><input type="radio" name="urgency" value="urgent"> 긴급</label>
+          <label class="opt"><input type="radio" name="urgency" value="normal"> 보통</label>
+          <label class="opt"><input type="radio" name="urgency" value="low"> 낮음</label>
+        </div>
+      </div>
+      <div class="field">
+        <p class="label">상세 설명 *</p>
+        <textarea id="detail" name="detail" rows="4" placeholder="언제부터 어떤 불편이 있었는지 적어 주세요."></textarea>
+      </div>
+      <div class="field">
+        <p class="label">사진 첨부 (선택)</p>
+        <input id="photo" name="photo" type="file" accept="image/*">
+      </div>
+      <div class="field">
+        <p class="label">연락처 (선택)</p>
+        <input id="contact" name="contact" type="tel" inputmode="tel" placeholder="처리 결과를 받을 연락처(선택)" autocomplete="off">
+      </div>
+      <div class="field check">
+        <p class="label">익명 신고</p>
+        <input id="anonymous" name="anonymous" type="checkbox" value="yes">
+        <span>익명으로 신고하기</span>
+      </div>
+        <div class="actions">
+          <button id="submit-btn" type="submit">신고 접수</button>
+        </div>
+      </form>
+    </section>
+</main>
+</body>
+</html>

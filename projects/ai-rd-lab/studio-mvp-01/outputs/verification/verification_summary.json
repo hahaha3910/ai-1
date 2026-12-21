@@ -1,0 +1,793 @@
+{
+  "schema": "studio-mvp-01-verification/1",
+  "syntheticOnly": true,
+  "generatedAt": "2026-12-21T13:17:51.813006+00:00",
+  "static_offline": {
+    "schema": "studio-mvp-01-static-checks/1",
+    "syntheticOnly": true,
+    "ok": true,
+    "findings": [],
+    "file_bytes": {
+      "index.html": 24956,
+      "assets/styles.css": 9303,
+      "assets/studio_core.js": 98740,
+      "assets/studio_app.js": 99468,
+      "assets/studio_integrations.js": 43420,
+      "assets/synthetic_scenarios.js": 15676,
+      "assets/studio_data.js": 1738635
+    },
+    "csp_ok": true,
+    "local_refs_ok": true,
+    "script_refs": [
+      "assets/studio_core.js",
+      "assets/studio_data.js",
+      "assets/synthetic_scenarios.js",
+      "assets/studio_integrations.js",
+      "assets/studio_app.js"
+    ],
+    "style_refs": [
+      "assets/styles.css"
+    ],
+    "iframe_sandbox_ok": true
+  },
+  "data_integrity": {
+    "ok": true,
+    "errors": [],
+    "checked_subsets": 192,
+    "problems": 3
+  },
+  "loop_parity": {
+    "ok": true,
+    "diffs": [],
+    "scenarios": 8,
+    "names": [
+      "budget_exceeded_fail_closed",
+      "degradation_rollback_then_recover",
+      "early_pass_round1",
+      "max_fixes_per_round_limit",
+      "max_rounds_exhausted",
+      "regression_rollback_blocks_pass",
+      "stop_before_round2",
+      "stop_during_approval"
+    ]
+  },
+  "integration_contract": {
+    "ok": true,
+    "static": {
+      "ok": true,
+      "findings": []
+    },
+    "schema": "studio-mvp-01-integrations-check/1",
+    "syntheticOnly": true,
+    "passed": 64,
+    "failed": 0,
+    "groups": {
+      "contract": {
+        "passed": 2,
+        "failed": 0
+      },
+      "skill": {
+        "passed": 44,
+        "failed": 0
+      },
+      "adapter": {
+        "passed": 18,
+        "failed": 0
+      }
+    },
+    "failed_checks": [],
+    "checks": [
+      {
+        "name": "contract_api_exports",
+        "ok": true,
+        "detail": "SCHEMA,SKILL_BUNDLE_SCHEMA,ADAPTER_SCHEMA,DRAFT_LABEL,MAX_BUNDLE_CHARS,SKILL_CARD_KINDS,MOCK_ADAPTER_STATES,MOCK_ADAPTER_STATE_ORDER,MOCK_TOOLS,MOCK_TRANSITIONS,IntegrationError,validateSkillCardBundle,getDefaultSkillBundle,parseSkillCardBundleText,exportSkillCardBundleMd,applySkillCardToStep,create"
+      },
+      {
+        "name": "contract_summary_zero_cost_stop",
+        "ok": true,
+        "detail": "{\"schema\":\"studio-mvp-01-integrations/1\",\"draftLabel\":\"DRAFT (SYNTHETIC)\",\"skillCardKinds\":[{\"id\":\"empathy-problem\",\"title\":\"공감/문제 정의\",\"steps\":[1,2]},{\"id\":\"similar-differentiation\",\"title\":\"유사 서비스 선조사·차별화\",\"steps\":[3,4]},{\"id\":\"mvp-requirements\",\"title\":\"MVP 요구사항/수용테스트\",\"steps\":[5]},{\"id\":\"ui-ux-ac"
+      },
+      {
+        "name": "skill_default_bundle_valid",
+        "ok": true,
+        "detail": "{\"ok\":true,\"code\":\"OK\",\"count\":6,\"errors\":[]}"
+      },
+      {
+        "name": "skill_default_clone_isolated",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_kinds_exact_six",
+        "ok": true,
+        "detail": "empathy-problem,similar-differentiation,mvp-requirements,ui-ux-accessibility,qa-debug,pitch-storyboard"
+      },
+      {
+        "name": "skill_steps_cover_1_to_9",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_non_object",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_wrong_schema",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_missing_card",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_duplicate_id",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_unknown_id",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_empty_prompt",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_bad_steps",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_operational_promotion",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_synthetic_false",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_validate_rejects_sensitive_value",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_apply_invalid_step",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_apply_invalid_bundle",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_apply_xss_text_literal",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_parse_json_roundtrip",
+        "ok": true,
+        "detail": "OK []"
+      },
+      {
+        "name": "skill_export_md_contains_draft_label",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_parse_md_roundtrip",
+        "ok": true,
+        "detail": "OK []"
+      },
+      {
+        "name": "skill_parse_rejects_malformed_json",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_parse_rejects_markdown_without_cards",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_parse_rejects_oversized",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_parse_rejects_operational_json",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_export_rejects_invalid_bundle",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_fixture_raw_schema_and_meta",
+        "ok": true,
+        "detail": "fixture raw schema/meta"
+      },
+      {
+        "name": "skill_fixture_parse_and_validate_ok",
+        "ok": true,
+        "detail": "{\"parseOk\":true,\"code\":\"OK\",\"errors\":[],\"warnings\":[]}"
+      },
+      {
+        "name": "skill_fixture_cards_whitelisted_preserved",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_fixture_applies_all_steps_1_to_9",
+        "ok": true,
+        "detail": "apply 1..9 map and immutability"
+      },
+      {
+        "name": "skill_fixture_md_roundtrip",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_fixture_promotion_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_fixture_sensitive_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_fixture_rejects_missing_duplicate_unknown_kind",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "skill_slot_raw_metadata",
+        "ok": true,
+        "detail": "raw slot metadata"
+      },
+      {
+        "name": "skill_slot_integrated_metadata",
+        "ok": true,
+        "detail": "integrated slot metadata"
+      },
+      {
+        "name": "skill_slot_parse_and_validate_ok",
+        "ok": true,
+        "detail": "{\"ok\":true,\"code\":\"OK\",\"errors\":[],\"warnings\":[]}"
+      },
+      {
+        "name": "skill_slot_bundle_meta_preserved",
+        "ok": true,
+        "detail": "slot bundle metadata"
+      },
+      {
+        "name": "skill_slot_applies_all_steps_1_to_9",
+        "ok": true,
+        "detail": "slot apply 1..9"
+      },
+      {
+        "name": "skill_slot_md_roundtrip",
+        "ok": true,
+        "detail": "slot md roundtrip"
+      },
+      {
+        "name": "skill_slot_promotion_blocked",
+        "ok": true,
+        "detail": "slot promotion blocked"
+      },
+      {
+        "name": "skill_slot_sensitive_blocked",
+        "ok": true,
+        "detail": "slot sensitive blocked"
+      },
+      {
+        "name": "skill_field_bridge_slot_aliases",
+        "ok": true,
+        "detail": "slot aliases bridge"
+      },
+      {
+        "name": "skill_field_bridge_fixture_aliases",
+        "ok": true,
+        "detail": "fixture aliases bridge"
+      },
+      {
+        "name": "skill_field_bridge_primary_precedence",
+        "ok": true,
+        "detail": "primary precedence"
+      },
+      {
+        "name": "adapter_states_exact_five",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_tools_exact_four",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_registry_default_stop",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_default_context_blocks_all",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_stop_blocks_simulated_even_approved",
+        "ok": true,
+        "detail": "[\"STOP_ACTIVE\"]"
+      },
+      {
+        "name": "adapter_gate_stop_default_when_omitted",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_unapproved_simulated_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_simulated_allowed_only_full_guard",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_cost_blocks_zero_budget",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_negative_cost_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_non_simulated_states_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_gate_unknown_tool_and_state",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_stop_blocks_all",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_stop_default",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_valid_path_with_approval",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_illegal_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_simulated_cost_blocked",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "adapter_transition_unknown_tool_state",
+        "ok": true,
+        "detail": ""
+      }
+    ]
+  },
+  "p2_security": {
+    "ok": true,
+    "schema": "studio-mvp-01-p2-security-check/1",
+    "syntheticOnly": true,
+    "passed": 39,
+    "failed": 0,
+    "groups": {
+      "filter": {
+        "passed": 9,
+        "failed": 0
+      },
+      "normalize": {
+        "passed": 11,
+        "failed": 0
+      },
+      "loop": {
+        "passed": 19,
+        "failed": 0
+      }
+    },
+    "failed_checks": [],
+    "checks": [
+      {
+        "name": "filter_detects_phone_variants",
+        "ok": true,
+        "detail": "phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone|phone"
+      },
+      {
+        "name": "filter_detects_rrn_card_variants",
+        "ok": true,
+        "detail": "rrn|rrn|rrn|card|card|card|card|card|card"
+      },
+      {
+        "name": "filter_detects_invisible_and_separator_variants",
+        "ok": true,
+        "detail": "invisible=5 card4443=2"
+      },
+      {
+        "name": "filter_detects_email_variants",
+        "ok": true,
+        "detail": "email|email|email|email|email"
+      },
+      {
+        "name": "filter_detects_token_and_kv_variants",
+        "ok": true,
+        "detail": "api_key|api_key|api_key|api_key|api_key+long_token|api_key|api_key|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv|secret_kv"
+      },
+      {
+        "name": "filter_detects_case_insensitive_and_korean_particle",
+        "ok": true,
+        "detail": "api_key|secret_kv"
+      },
+      {
+        "name": "filter_allows_git_sha_and_benign_text",
+        "ok": true,
+        "detail": "73b6e94ffb25af9225: | commit 73b6e94ffb2: | 0bddb7a9f55e4425c2: | sha256 cf9a495ba37: | 제목 없음: | Version 1.2.3 (202: | 사용자 12명 / 3일 예상: | studio-mvp-01-veri: | 각리 프로젝트 새 제목: | 비밀번호를 잊어버렸다: | task-list 정리: | risk-free 시나리오:"
+      },
+      {
+        "name": "filter_real_secrets_still_blocked",
+        "ok": true,
+        "detail": "api_key|long_token"
+      },
+      {
+        "name": "filter_core_integrations_sync",
+        "ok": true,
+        "detail": "corpus=60"
+      },
+      {
+        "name": "shape_accepts_valid_project",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "shape_rejects_bad_nesting",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_preserves_valid_project",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_repairs_missing_fields",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_repairs_invalid_result_and_version_artifacts",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_pads_ideas_to_three",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_rejects_too_many_criteria",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_stop_strict_boolean",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_approved_reset_to_awaiting_recheck",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_recheck_can_be_reapproved",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_forged_approval_on_awaiting_cleared",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_tampered_policy_and_state_rejected",
+        "ok": true,
+        "detail": "all 19 rejected"
+      },
+      {
+        "name": "loop_policy_currency_forced_to_krw",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_approved_without_rounds_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_rejected_requires_reject_record",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_running_at_max_rounds_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_later_round_draft_producer_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_valid_running_and_two_round_preserved",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_criteria_prototype_names_distinct",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_evaluation_prototype_criterion_ids_kept",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "integration_bundle_prototype_card_id_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_rounds_exceed_policy_max_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_running_outcome_pass_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_final_version_rolled_back_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "evaluation_defects_over_limit_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "scan_sensitive_depth_limit_fail_closed",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_pass_outcome_requires_effective_pass_round",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_halted_or_running_approval_object_rejected",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "loop_awaiting_recheck_required_preserved",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "normalize_evaluate_ideas_own_score_keys_only",
+        "ok": true,
+        "detail": ""
+      }
+    ]
+  },
+  "synthetic_js_run": {
+    "ok": true,
+    "blocked": null,
+    "error": null,
+    "schema_ok": true
+  },
+  "outputs_verification": {
+    "ok": true,
+    "errors": [],
+    "problems": [
+      {
+        "id": "problem-01-campus-facility-report",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      },
+      {
+        "id": "problem-02-team-schedule",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      },
+      {
+        "id": "problem-03-small-business-promo",
+        "ok": true,
+        "rubric_scores_v1_v2_v3": [
+          0.0,
+          50.0,
+          100.0
+        ],
+        "rubric_defect_counts": [
+          6,
+          3,
+          0
+        ],
+        "record_status": "APPROVED",
+        "record_approved": true
+      }
+    ]
+  },
+  "python_quality_loop": [
+    {
+      "id": "problem-01-campus-facility-report",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "accessibility_mobile",
+          "intake_fields",
+          "privacy_anonymous",
+          "process_sla",
+          "scope_goal",
+          "validation_feedback"
+        ],
+        [
+          "accessibility_mobile",
+          "process_sla",
+          "validation_feedback"
+        ],
+        []
+      ]
+    },
+    {
+      "id": "problem-02-team-schedule",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "accessibility_mobile",
+          "common_slot_ranking",
+          "edge_cases",
+          "goal_users_scenario",
+          "share_privacy",
+          "time_input_structure"
+        ],
+        [
+          "accessibility_mobile",
+          "edge_cases",
+          "share_privacy"
+        ],
+        []
+      ]
+    },
+    {
+      "id": "problem-03-small-business-promo",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "approved": false,
+      "scores": [
+        0.0,
+        50.0,
+        100.0
+      ],
+      "defects_per_round": [
+        [
+          "channels_copy",
+          "cta_contact",
+          "identity_target",
+          "mobile_design_a11y",
+          "offer_story",
+          "seo_honesty"
+        ],
+        [
+          "channels_copy",
+          "mobile_design_a11y",
+          "offer_story"
+        ],
+        []
+      ]
+    }
+  ],
+  "python_vs_js": {
+    "ok": true,
+    "diffs": []
+  },
+  "ok": true
+}

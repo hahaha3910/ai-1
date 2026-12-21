@@ -1,0 +1,600 @@
+{
+  "spec_id": "QUALITY-02-P2",
+  "status": "AWAITING_APPROVAL",
+  "outcome": "PASS",
+  "policy": {
+    "max_rounds": 3,
+    "max_fixes_per_round": 3,
+    "budget_limit": 0.0,
+    "round_cost": 0.0,
+    "rollback_tolerance": 0.0,
+    "pass_early_exit": true,
+    "currency": "KRW"
+  },
+  "metrics": {
+    "status": "AWAITING_APPROVAL",
+    "outcome": "PASS",
+    "rounds_run": 3,
+    "versions": 3,
+    "revision_count": 2,
+    "defects_fixed_total": 6,
+    "rollback_count": 0,
+    "regression_count": 0,
+    "best_version": 3,
+    "final_version": 3,
+    "halt_reason": null,
+    "approved": false,
+    "publishable": false,
+    "total_cost_krw": 0.0,
+    "currency": "KRW",
+    "total_duration_sec": 0.000478
+  },
+  "approval": null,
+  "best_version": 3,
+  "final_version": 3,
+  "best_artifact": {
+    "content_chars": 1459,
+    "html_chars": 12837
+  },
+  "final_artifact": {
+    "content_chars": 1459,
+    "html_chars": 12837
+  },
+  "final_evaluation": {
+    "score": 100.0,
+    "passed": true,
+    "defects": []
+  },
+  "history": [
+    {
+      "version": 1,
+      "round_no": 1,
+      "produced_by": "draft",
+      "requested_defect_ids": [],
+      "claimed_fixed_ids": [],
+      "fix_changes": [],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 4.5e-05,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "goal_users_scenario",
+          "summary": "목표·사용자·사용 시나리오가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "목표와 시나리오 추가"
+        },
+        {
+          "criterion_id": "time_input_structure",
+          "summary": "요일×시간대 슬롯 구조와 팀원 이름·다중 선택 UI가 없습니다.",
+          "severity": "critical",
+          "hint": "슬롯 표와 입력 UI 추가"
+        },
+        {
+          "criterion_id": "common_slot_ranking",
+          "summary": "공통 가능 시간 집계·정렬·동률 규칙과 구현이 없습니다.",
+          "severity": "critical",
+          "hint": "랭킹 계산 로직 추가"
+        },
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 65,
+      "html_chars": 2272
+    },
+    {
+      "version": 2,
+      "round_no": 2,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "claimed_fixed_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "fix_changes": [
+        "[goal_users_scenario] 목표·사용자(4~6명 학생 팀)·사용 시나리오 섹션 추가",
+        "[time_input_structure] 요일×시간대 20개 슬롯 표와 팀원 이름 입력·다중 선택 UI 추가",
+        "[common_slot_ranking] 가능 인원 집계·동률 규칙·상위 3개 추천과 JS 계산 로직 추가"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000113,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 747,
+      "html_chars": 9913
+    },
+    {
+      "version": 3,
+      "round_no": 3,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "fix_changes": [
+        "[edge_cases] 이름/슬롯 미입력·중복 이름·1명만 입력·전원 공통 없음 예외 안내 추가",
+        "[share_privacy] 결과 요약 복사 버튼과 로컬 전용·개인정보 비전송 안내 추가",
+        "[accessibility_mobile] label·fieldset/legend·aria-live·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": true,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000148,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "defects": [],
+      "artifact_chars": 1459,
+      "html_chars": 12837
+    }
+  ],
+  "log": [
+    {
+      "seq": 1,
+      "ts": "2026-12-20T02:59:43.529894+00:00",
+      "stage": "spec_received",
+      "spec_id": "QUALITY-02-P2",
+      "title": "학생 팀 일정 조율 도우미 — 가능 시간 수집·공통 슬롯 계산 (가상 문제)",
+      "requirement_count": 6,
+      "policy": {
+        "max_rounds": 3,
+        "max_fixes_per_round": 3,
+        "budget_limit": 0.0,
+        "round_cost": 0.0,
+        "rollback_tolerance": 0.0,
+        "pass_early_exit": true,
+        "currency": "KRW"
+      }
+    },
+    {
+      "seq": 2,
+      "ts": "2026-12-20T02:59:43.529910+00:00",
+      "stage": "stop_check",
+      "at": "before_round_1",
+      "active": false
+    },
+    {
+      "seq": 3,
+      "ts": "2026-12-20T02:59:43.529913+00:00",
+      "stage": "round_start",
+      "round": 1,
+      "version": 1,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 4,
+      "ts": "2026-12-20T02:59:43.529914+00:00",
+      "stage": "draft_start",
+      "round": 1
+    },
+    {
+      "seq": 5,
+      "ts": "2026-12-20T02:59:43.529923+00:00",
+      "stage": "draft_done",
+      "round": 1,
+      "content_chars": 65,
+      "html_chars": 2272,
+      "duration_ms": 0.006
+    },
+    {
+      "seq": 6,
+      "ts": "2026-12-20T02:59:43.529932+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_1",
+      "active": false
+    },
+    {
+      "seq": 7,
+      "ts": "2026-12-20T02:59:43.529934+00:00",
+      "stage": "evaluate_start",
+      "round": 1,
+      "version": 1,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 8,
+      "ts": "2026-12-20T02:59:43.529998+00:00",
+      "stage": "evaluate_done",
+      "round": 1,
+      "version": 1,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "effective_passed": false,
+      "defect_ids": [
+        "accessibility_mobile",
+        "common_slot_ranking",
+        "edge_cases",
+        "goal_users_scenario",
+        "share_privacy",
+        "time_input_structure"
+      ],
+      "defects": [
+        {
+          "criterion_id": "goal_users_scenario",
+          "summary": "목표·사용자·사용 시나리오가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "목표와 시나리오 추가"
+        },
+        {
+          "criterion_id": "time_input_structure",
+          "summary": "요일×시간대 슬롯 구조와 팀원 이름·다중 선택 UI가 없습니다.",
+          "severity": "critical",
+          "hint": "슬롯 표와 입력 UI 추가"
+        },
+        {
+          "criterion_id": "common_slot_ranking",
+          "summary": "공통 가능 시간 집계·정렬·동률 규칙과 구현이 없습니다.",
+          "severity": "critical",
+          "hint": "랭킹 계산 로직 추가"
+        },
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "duration_ms": 0.021
+    },
+    {
+      "seq": 9,
+      "ts": "2026-12-20T02:59:43.530001+00:00",
+      "stage": "new_best",
+      "round": 1,
+      "version": 1,
+      "gate_score_internal": 0.0
+    },
+    {
+      "seq": 10,
+      "ts": "2026-12-20T02:59:43.530006+00:00",
+      "stage": "next_fix_targets",
+      "round": 1,
+      "target_defect_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ]
+    },
+    {
+      "seq": 11,
+      "ts": "2026-12-20T02:59:43.530018+00:00",
+      "stage": "stop_check",
+      "at": "before_round_2",
+      "active": false
+    },
+    {
+      "seq": 12,
+      "ts": "2026-12-20T02:59:43.530020+00:00",
+      "stage": "round_start",
+      "round": 2,
+      "version": 2,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 13,
+      "ts": "2026-12-20T02:59:43.530030+00:00",
+      "stage": "stop_check",
+      "at": "before_fix_2",
+      "active": false
+    },
+    {
+      "seq": 14,
+      "ts": "2026-12-20T02:59:43.530032+00:00",
+      "stage": "fix_start",
+      "round": 2,
+      "base_version": 1,
+      "target_defect_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ]
+    },
+    {
+      "seq": 15,
+      "ts": "2026-12-20T02:59:43.530082+00:00",
+      "stage": "fix_done",
+      "round": 2,
+      "target_defect_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "claimed_fixed_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "changes": [
+        "[goal_users_scenario] 목표·사용자(4~6명 학생 팀)·사용 시나리오 섹션 추가",
+        "[time_input_structure] 요일×시간대 20개 슬롯 표와 팀원 이름 입력·다중 선택 UI 추가",
+        "[common_slot_ranking] 가능 인원 집계·동률 규칙·상위 3개 추천과 JS 계산 로직 추가"
+      ],
+      "out_of_scope_claims": [],
+      "duration_ms": 0.047
+    },
+    {
+      "seq": 16,
+      "ts": "2026-12-20T02:59:43.530092+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_2",
+      "active": false
+    },
+    {
+      "seq": 17,
+      "ts": "2026-12-20T02:59:43.530094+00:00",
+      "stage": "evaluate_start",
+      "round": 2,
+      "version": 2,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 18,
+      "ts": "2026-12-20T02:59:43.530159+00:00",
+      "stage": "evaluate_done",
+      "round": 2,
+      "version": 2,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "effective_passed": false,
+      "defect_ids": [
+        "accessibility_mobile",
+        "edge_cases",
+        "share_privacy"
+      ],
+      "defects": [
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "duration_ms": 0.036
+    },
+    {
+      "seq": 19,
+      "ts": "2026-12-20T02:59:43.530163+00:00",
+      "stage": "defects_resolved_confirmed",
+      "round": 2,
+      "version": 2,
+      "resolved_defect_ids": [
+        "common_slot_ranking",
+        "goal_users_scenario",
+        "time_input_structure"
+      ]
+    },
+    {
+      "seq": 20,
+      "ts": "2026-12-20T02:59:43.530165+00:00",
+      "stage": "new_best",
+      "round": 2,
+      "version": 2,
+      "gate_score_internal": 50.0
+    },
+    {
+      "seq": 21,
+      "ts": "2026-12-20T02:59:43.530169+00:00",
+      "stage": "next_fix_targets",
+      "round": 2,
+      "target_defect_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ]
+    },
+    {
+      "seq": 22,
+      "ts": "2026-12-20T02:59:43.530179+00:00",
+      "stage": "stop_check",
+      "at": "before_round_3",
+      "active": false
+    },
+    {
+      "seq": 23,
+      "ts": "2026-12-20T02:59:43.530181+00:00",
+      "stage": "round_start",
+      "round": 3,
+      "version": 3,
+      "cost_charged_krw": 0.0,
+      "total_cost_krw": 0.0
+    },
+    {
+      "seq": 24,
+      "ts": "2026-12-20T02:59:43.530190+00:00",
+      "stage": "stop_check",
+      "at": "before_fix_3",
+      "active": false
+    },
+    {
+      "seq": 25,
+      "ts": "2026-12-20T02:59:43.530191+00:00",
+      "stage": "fix_start",
+      "round": 3,
+      "base_version": 2,
+      "target_defect_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ]
+    },
+    {
+      "seq": 26,
+      "ts": "2026-12-20T02:59:43.530252+00:00",
+      "stage": "fix_done",
+      "round": 3,
+      "target_defect_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "changes": [
+        "[edge_cases] 이름/슬롯 미입력·중복 이름·1명만 입력·전원 공통 없음 예외 안내 추가",
+        "[share_privacy] 결과 요약 복사 버튼과 로컬 전용·개인정보 비전송 안내 추가",
+        "[accessibility_mobile] label·fieldset/legend·aria-live·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "out_of_scope_claims": [],
+      "duration_ms": 0.057
+    },
+    {
+      "seq": 27,
+      "ts": "2026-12-20T02:59:43.530261+00:00",
+      "stage": "stop_check",
+      "at": "before_evaluate_3",
+      "active": false
+    },
+    {
+      "seq": 28,
+      "ts": "2026-12-20T02:59:43.530263+00:00",
+      "stage": "evaluate_start",
+      "round": 3,
+      "version": 3,
+      "evaluator": "RubricEvaluator"
+    },
+    {
+      "seq": 29,
+      "ts": "2026-12-20T02:59:43.530343+00:00",
+      "stage": "evaluate_done",
+      "round": 3,
+      "version": 3,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "effective_passed": true,
+      "defect_ids": [],
+      "defects": [],
+      "duration_ms": 0.064
+    },
+    {
+      "seq": 30,
+      "ts": "2026-12-20T02:59:43.530346+00:00",
+      "stage": "defects_resolved_confirmed",
+      "round": 3,
+      "version": 3,
+      "resolved_defect_ids": [
+        "accessibility_mobile",
+        "edge_cases",
+        "share_privacy"
+      ]
+    },
+    {
+      "seq": 31,
+      "ts": "2026-12-20T02:59:43.530348+00:00",
+      "stage": "early_exit_pass",
+      "round": 3,
+      "version": 3,
+      "remaining_rounds": 0
+    },
+    {
+      "seq": 32,
+      "ts": "2026-12-20T02:59:43.530362+00:00",
+      "stage": "approval_gate",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "final_version": 3,
+      "auto_approve": false,
+      "note": "사용자 승인 전에는 발행/반영할 수 없습니다"
+    },
+    {
+      "seq": 33,
+      "ts": "2026-12-20T02:59:43.530372+00:00",
+      "stage": "run_finished",
+      "status": "AWAITING_APPROVAL",
+      "outcome": "PASS",
+      "rounds_run": 3,
+      "revision_count": 2,
+      "defects_fixed_total": 6,
+      "rollback_count": 0,
+      "regression_count": 0,
+      "best_version": 3,
+      "final_version": 3,
+      "total_cost_krw": 0.0,
+      "total_duration_sec": 0.000478
+    }
+  ]
+}

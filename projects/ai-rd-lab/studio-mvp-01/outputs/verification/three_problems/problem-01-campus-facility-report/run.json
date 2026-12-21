@@ -1,0 +1,56 @@
+{
+  "schema": "studio-mvp-01-three-problem-run/1",
+  "syntheticOnly": true,
+  "problem": "problem-01-campus-facility-report",
+  "role": "최초 완주 예제",
+  "checks": {
+    "steps_1_to_6_valid": true,
+    "weighted_winner": "한 화면 시설 신고 폼 (위치·유형·긴급도·익명)",
+    "weighted_percent": 92,
+    "weighted_formula": "가중 점수 = Σ(가중치 × 점수) ÷ (Σ가중치 × 5) × 100",
+    "weighted_ok": true,
+    "loop_status": "AWAITING_APPROVAL",
+    "loop_outcome": "PASS",
+    "rounds_run": 3,
+    "revision_count": 2,
+    "defects_fixed_total": 6,
+    "rollback_count": 0,
+    "regression_count": 0,
+    "best_version": 3,
+    "final_version": 3,
+    "total_cost_krw": 0,
+    "scores": [
+      0,
+      50,
+      100
+    ],
+    "defect_sequence": [
+      [
+        "accessibility_mobile",
+        "intake_fields",
+        "privacy_anonymous",
+        "process_sla",
+        "scope_goal",
+        "validation_feedback"
+      ],
+      [
+        "accessibility_mobile",
+        "process_sla",
+        "validation_feedback"
+      ],
+      []
+    ],
+    "loop_ok": true,
+    "require_approved_before_approval": "ApprovalRequiredError",
+    "approval_requires_named_approver": "APPROVER_REQUIRED",
+    "approval_status_after": "APPROVED",
+    "approval_ok": true,
+    "final_version_after_approval": 3,
+    "record_status": "APPROVED",
+    "record_approved": true,
+    "record_cost": 0,
+    "record_source_md_ok": true,
+    "record_ok": true,
+    "problem_ok": true
+  }
+}

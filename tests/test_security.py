@@ -16,6 +16,9 @@ PATTERNS = {
     "korean_phone": re.compile(r"\b01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}\b"),
     "long_opaque_token": re.compile(r"\b[A-Za-z0-9_\-]{40,}\b"),
 }
+# SHA-1(40)/SHA-256(64) 순수 16진 다이제스트는 비밀값 모양의 불투명 토큰이 아니다
+# (studio_core.js·studio_integrations.js의 isBenignHexDigest와 같은 예외 — 공개 파일·커밋 해시).
+BENIGN_HEX_DIGEST = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 
 
 def iter_repo_files():
@@ -39,6 +42,9 @@ class RepositorySecretScanTests(unittest.TestCase):
                     token = match.group(0)
                     # Ignore long lowercase snake_case identifiers (e.g. test method names).
                     if name == "long_opaque_token" and "_" in token and token == token.lower():
+                        continue
+                    # Ignore pure 40/64-char hex digests (SHA-1/SHA-256 of public files or commits).
+                    if name == "long_opaque_token" and BENIGN_HEX_DIGEST.fullmatch(token):
                         continue
                     findings.append(f"{path.relative_to(REPO_ROOT)}: {name}: {token[:20]!r}")
         self.assertEqual(findings, [], "\n".join(findings))

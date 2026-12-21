@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="부산 기장 해변 산책길 인근의 동네 빵집 파도빵(가상 시제품) 소개와 대표 메뉴, 오늘의 빵 굽는 시간 안내.">
+<meta property="og:title" content="파도빵 | 바다 산책길에 만나는 갓 구운 빵">
+<meta property="og:description" content="매일 소량 굽는 소금빵·감귤 크림빵·통밀 식빵. (가상 시제품)">
+<meta property="og:type" content="website">
+<title>파도빵 | 바다 산책길에 만나는 갓 구운 빵 (가상 시제품)</title>
+<style>
+
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; color: #1d2a33; background: #fffaf2; line-height: 1.6; }
+main { max-width: 960px; margin: 0 auto; padding: 0 16px 40px; }
+section { padding: 32px 0; }
+h1 { font-size: 1.9rem; margin: 0 0 8px; }
+h2 { font-size: 1.3rem; margin: 0 0 12px; }
+.muted { color: #5b6770; }
+.hero { background: linear-gradient(135deg, #fff3d6, #d9effc); padding: 40px 16px; border-radius: 0 0 20px 20px; }
+.tagline { font-size: 1.1rem; font-weight: 700; color: #0b4f6c; }
+.menu-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.menu-card { background: #fff; border: 1px solid #eadfc8; border-radius: 14px; padding: 16px; }
+.price { font-weight: 800; color: #8a4b08; }
+.cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.cta { display: inline-block; text-decoration: none; background: #0b6e8f; color: #fff; padding: 12px 18px; border-radius: 10px; font-weight: 700; }
+.cta.alt { background: #fff; color: #0b4f6c; border: 2px solid #0b6e8f; }
+.button-reset { font: inherit; cursor: pointer; border-radius: 10px; }
+footer { background: #103b4a; color: #e6f4f8; padding: 20px 16px; border-radius: 14px; margin-top: 20px; }
+details { background: #fff; border: 1px solid #eadfc8; border-radius: 12px; padding: 12px 16px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #e2d5bd; padding: 8px; text-align: left; }
+
+</style>
+</head>
+<body>
+<header class="hero" id="identity">
+  <h1>파도빵</h1>
+  <p class="tagline">바다 산책길에 만나는 갓 구운 빵</p>
+  <p>부산 기장 해변 산책길 인근의 작은 수제 빵집을 가정한 <strong>가상 시제품</strong>입니다. 해변 산책객·주말 가족·등하굣길 학생·근처 직장인을 위한 동네 빵집입니다.</p>
+</header>
+<main id="main"><section><h2>파도빵</h2><p>매일 소량 굽는 동네 빵집입니다.</p></section>
+<section id="cta">
+  <h2>오늘의 빵 소식을 받아 보세요</h2>
+  <p>예약 알림·길찾기·단체 예약 문의를 한 곳에 모았습니다. 아래 버튼은 가상 시제품용이며 외부로 연결되지 않습니다.</p>
+  <div class="cta-row">
+    <a class="cta" id="cta-reserve" href="#cta">오늘 굽는 시간 알림 받기</a>
+    <a class="cta alt" id="cta-directions" href="#cta">산책길에서 찾아오기</a>
+    <a class="cta alt" id="cta-kakao" href="#cta">단체 예약 문의</a>
+  </div>
+  <p class="muted" id="cta-status" role="status" aria-live="polite"></p>
+  <p class="muted">실제 운영 시 공식 채널·지도 링크를 연결하며 전화번호를 임의로 만들지 않습니다.</p>
+</section>
+<footer id="notice">
+  <p><strong>가상 시제품 안내</strong>: 이 페이지의 상호·메뉴·가격·위치·문구는 모두 가상 예시이며 실제 매장·판매 정보가 아닙니다.</p>
+  <p>검증되지 않은 방문자 후기·통계·순위 표현을 넣지 않았고, 외부 이미지나 추적 스크립트 없이 오프라인으로 동작합니다.</p>
+</footer>
+</main>
+<script>
+
+(function () {
+  var statusEl = document.getElementById('cta-status');
+  function setStatus(msg) { if (statusEl) { statusEl.textContent = msg; } }
+  var reserve = document.getElementById('cta-reserve');
+  if (reserve) {
+    reserve.addEventListener('click', function () {
+      setStatus('가상 시제품입니다. 실제 운영 시 공식 예약 채널로 연결됩니다.');
+    });
+  }
+})();
+
+</script>
+</body>
+</html>

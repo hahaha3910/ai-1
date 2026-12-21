@@ -1,0 +1,251 @@
+{
+  "schema": "studio-mvp-01-skill-cards/1",
+  "bundleId": "muse1-skill-cards-draft-compat-sample",
+  "title": "STUDIO-MVP-03 스킬 카드 6종 — muse-1 스키마 호환 샘플(DRAFT)",
+  "author": "muse-1 초안 형식(MUSE1-MSG-055) 기반 합성 검증 샘플 · pickle-1",
+  "status": "DRAFT",
+  "operational": false,
+  "syntheticOnly": true,
+  "effectVerified": false,
+  "version": "v0.1 draft",
+  "note": "모든 카드는 DRAFT 초안이며 효과 미검증·운영 승격 금지입니다. 실제 사람 정보나 외부 연동은 없습니다.",
+  "cards": [
+    {
+      "id": "empathy-problem",
+      "title": "공감/문제 정의",
+      "steps": [
+        1,
+        2
+      ],
+      "minInput": "가상 사용자 1명의 상황, 관찰한 불편 2개 이상",
+      "prompt": "가상의 사용자(역할과 상황만 적고 실명·연락처는 쓰지 않는다)를 정하고, 그 사람이 겪는 불편을 관찰한 사실과 추측을 나누어 적는다. 관찰 근거를 2개 이상 적은 뒤 \"누가 / 무엇을 할 수 있도록 / 어떤 변화\" 형식의 HMW 문장 초안을 한 문장으로 만든다.",
+      "questions": [
+        "누가 언제 가장 불편을 느끼는가? (가상 사용자)",
+        "직접 확인한 사실과 추측한 것은 각각 무엇인가?",
+        "성공하면 사용자의 행동이 어떻게 바뀌는가?"
+      ],
+      "checklist": [
+        "관찰 근거가 2개 이상 있다",
+        "가상 사용자와 상황이 구체적이다",
+        "HMW 문장이 한 문장으로 읽힌다"
+      ],
+      "guardrails": [
+        "실제 사람의 이름·연락처 등 개인정보를 쓰지 않는다",
+        "확인하지 않은 수치나 후기를 지어내지 않는다"
+      ],
+      "outputFormat": "1단계 표(주제·대상·관찰 근거), 2단계 HMW 문장 1개",
+      "failureExamples": [
+        "관찰 없이 추측만 적어 근거가 비어 있음",
+        "가상 사용자 대신 실제 지인을 특정해 적음"
+      ],
+      "acceptanceCriteria": [
+        "관찰 근거가 2개 이상 적혀 있다",
+        "HMW 문장이 한 문장으로 읽힌다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    },
+    {
+      "id": "similar-differentiation",
+      "title": "유사 서비스 선조사·차별화",
+      "steps": [
+        3,
+        4
+      ],
+      "minInput": "이미 있는 서비스·사례 2개(가상 가능), 아이디어 3개와 가중치",
+      "prompt": "이미 있는 서비스나 사례를 최소 2개 적고(가상 예시 가능) 제공 기능과 한계를 비교해 우리 아이디어의 차별점을 한 문장으로 정한다. 아이디어 3개를 가중치로 평가해 하나를 고르고, 예상 반론 2개와 대응을 함께 적는다.",
+      "questions": [
+        "이미 있는 대안은 무엇이며 왜 충분하지 않은가?",
+        "우리 차별점을 한 문장으로 말하면 무엇인가?",
+        "가장 강한 반론은 무엇이고 어떻게 답할 것인가?"
+      ],
+      "checklist": [
+        "유사 서비스·사례가 2개 이상 있다",
+        "차별점이 한 문장이다",
+        "예상 반론과 대응이 2쌍 이상 있다"
+      ],
+      "guardrails": [
+        "실제 조사하지 않은 시장 수치를 만들어 쓰지 않는다",
+        "특정 서비스의 비방 표현을 쓰지 않는다"
+      ],
+      "outputFormat": "3단계 가중 평가 표, 4단계 유사 서비스 표와 반론·대응 표",
+      "failureExamples": [
+        "유사 서비스를 한 개만 적음",
+        "차별점이 기능 나열로 끝남"
+      ],
+      "acceptanceCriteria": [
+        "유사 서비스 비교와 차별점 한 문장이 있다",
+        "반론과 대응이 한 쌍 이상 있다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    },
+    {
+      "id": "mvp-requirements",
+      "title": "MVP 요구사항/수용테스트",
+      "steps": [
+        5
+      ],
+      "minInput": "선택한 아이디어 1개, 핵심 기능 1개 이상",
+      "prompt": "선택한 아이디어를 가장 작은 시제품(MVP)으로 줄여 요구사항을 적는다. 각 요구사항에는 누가 보아도 통과 여부를 판단할 수 있는 수용 기준을 5자 이상으로 붙이고, 이번 범위에서 뺀 기능도 짧게 적는다.",
+      "questions": [
+        "이번 시제품에 꼭 있어야 하는 기능은 무엇인가?",
+        "무엇을 보면 요구사항을 충족했다고 판단하는가?",
+        "이번 범위에서 일부러 뺀 것은 무엇인가?"
+      ],
+      "checklist": [
+        "요구사항이 1개 이상 있다",
+        "모든 요구사항에 수용 기준이 붙어 있다",
+        "범위 밖 기능을 적었다"
+      ],
+      "guardrails": [
+        "결제·로그인·외부 연동은 이번 범위에 넣지 않는다",
+        "확인하지 않은 성능 수치를 약속하지 않는다"
+      ],
+      "outputFormat": "5단계 요구사항·수용 기준 표",
+      "failureExamples": [
+        "수용 기준이 \"잘 된다\"처럼 모호함",
+        "요구사항 없이 기능 이름만 나열함"
+      ],
+      "acceptanceCriteria": [
+        "모든 요구사항에 5자 이상 수용 기준이 있다",
+        "범위 밖 기능이 적혀 있다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    },
+    {
+      "id": "ui-ux-accessibility",
+      "title": "UI/UX/접근성",
+      "steps": [
+        6
+      ],
+      "minInput": "요구사항 목록, 화면 흐름 1개",
+      "prompt": "요구사항을 화면 흐름으로 옮겨 입력 항목·버튼·결과 화면을 설계한다. 색만으로 정보를 구분하지 않고, 모든 입력에 이름표를 붙이며, 키보드와 화면 읽기 프로그램에서도 순서가 자연스럽게 읽히도록 적는다.",
+      "questions": [
+        "첫 화면에서 사용자가 가장 먼저 하는 행동은 무엇인가?",
+        "색이나 모양 없이도 버튼 뜻을 알 수 있는가?",
+        "오류가 나면 사용자가 다음에 무엇을 할지 알 수 있는가?"
+      ],
+      "checklist": [
+        "화면 흐름이 한 줄 이상 그려져 있다",
+        "모든 입력에 이름표(라벨)가 있다",
+        "색만으로 구분하는 표시가 없다"
+      ],
+      "guardrails": [
+        "외부 폰트·이미지 주소를 불러오지 않는다",
+        "실제 개인정보를 입력 예시로 쓰지 않는다"
+      ],
+      "outputFormat": "6단계 화면 설계 메모와 시제품(로컬 HTML) 설명",
+      "failureExamples": [
+        "버튼에 텍스트 없이 아이콘만 둠",
+        "오류 문구 없이 빨간 테두리만 표시함"
+      ],
+      "acceptanceCriteria": [
+        "모든 입력에 라벨이 있다",
+        "화면 흐름과 오류 안내가 적혀 있다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    },
+    {
+      "id": "qa-debug",
+      "title": "기능 검증·디버깅",
+      "steps": [
+        7,
+        8
+      ],
+      "minInput": "시제품 화면, 수용 기준 목록",
+      "prompt": "수용 기준마다 실제로 해 본 동작과 결과를 적는다. 결함은 기준 id·심각도·재현 방법으로 정리하고, 한 번에 우선순위가 높은 결함만 고쳐 다시 검증한다. 라운드는 최대 3회, 비용은 0원으로 둔다.",
+      "questions": [
+        "수용 기준을 실제로 시험해 보았는가?",
+        "가장 심각한 결함은 무엇이며 어떻게 재현하는가?",
+        "고친 뒤 이전 결함이 다시 생기지 않았는가?"
+      ],
+      "checklist": [
+        "모든 수용 기준에 시험 결과가 적혀 있다",
+        "결함마다 심각도와 재현 방법이 있다",
+        "수정 뒤 재검증을 기록했다"
+      ],
+      "guardrails": [
+        "고치지 않은 결함을 해결됨으로 표시하지 않는다",
+        "한 라운드에 3개를 넘겨 고치지 않는다"
+      ],
+      "outputFormat": "7단계 검토 기록, 8단계 라운드별 결함·수정 기록",
+      "failureExamples": [
+        "검토 없이 통과로 표시함",
+        "재현 방법 없이 \"안 된다\"만 적음"
+      ],
+      "acceptanceCriteria": [
+        "모든 수용 기준에 시험 결과가 있다",
+        "결함마다 재현 방법이 있다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    },
+    {
+      "id": "pitch-storyboard",
+      "title": "발표/스토리보드",
+      "steps": [
+        9
+      ],
+      "minInput": "요약 결과, 사용자 시나리오 1개",
+      "prompt": "발표를 3분 구성(문제-해결-근거-다음 단계)으로 줄이고, 각 장면에 보여 줄 화면과 말할 내용을 짝지어 스토리보드를 만든다. 확인된 사실과 아직 검증하지 못한 점을 분명히 나누어 말한다.",
+      "questions": [
+        "첫 30초에 무엇을 보여 줄 것인가?",
+        "해결책이 문제와 어떻게 이어지는가?",
+        "아직 검증하지 못한 점은 무엇인가?"
+      ],
+      "checklist": [
+        "문제-해결-근거-다음 단계가 모두 있다",
+        "장면마다 화면과 말이 짝지어져 있다",
+        "미검증 항목을 따로 적었다"
+      ],
+      "guardrails": [
+        "확인하지 않은 성과 수치를 발표에 쓰지 않는다",
+        "실제 개인정보를 발표 화면에 넣지 않는다"
+      ],
+      "outputFormat": "9단계 요약과 발표 스토리보드 표(장면·화면·말)",
+      "failureExamples": [
+        "결론을 먼저 말해 문제가 보이지 않음",
+        "미검증 항목을 숨기고 확정처럼 말함"
+      ],
+      "acceptanceCriteria": [
+        "3분 이내 장면 구성이 있다",
+        "미검증 항목이 분리되어 있다"
+      ],
+      "version": "v0.1 draft",
+      "source": "muse-1 STUDIO-MVP-03 초안 형식(MUSE1-MSG-055) 기반 합성 호환 샘플",
+      "license": "내부 초안(합성 · 배포 전용 아님)",
+      "effectVerified": false,
+      "operational": false,
+      "dependencies": [],
+      "conflicts": []
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+{
+  "status": "AWAITING_APPROVAL",
+  "outcome": "PASS",
+  "rounds_run": 3,
+  "versions": 3,
+  "revision_count": 2,
+  "defects_fixed_total": 6,
+  "rollback_count": 0,
+  "regression_count": 0,
+  "best_version": 3,
+  "final_version": 3,
+  "halt_reason": null,
+  "approved": false,
+  "publishable": false,
+  "total_cost_krw": 0.0,
+  "currency": "KRW",
+  "total_duration_sec": 0.000478,
+  "condition": "B_iterative",
+  "description": "반복 개선 워크플로(v1→v2→v3): 명세→초안→독립 평가→결함별 수정→회귀 확인→승인 대기",
+  "script_elapsed_ms": 0.5,
+  "versions_files": [
+    "B/v1.md",
+    "B/v2.md",
+    "B/v3.md",
+    "B/v1.html",
+    "B/v2.html",
+    "B/v3.html"
+  ],
+  "final_files": [
+    "B/final.md",
+    "B/final.html"
+  ],
+  "per_version": [
+    {
+      "version": 1,
+      "round_no": 1,
+      "produced_by": "draft",
+      "requested_defect_ids": [],
+      "claimed_fixed_ids": [],
+      "fix_changes": [],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 4.5e-05,
+      "gate_score_internal": 0.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "goal_users_scenario",
+          "summary": "목표·사용자·사용 시나리오가 명확하지 않습니다.",
+          "severity": "critical",
+          "hint": "목표와 시나리오 추가"
+        },
+        {
+          "criterion_id": "time_input_structure",
+          "summary": "요일×시간대 슬롯 구조와 팀원 이름·다중 선택 UI가 없습니다.",
+          "severity": "critical",
+          "hint": "슬롯 표와 입력 UI 추가"
+        },
+        {
+          "criterion_id": "common_slot_ranking",
+          "summary": "공통 가능 시간 집계·정렬·동률 규칙과 구현이 없습니다.",
+          "severity": "critical",
+          "hint": "랭킹 계산 로직 추가"
+        },
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 65,
+      "html_chars": 2272
+    },
+    {
+      "version": 2,
+      "round_no": 2,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "claimed_fixed_ids": [
+        "goal_users_scenario",
+        "time_input_structure",
+        "common_slot_ranking"
+      ],
+      "fix_changes": [
+        "[goal_users_scenario] 목표·사용자(4~6명 학생 팀)·사용 시나리오 섹션 추가",
+        "[time_input_structure] 요일×시간대 20개 슬롯 표와 팀원 이름 입력·다중 선택 UI 추가",
+        "[common_slot_ranking] 가능 인원 집계·동률 규칙·상위 3개 추천과 JS 계산 로직 추가"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": false,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000113,
+      "gate_score_internal": 50.0,
+      "evaluator_passed": false,
+      "defects": [
+        {
+          "criterion_id": "edge_cases",
+          "summary": "빈 입력·중복 이름·1명·전원 공통 없음 등 예외 안내가 부족합니다.",
+          "severity": "major",
+          "hint": "예외 처리 추가"
+        },
+        {
+          "criterion_id": "share_privacy",
+          "summary": "결과 공유(복사) 기능과 로컬 전용·개인정보 안내가 없습니다.",
+          "severity": "major",
+          "hint": "공유/개인정보 추가"
+        },
+        {
+          "criterion_id": "accessibility_mobile",
+          "summary": "label·legend·aria-live·포커스 표시·모바일 대응이 부족합니다.",
+          "severity": "major",
+          "hint": "접근성/반응형 보강"
+        }
+      ],
+      "artifact_chars": 747,
+      "html_chars": 9913
+    },
+    {
+      "version": 3,
+      "round_no": 3,
+      "produced_by": "fix",
+      "requested_defect_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "claimed_fixed_ids": [
+        "edge_cases",
+        "share_privacy",
+        "accessibility_mobile"
+      ],
+      "fix_changes": [
+        "[edge_cases] 이름/슬롯 미입력·중복 이름·1명만 입력·전원 공통 없음 예외 안내 추가",
+        "[share_privacy] 결과 요약 복사 버튼과 로컬 전용·개인정보 비전송 안내 추가",
+        "[accessibility_mobile] label·fieldset/legend·aria-live·포커스 표시·모바일 미디어쿼리 보강"
+      ],
+      "regressions": [],
+      "degraded": false,
+      "rolled_back": false,
+      "effective_passed": true,
+      "cost_krw": 0.0,
+      "duration_sec": 0.000148,
+      "gate_score_internal": 100.0,
+      "evaluator_passed": true,
+      "defects": [],
+      "artifact_chars": 1459,
+      "html_chars": 12837
+    }
+  ],
+  "note": "gate_score_internal은 워크플로 자체 게이트용이며 A/B 비교 점수가 아닙니다."
+}
