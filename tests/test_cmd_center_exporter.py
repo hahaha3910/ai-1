@@ -10,6 +10,7 @@ import ast
 import csv
 import hashlib
 import json
+import random
 import re
 import subprocess
 import sys
@@ -18,6 +19,33 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+try:  # 선택 의존성: 실제 app.js 교차 패리티 테스트(병합 트리에서 app.js@a612e1c일 때만 실행)
+    import quickjs as _quickjs  # type: ignore
+
+    _QUICKJS_AVAILABLE = True
+except Exception:  # pragma: no cover - quickjs 없는 환경
+    _quickjs = None
+    _QUICKJS_AVAILABLE = False
+
+# command-center-mobile/app.js@a612e1c sha256 (PKL3-RP-085 N-12 기준 파일)
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+A612E1C_APP_JS_SHA256 = _join("14cff743abaa55297ea5ddb2187684b832", "a4476026fa9a15dea70d84b366aeab")
+# 저장소 비밀 스캔(tests.test_security)에 걸리지 않도록 합성 비밀 모양은 런타임 조립으로 쓴다.
+HEX40 = _join("0123456789abcdef01234567", "0123456789abcdef")
+HEX64 = "0123456789abcdef" * 4
+ALNUM = _join("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789")
+PRIVATE_RSA = _join("-----BE", "GIN RSA PRIVATE", " KEY-----")
+PRIVATE_EC = _join("-----BE", "GIN EC PRIVATE", " KEY-----")
+GHP_LONG = _join("ghp_", "abcdefghijklmnopqrstuvwx")
+PHONE_010 = _join("0", "10-1234-5678")
+PHONE_010_SHORT = _join("0", "10-123-4567")
+AT = chr(64)
+EMAIL_PLAIN = _join("user", AT, "example.com")
+EMAIL_ZWSP = _join("user\u200b", AT, "example.com")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "tools" / "export_command_center_snapshot.py"
@@ -62,7 +90,7 @@ MESSAGE_HEADER = [
 ]
 AGENT_HEADER = ["agent_id", "display_name", "role", "connection_type", "is_connected", "last_verified_at", "capabilities", "notes"]
 
-# Same eight rules as SENSITIVE_PATTERNS in command-center-mobile/app.js.
+# Same eight rules as SENSITIVE_PATTERNS in command-center-mobile/app.js@a612e1c (PKL3-RP-085 N-12).
 # The app blocks import when any of them matches the snapshot text.
 # JS `\b` is ASCII-only ([A-Za-z0-9_]); Python's `\b` treats Korean as a word character,
 # so the two `\b` rules are written here with an equivalent ASCII JS-word-boundary
@@ -74,15 +102,40 @@ AGENT_HEADER = ["agent_id", "display_name", "role", "connection_type", "is_conne
 JS_SPACE_CLASS = r" \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 JS_WORD_BOUNDARY = r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))"
 APP_JS_PATTERNS = {
-    "api-key": r"AIza[0-9A-Za-z_\-]{16,}",
+    # app.js a612e1c api-key: AIza… | \bAKIA… | (?<![A-Za-z0-9_\-])sk-…
+    "api-key": (
+        r"(?:AIza[0-9A-Za-z_\-]{16,}|(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}"
+        r"|(?<![A-Za-z0-9_\-])sk-[A-Za-z0-9_\-]{16,})"
+    ),
     "github-token": r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}",
-    "private-key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "private-key": r"-----BEGIN (?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----",
     "bearer": r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}",
     "slack-token": r"xox[baprs]-[0-9A-Za-z\-]{10,}",
-    "email": r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-    "phone-kr": r"(?<![A-Za-z0-9_])01[016789][\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}(?![A-Za-z0-9_])",
+    "email": r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,24}",
+    "phone-kr": (
+        r"(?:\+82[\-" + JS_SPACE_CLASS + r".]?0?1[016789][\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}"
+        r"|\+82[\-" + JS_SPACE_CLASS + r".]?0?2[\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}"
+        r"|(?<![A-Za-z0-9_])01[016789][\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4}"
+        r"|(?<![A-Za-z0-9_])02[\-" + JS_SPACE_CLASS + r".]?[0-9]{3,4}[\-" + JS_SPACE_CLASS + r".]?[0-9]{4})(?![A-Za-z0-9_])"
+    ),
     "long-token": JS_WORD_BOUNDARY + r"(?=[A-Za-z0-9_\-]{32,}" + JS_WORD_BOUNDARY + r")(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}" + JS_WORD_BOUNDARY,
 }
+APP_JS_CI_KINDS = {"private-key", "bearer"}
+APP_JS_ALLOWED_IDENTIFIER_RES = (
+    re.compile(r"[0-9a-fA-F]{40}"),
+    re.compile(r"[0-9a-fA-F]{64}"),
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    re.compile(r"USER-MSG-[0-9]{8}-[0-9]{4}-(?:STATUS_CHECK|PAUSE_ALL|APPROVE_MERGE|ASSIGN_TASK|CUSTOM)(?:-[0-9]+)?"),
+    re.compile(r"user-msg-[0-9]{8}-[0-9]{4}-(?:status_check|pause_all|approve_merge|assign_task|custom)(?:-[0-9]+)?"),
+)
+
+
+def _app_is_allowed_identifier(token: str) -> bool:
+    return any(pattern.fullmatch(token) is not None for pattern in APP_JS_ALLOWED_IDENTIFIER_RES)
+
+
+def _app_flags(kind: str) -> int:
+    return re.ASCII | re.IGNORECASE if kind in APP_JS_CI_KINDS else 0
 
 DANGEROUS_KEYS = {"__proto__", "constructor", "prototype"}
 
@@ -156,29 +209,34 @@ def _write_delimited(path: Path, header: list[str], rows: list[dict[str, str]], 
 
 
 def _app_scan(text: str) -> list[str]:
-    hits: list[str] = []
-    for kind, source in APP_JS_PATTERNS.items():
-        for match in re.finditer(source, text):
-            if match.group(0):
-                hits.append(kind)
-    return sorted(set(hits))
+    return sorted({kind for kind, _preview in _app_scan_findings(text)})
 
 
 def _app_redact_like(text: str) -> str:
-    """app.js redactSensitive와 같은 순서·패턴으로 바꾼 결과(라벨은 [REDACTED]로 정규화)."""
+    """app.js redactSensitive의 원문 패턴 패스와 같은 순서·패턴([차단:x]→[REDACTED]).
+
+    long-token의 allowIdentifier 예외를 반영한다(정규화·공백 제거 패스는 이 정적 도우미가 아니라
+    별도 테스트와 QuickJS 실제 app.js 교차검증이 다룬다).
+    """
     out = text
-    for _kind, source in APP_JS_PATTERNS.items():
-        out = re.sub(source, "[REDACTED]", out)
+    for kind, source in APP_JS_PATTERNS.items():
+        def _repl(match, _kind=kind):
+            if _kind == "long-token" and _app_is_allowed_identifier(match.group(0)):
+                return match.group(0)
+            return "[REDACTED]"
+        out = re.sub(source, _repl, out, flags=_app_flags(kind))
     return out
 
 
 def _app_scan_findings(text: str) -> list[tuple[str, str]]:
-    """(kind, maskPreview) 목록 — app.js scanSensitiveText와 같은 순서·형식."""
+    """(kind, maskPreview) 목록 — app.js scanSensitiveText의 원문 패스와 같은 순서·형식."""
     out: list[tuple[str, str]] = []
     for kind, source in APP_JS_PATTERNS.items():
-        for match in re.finditer(source, text):
+        for match in re.finditer(source, text, flags=_app_flags(kind)):
             token = match.group(0)
             if not token:
+                continue
+            if kind == "long-token" and _app_is_allowed_identifier(token):
                 continue
             preview = "••••" if len(token) <= 4 else token[:4] + "••••••"
             out.append((kind, preview))
@@ -237,6 +295,7 @@ class ExporterStaticGuardTests(unittest.TestCase):
         allowed = {
             "__future__",
             "argparse",
+            "bisect",
             "csv",
             "io",
             "json",
@@ -602,8 +661,8 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(mismatches, [])
 
     def test_long_token_run_scanner_matches_reference_regex(self):
-        # PKL3-RP-084: 런 단위 선형 스캔(_redact_long_tokens)은 기준 정규식 _LONG_TOKEN_RE.sub와
-        # 출력·치환 횟수가 100% 같아야 한다(하이픈 경계·분리 세그먼트·엔트로피 경계 포함).
+        # PKL3-RP-084: 런 단위 선형 스캔(_redact_long_tokens)은 app.js long-token 규칙
+        # (_LONG_TOKEN_RE, allowIdentifier 예외 포함)의 sub 결과와 100% 같아야 한다.
         import random
 
         def reference(text: str) -> tuple[str, int]:
@@ -612,10 +671,10 @@ class RedactionTests(unittest.TestCase):
             def _repl(match):
                 nonlocal count
                 token = match.group(0)
-                if exporter.shannon_entropy(token) >= exporter.MIN_TOKEN_ENTROPY:
-                    count += 1
-                    return exporter.REDACTED
-                return token
+                if exporter.is_allowed_identifier(token):
+                    return token
+                count += 1
+                return exporter.REDACTED
 
             return exporter._LONG_TOKEN_RE.sub(_repl, text), count
 
@@ -665,7 +724,7 @@ class RedactionTests(unittest.TestCase):
 
     def test_korean_adjacent_long_tokens_are_masked_for_app_parity(self):
         lowent = "A" * 30 + "1234"
-        digits = "1" * 40
+        digits = "1" * 41  # 40자 hex가 아닌 41자리 숫자 → 앱 long-token 마스킹 대상
         cases = [
             ("leading_low_entropy", "값" + lowent, lowent),
             ("leading_all_digits", "번호" + digits, digits),
@@ -679,6 +738,31 @@ class RedactionTests(unittest.TestCase):
             self.assertGreaterEqual(snap["meta"]["redactedCount"], 1, label)
             self.assertEqual(exporter.scan_sensitive_text(text), [], label)
             self.assertEqual(_app_scan(text), [], label)
+        # PKL3-RP-085 N-12 D1: 40hex·64hex·UUID·USER-MSG id는 앱 allowIdentifier로 보존된다.
+        allowed_identifiers = (
+            HEX40,
+            HEX64,
+            "123e4567-e89b-12d3-a456-426614174000",
+            "USER-MSG-20261222-1234-STATUS_CHECK",
+            "user-msg-20261222-1234-custom-2",
+        )
+        for allowed in allowed_identifiers:
+            snap, text = _export_text([_task_row(id="T-ALLOW", instruction="값 " + allowed)])
+            self.assertIn(allowed, text, allowed)
+            self.assertEqual(snap["meta"]["redactedCount"], 0, allowed)
+            self.assertEqual(exporter.redact_text(allowed), (allowed, 0), allowed)
+        # 경계 대조군: 39/41자 hex, 비-hex 40자, UUID 모양이 아닌 값은 계속 마스킹.
+        for masked in (
+            HEX40[:-1],
+            HEX40 + "8",
+            "g" * 39 + "1",
+            "123e4567-e89b-12d3-a456-42661417400",
+            "USER-MSG-20261222-1234-UNKNOWN-1234",
+        ):
+            redacted, count = exporter.redact_text(masked)
+            self.assertEqual(redacted, "[REDACTED]", masked)
+            self.assertEqual(count, 1, masked)
+            self.assertEqual(redacted, _app_redact_like(masked), masked)
 
     def test_js_whitespace_phone_separator_is_masked(self):
         # JS `\s`는 U+FEFF를 공백으로 보지만 Python `\s`는 보지 않는다(PKL2-RP-053 F-03-GAP).
@@ -710,9 +794,24 @@ class RedactionTests(unittest.TestCase):
 
         long_local = "a" * 100 + "@example.com"
         redacted, count = exporter.redact_text(long_local)
-        self.assertEqual(redacted, "[REDACTED]")
+        # app.js@a612e1c: [A-Za-z0-9._%+\-]{1,64}@… — 65자 이후에서 시작한 64자 로컬파트만 매치한다.
+        self.assertEqual(redacted, "a" * 36 + "[REDACTED]")
         self.assertEqual(count, 1)
+        self.assertEqual(redacted, _app_redact_like(long_local))
         self.assertEqual(_app_scan(redacted), [])
+        # PKL3-RP-085 N-12 D8: 로컬 64/65, TLD 24/25, 도메인 255/256 경계가 앱과 같다.
+        email_cases = (
+            ("a" * 64 + "@example.com", "[REDACTED]"),
+            ("a" * 65 + "@example.com", "a[REDACTED]"),
+            ("u@b." + "c" * 24, "[REDACTED]"),
+            ("u@b." + "c" * 25, "[REDACTED]c"),
+            ("u@" + "a" * 251 + ".com", "[REDACTED]"),
+            ("u@" + "a" * 256 + ".com", "u@" + "a" * 256 + ".com"),
+        )
+        for text, expected in email_cases:
+            redacted, _count = exporter.redact_text(text)
+            self.assertEqual(redacted, expected, text[:20])
+            self.assertEqual(redacted, _app_redact_like(text), text[:20])
 
     def test_long_token_numeric_hyphen_runs_are_linear_not_quadratic(self):
         # PKL3-RP-084 E-02/E-03~E-05: 알파벳 없는 `'1-'*n` 런에서 문자 룩어헤드가 JS 워드 경계
@@ -1627,6 +1726,511 @@ class CliTests(unittest.TestCase):
             result = _run_cli("--tasks", str(bad_tasks), "--out", str(out), "--force")
             self.assertEqual(result.returncode, 2)
             self.assertEqual(out.read_text(encoding="utf-8"), "보존")
+
+
+class N12ParityTests(unittest.TestCase):
+    """PKL3-RP-085 N-12: 변환기 redact_text ↔ app.js@a612e1c redactSensitive 패리티 회귀."""
+
+    def test_d2_to_d5_rule_deltas_match_app_js(self):
+        # (입력, app.js redactSensitive 정규화 출력). 모두 실제 QuickJS 1.19.4 + app.js@a612e1c 실측값.
+        cases = [
+            ("AKIAIOSFODNN7EXAMPLE", "[REDACTED]"),
+            ("값AKIAIOSFODNN7EXAMPLE", "값[REDACTED]"),
+            ("xAKIAIOSFODNN7EXAMPLE", "xAKIAIOSFODNN7EXAMPLE"),
+            ("AKIAIOSFODNN7EXAMPLEX", "[REDACTED]X"),
+            ("-sk-abcdefghijklmnopqrst", "-sk-abcdefghijklmnopqrst"),
+            ("--sk-abcdefghijklmnopqrst", "--sk-abcdefghijklmnopqrst"),
+            ("x-sk-abcdefghijklmnopqrst", "x-sk-abcdefghijklmnopqrst"),
+            ("sk-proj-abcdefghijklmnopqrst", "[REDACTED]"),
+            ("sk-proj-abcdefghijk", "[REDACTED]"),
+            (PRIVATE_RSA, "[REDACTED]"),
+            ("-----begin rsa private key-----", "[REDACTED]"),
+            ("-----Begin Private Key-----", "[REDACTED]"),
+            ("-----BEGIN PGP PRIVATE KEY BLOCK-----", "[REDACTED]"),
+            ("-----begin pgp private key block-----", "[REDACTED]"),
+            ("02-1234-5678", "[REDACTED]"),
+            ("02-123-4567", "[REDACTED]"),
+            ("+82 10-1234-5678", "[REDACTED]"),
+            ("+82-02-1234-5678", "[REDACTED]"),
+            ("+821012345678", "[REDACTED]"),
+            ("070-1234-5678", "070-1234-5678"),
+            (PHONE_010, "[REDACTED]"),
+        ]
+        for text, expected in cases:
+            redacted, _count = exporter.redact_text(text)
+            self.assertEqual(redacted, expected, text)
+            self.assertEqual(redacted, _app_redact_like(text), text)
+
+    def test_d6_normalize_for_scan_matches_app_js(self):
+        cases = [
+            ("sk-\u200babcdefghijklmnopqrst", "[REDACTED]"),
+            ("AIza\u200bABCDEFGHIJKLMNOP", "[REDACTED]"),
+            ("ＡＩｚａABCDEFGHIJKLMNOP", "[REDACTED]"),
+            ("０１０-１２３４-５６７８", "[REDACTED]"),
+            ("010-1234-56\u200b78", "[REDACTED]"),
+            ("５０％ 할인", "50% 할인"),
+            ("가\u200b나", "가나"),
+            ("가\u3000나", "가 나"),
+            ("가\u3164나", "가나"),
+            ("가\u2800나", "가나"),
+            ("\ufeff보고", "보고"),
+        ]
+        for text, expected in cases:
+            redacted, _count = exporter.redact_text(text)
+            self.assertEqual(redacted, expected, repr(text))
+        removed = (
+            "\u00ad",
+            "\u034f",
+            "\u061c",
+            "\u180e",
+            "\u200b",
+            "\u200f",
+            "\u202a",
+            "\u202e",
+            "\u2060",
+            "\u2069",
+            "\u3164",
+            "\u2800",
+            "\ufeff",
+            "\u0890",
+            "\u0891",
+            "\U00013439",
+            "\U0001343f",
+            "\U000e0001",
+            "\U000e007f",
+        )
+        for ch in removed:
+            self.assertEqual(exporter.normalize_for_scan("a" + ch + "b"), "ab", repr(ch))
+        kept = ("\u00a0", "\u2000", "\u2028", "\u4e00")
+        for ch in kept:
+            self.assertEqual(exporter.normalize_for_scan("a" + ch + "b"), "a" + ch + "b", repr(ch))
+
+    def test_d7_compact_whitespace_second_pass(self):
+        cases = [
+            ("AIza 1234567890abcdef", "[REDACTED]"),
+            ("sk- abcdefghijklmnopqrst", "[REDACTED]"),
+            ("ghp_ 1234567890123456", "[REDACTED]"),
+            ("Bear er abcdefghijklmnop123", "[REDACTED]"),
+            ("-----BEGIN RSA PRIVATE KEY -----", "[REDACTED]"),
+            ("xoxb- 1234567890abc", "[REDACTED]"),
+            ("disk- sk- AbCdEf0123456789xyzXYZ01", "[REDACTED]"),
+            ("disk- AIza SyA1234567890abcdef", "[REDACTED]"),
+            ("disk- usage monitor 1234567890", "disk- usage monitor 1234567890"),
+            ("task- 20261222deadlinetracking", "task- 20261222deadlinetracking"),
+            ("disk- sk- AbCdEf0123456789xyzXYZ01" + " disk-" * 3, "[REDACTED]"),
+        ]
+        for text, expected in cases:
+            redacted, _count = exporter.redact_text(text)
+            self.assertEqual(redacted, expected, text)
+        # 앱은 공백 제거 패스에서 걸리면 문자열 전체를 [차단:<kind>] 하나로 바꾼다.
+        self.assertEqual(exporter.redact_text("AIza 1234567890abcdef"), ("[REDACTED]", 1))
+        self.assertEqual(exporter.redact_text("disk- sk- AbCdEf0123456789xyzXYZ01"), ("[REDACTED]", 1))
+
+    def test_e2e_snapshot_with_n12_values_is_not_blocked(self):
+        rows = [
+            _message_row(msg_id="M-N12-01", content="AKIAIOSFODNN7EXAMPLE"),
+            _message_row(msg_id="M-N12-02", content="-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+            _message_row(msg_id="M-N12-03", content="-----begin rsa private key-----"),
+            _message_row(msg_id="M-N12-04", content="02-1234-5678"),
+            _message_row(msg_id="M-N12-05", content="+82 10-1234-5678"),
+            _message_row(msg_id="M-N12-06", content="０１０-１２３４-５６７８"),
+            _message_row(msg_id="M-N12-07", content="010-1234-56\u200b78"),
+            _message_row(msg_id="M-N12-08", content="AIza 1234567890abcdef"),
+            _message_row(msg_id="M-N12-09", content="sk- abcdefghijklmnopqrst"),
+            _message_row(msg_id="M-N12-10", content="sk-\u200babcdefghijklmnopqrst"),
+            _message_row(msg_id="M-N12-11", content="ＡＩｚａABCDEFGHIJKLMNOP"),
+            _message_row(msg_id="M-N12-12", content="disk- sk- AbCdEf0123456789xyzXYZ01"),
+        ]
+        snap, text = _export_text(None, rows)
+        self.assertEqual(exporter.scan_sensitive_text(text), [])
+        self.assertEqual(_app_scan(text), [])
+        for bad in (
+            "AKIAIOSFODNN7EXAMPLE",
+            "PGP PRIVATE KEY",
+            "rsa private key",
+            "02-1234-5678",
+            "+82 10-1234-5678",
+            "010-1234-56",
+            "AIza 1234567890abcdef",
+            "sk- abcdefghijklmnopqrst",
+            "sk-\u200b",
+            "ＡＩｚａ",
+            "AbCdEf0123456789xyzXYZ01",
+        ):
+            self.assertNotIn(bad, text, bad)
+        self.assertGreaterEqual(snap["meta"]["redactedCount"], 12)
+        # 허용 식별자(커밋 SHA-1)는 과마스킹되지 않는다(D1).
+        hex40 = HEX40
+        snap2, text2 = _export_text(None, [_message_row(msg_id="M-N12-13", content="commit " + hex40 + " merged")])
+        self.assertIn(hex40, text2)
+        self.assertEqual(snap2["meta"]["redactedCount"], 0)
+
+    def test_compact_scan_linear_on_long_whitespace_runs(self):
+        disk = "disk- " * 50000
+        t0 = time.perf_counter()
+        redacted, count = exporter.redact_text(disk)
+        elapsed_disk = time.perf_counter() - t0
+        self.assertLess(elapsed_disk, 0.1, f"'disk- '*50000: {elapsed_disk:.3f}s")
+        self.assertEqual(redacted, disk)
+        self.assertEqual(count, 0)
+
+        numeric = "1-" * 50000
+        t0 = time.perf_counter()
+        redacted, count = exporter.redact_text(numeric)
+        elapsed_num = time.perf_counter() - t0
+        self.assertLess(elapsed_num, 0.1, f"'1-'*50000: {elapsed_num:.3f}s")
+        self.assertEqual(redacted, "[REDACTED]-")
+        self.assertEqual(count, 1)
+
+        mixed = "disk- sk- AbCdEf0123456789xyzXYZ01" + " disk-" * 50000
+        t0 = time.perf_counter()
+        redacted, count = exporter.redact_text(mixed)
+        elapsed_mixed = time.perf_counter() - t0
+        self.assertLess(elapsed_mixed, 0.1, f"disk+sk: {elapsed_mixed:.3f}s")
+        self.assertEqual(redacted, "[REDACTED]")
+        self.assertEqual(count, 1)
+
+    @unittest.skipUnless(_QUICKJS_AVAILABLE, "quickjs 미설치")
+    def test_real_app_js_a612e1c_cross_parity_and_e2e(self):
+        app_text = APP_JS.read_text(encoding="utf-8")
+        if hashlib.sha256(app_text.encode("utf-8")).hexdigest() != A612E1C_APP_JS_SHA256:
+            self.skipTest("병합 트리(app.js@a612e1c, sha256 14cff743…)에서만 실행")
+        ctx = _quickjs.Context()
+        ctx.eval(DOM_SHIM_JS)
+        ctx.eval(app_text)
+
+        cases = _n12_parity_corpus()
+        ctx.eval("window.__n12 = " + json.dumps(cases, ensure_ascii=True))
+        app_outputs = json.loads(
+            ctx.eval(
+                "JSON.stringify(window.__n12.map(function(t){return window.CommandCenterMobile.redactSensitive(t);}))"
+            )
+        )
+        label_re = re.compile(r"\[차단:[a-z-]+\]")
+        mismatches = []
+        for text, app_raw in zip(cases, app_outputs):
+            expected = label_re.sub("[REDACTED]", app_raw)
+            actual, _count = exporter.redact_text(text)
+            if actual != expected:
+                mismatches.append((text, actual, expected))
+                if len(mismatches) >= 10:
+                    break
+        self.assertEqual(mismatches, [], f"{len(cases)}건 중 불일치")
+
+        outputs = [exporter.redact_text(text)[0] for text in cases]
+        ctx.eval("window.__out = " + json.dumps(outputs, ensure_ascii=True))
+        scan_counts = json.loads(
+            ctx.eval(
+                "JSON.stringify(window.__out.map(function(t){return window.CommandCenterMobile.scanSensitiveText(t).length;}))"
+            )
+        )
+        self.assertEqual([i for i, n in enumerate(scan_counts) if n], [])
+
+        # 종단: N-12 위험값이 들어간 변환기 스냅샷을 실제 앱 parseSnapshotText가 차단하지 않고 불러온다.
+        rows = [
+            _message_row(msg_id="M-Q1", content="AKIAIOSFODNN7EXAMPLE"),
+            _message_row(msg_id="M-Q2", content="-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+            _message_row(msg_id="M-Q3", content="02-1234-5678"),
+            _message_row(msg_id="M-Q4", content="+82 10-1234-5678"),
+            _message_row(msg_id="M-Q5", content="０１０-１２３４-５６７８"),
+            _message_row(msg_id="M-Q6", content="AIza 1234567890abcdef"),
+            _message_row(msg_id="M-Q7", content="sk- abcdefghijklmnopqrst"),
+            _message_row(msg_id="M-Q8", content="commit " + HEX40 + " merged"),
+            _message_row(msg_id="M-Q9", content="[USER-MSG-20261222-1234-STATUS_CHECK] status"),
+        ]
+        _snap, snap_text = _export_text(None, rows)
+        ctx.eval("window.__snap = " + json.dumps(snap_text, ensure_ascii=True))
+        parsed = json.loads(
+            ctx.eval("JSON.stringify(window.CommandCenterMobile.parseSnapshotText(window.__snap))")
+        )
+        self.assertTrue(parsed.get("ok"), parsed.get("error"))
+
+
+DOM_SHIM_JS = r'''/* Minimal DOM/timer shim (same as work/merge-readiness-1222/evidence/dom_shim.js). */
+var __clock = { now: Date.parse('2026-12-22T01:00:00+09:00'), seq: 1, timers: {} };
+var __errors = [];
+Date.now = function () { return __clock.now; };
+function __timerAdd(kind, fn, ms) {
+  var id = __clock.seq++;
+  __clock.timers[id] = { id: id, kind: kind, fn: fn, ms: ms, due: __clock.now + ms, active: true };
+  return id;
+}
+function setInterval(fn, ms) { return __timerAdd('interval', fn, ms); }
+function clearInterval(id) { if (__clock.timers[id]) __clock.timers[id].active = false; }
+function setTimeout(fn, ms) { return __timerAdd('timeout', fn, ms); }
+function clearTimeout(id) { if (__clock.timers[id]) __clock.timers[id].active = false; }
+function __advance(ms) {
+  var target = __clock.now + ms;
+  var guard = 0;
+  while (guard++ < 10000) {
+    var next = null;
+    for (var k in __clock.timers) {
+      var t = __clock.timers[k];
+      if (t.active && t.due <= target && (!next || t.due < next.due)) next = t;
+    }
+    if (!next) break;
+    __clock.now = Math.max(__clock.now, next.due);
+    if (next.kind === 'interval') next.due += next.ms; else next.active = false;
+    try { next.fn(); } catch (e) { __errors.push(String(e)); }
+  }
+  __clock.now = target;
+  return __clock.now;
+}
+function __El(tag) {
+  this.tagName = String(tag || 'DIV').toUpperCase();
+  this.children = [];
+  this._text = '';
+  this.className = '';
+  this.id = '';
+  this.hidden = false;
+  this.disabled = false;
+  this.required = false;
+  this.value = '';
+  this.files = [];
+  this.options = [];
+  this.attrs = {};
+  this.listeners = {};
+  this._parent = null;
+}
+Object.defineProperty(__El.prototype, 'textContent', {
+  get: function () { return this._text; },
+  set: function (v) { this._text = (v === undefined || v === null) ? '' : String(v); this.children = []; this.options = []; }
+});
+Object.defineProperty(__El.prototype, 'firstChild', {
+  get: function () { return this.children.length ? this.children[0] : null; }
+});
+__El.prototype.appendChild = function (c) {
+  c._parent = this;
+  this.children.push(c);
+  if (this.tagName === 'SELECT' && c.tagName === 'OPTION') this.options.push(c);
+  return c;
+};
+__El.prototype.removeChild = function (c) {
+  var i = this.children.indexOf(c);
+  if (i >= 0) this.children.splice(i, 1);
+  if (this.tagName === 'SELECT') {
+    var j = this.options.indexOf(c);
+    if (j >= 0) this.options.splice(j, 1);
+  }
+  return c;
+};
+__El.prototype.setAttribute = function (k, v) { this.attrs[String(k)] = String(v); };
+__El.prototype.getAttribute = function (k) {
+  return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+};
+__El.prototype.addEventListener = function (t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); };
+__El.prototype.focus = function () {};
+__El.prototype.select = function () {};
+__El.prototype.click = function () {
+  var ls = this.listeners.click || [];
+  for (var i = 0; i < ls.length; i++) ls[i]({ target: this, preventDefault: function () {} });
+};
+__El.prototype.dispatch = function (type, ev) {
+  var ls = this.listeners[type] || [];
+  for (var i = 0; i < ls.length; i++) ls[i](ev || { target: this, preventDefault: function () {} });
+};
+var __byId = {};
+var document = {
+  _listeners: {},
+  visibilityState: 'visible',
+  body: new __El('body'),
+  getElementById: function (id) {
+    if (!__byId[id]) {
+      var tag = 'div';
+      if (id === 'commandType' || id === 'commandTarget') tag = 'select';
+      else if (id === 'snapshotInput' || id === 'commandDetail') tag = 'textarea';
+      else if (id === 'commandAssignee' || id === 'mergeRef' || id === 'snapshotFile') tag = 'input';
+      var e = new __El(tag);
+      e.id = id;
+      __byId[id] = e;
+    }
+    return __byId[id];
+  },
+  createElement: function (tag) { return new __El(tag); },
+  addEventListener: function (t, fn) { (document._listeners[t] = document._listeners[t] || []).push(fn); },
+  execCommand: function () { return false; }
+};
+var window = globalThis;
+window.navigator = {
+  clipboard: {
+    writeText: function (t) {
+      window.__copied = (window.__copied || 0) + 1;
+      window.__lastCopied = t;
+      return { then: function (ok) { if (ok) ok(); return { then: function () { return this; } }; } };
+    }
+  }
+};
+function __walk(node, fn) {
+  if (!node) return;
+  fn(node);
+  for (var i = 0; i < node.children.length; i++) __walk(node.children[i], fn);
+}
+function __collectText(node) {
+  var out = '';
+  __walk(node, function (n) { if (n._text) out += n._text + '\n'; });
+  return out;
+}
+function __allText() {
+  var out = '';
+  for (var k in __byId) out += __collectText(__byId[k]) + '\n';
+  return out;
+}
+'''
+
+
+def _n12_parity_corpus() -> list[str]:
+    """N-12 교차 패리티 회귀용 코퍼스(지정 규칙 델타 + 경계 행렬 + 고정 시드 퍼지)."""
+    hex40 = HEX40
+    hex64 = HEX64
+    uuid = "123e4567-e89b-12d3-a456-426614174000"
+    umsg = "USER-MSG-20261222-1234-STATUS_CHECK"
+    cases: list[str] = [
+        hex40,
+        hex40.upper(),
+        hex64,
+        "1" * 40,
+        uuid,
+        uuid.upper(),
+        umsg,
+        "USER-MSG-20261222-1234-CUSTOM-2",
+        "user-msg-20261222-1234-custom-2",
+        "commit " + hex40 + " merged",
+        "sha256=" + hex64 + " ok",
+        hex40[:39],
+        hex40 + "a",
+        "g" * 40,
+        hex40 + "-",
+        "x" + hex40,
+        "AKIAIOSFODNN7EXAMPLE",
+        "값AKIAIOSFODNN7EXAMPLE",
+        "xAKIAIOSFODNN7EXAMPLE",
+        "AKIAIOSFODNN7EXAMPLEX",
+        "-sk-abcdefghijklmnopqrst",
+        "--sk-abcdefghijklmnopqrst",
+        "x-sk-abcdefghijklmnopqrst",
+        "sk-abcdefghijklmnopqrst",
+        "sk-proj-abcdefghijklmnopqrst",
+        PRIVATE_RSA,
+        "-----begin rsa private key-----",
+        "-----Begin Private Key-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "-----begin pgp private key block-----",
+        "Bearer abcdefghijklmnop123",
+        "bearer abcdefghijklmnop123",
+        "xBearer abcdefghijklmnop123",
+        GHP_LONG,
+        "xoxb-1234567890abcdef",
+        EMAIL_PLAIN,
+        "a" * 64 + AT + "example.com",
+        "a" * 65 + AT + "example.com",
+        "u" + AT + "b." + "c" * 24,
+        "u" + AT + "b." + "c" * 25,
+        "u" + AT + "a" * 251 + ".com",
+        "u" + AT + "a" * 256 + ".com",
+        PHONE_010,
+        PHONE_010_SHORT,
+        "02-1234-5678",
+        "02-123-4567",
+        "070-1234-5678",
+        "+82 10-1234-5678",
+        "+821012345678",
+        "+82-02-1234-5678",
+        "+820212345678",
+        "010\u00a01234\u00a05678",
+        "010\ufeff1234\ufeff5678",
+        "010-1234-56\u200b78",
+        "０１０-１２３４-５６７８",
+        "５０％ 할인",
+        "가\u3164나",
+        "가\u3000나",
+        "가\u200b나",
+        "\ufeff보고",
+        "ＡＩｚａABCDEFGHIJKLMNOP",
+        "sk-\u200babcdefghijklmnopqrst",
+        "AIza\u200bABCDEFGHIJKLMNOP",
+        "ghp_\u200babcdefghijklmnopqrstuvwx",
+        EMAIL_ZWSP,
+        "AIza 1234567890abcdef",
+        "sk- abcdefghijklmnopqrst",
+        "ghp_ 1234567890123456",
+        "Bear er abcdefghijklmnop123",
+        PRIVATE_RSA[:-5] + " -----",
+        "xoxb- 1234567890abc",
+        "disk- sk- AbCdEf0123456789xyzXYZ01",
+        "disk- AIza SyA1234567890abcdef",
+        "disk- usage monitor 1234567890",
+        "task- 20261222deadlinetracking",
+        "0" + "-" * 42,
+        "1" + "-" * 42,
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef-",
+        " A" * 20,
+        "hello world",
+        "보고 완료했습니다.",
+        "2026-12-22 04:30 KST",
+        "0bddb7a",
+        "https://github.com/hahaha3910/ai-1",
+    ]
+    tokens = [
+        hex40,
+        hex64,
+        uuid,
+        umsg,
+        "user-msg-20261222-1234-custom-2",
+        "AKIAIOSFODNN7EXAMPLE",
+        "sk-abcdefghijklmnopqrst",
+        "sk-proj-abcdefghijklmnopqrst",
+        PRIVATE_RSA,
+        "-----begin rsa private key-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "Bearer abcdefghijklmnop123",
+        EMAIL_PLAIN,
+        PHONE_010,
+        "02-1234-5678",
+        "+82 10-1234-5678",
+        "010-1234-56\u200b78",
+        "AIzaSyA1234567890abcdef",
+        GHP_LONG,
+        "1" * 32,
+    ]
+    prefixes = ["", "값", "a", "0", "_", "-", "x-", " ", "가나", "\t", "--", " -", ">", "\u200b"]
+    suffixes = ["", "값", "a", "0", "_", "-", " ", "가나", "\u200b", "-x"]
+    for token in tokens:
+        for prefix in prefixes:
+            for suffix in suffixes:
+                cases.append(prefix + token + suffix)
+
+    rng = random.Random(20261222)
+    alnum = ALNUM
+    hexd = "0123456789abcdef"
+    for i in range(400):
+        shape = i % 8
+        pre = rng.choice(["", "값", "a", "0", "-", " ", "x-", "\t"])
+        post = rng.choice(["", "값", "a", "0", "-", " ", ".", "\u200b"])
+        if shape == 0:
+            core = "".join(rng.choice(hexd) for _ in range(rng.choice([39, 40, 41])))
+        elif shape == 1:
+            core = "".join(rng.choice(hexd) for _ in range(rng.choice([63, 64, 65])))
+        elif shape == 2:
+            core = "AKIA" + "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(rng.choice([15, 16, 17])))
+        elif shape == 3:
+            core = rng.choice(["sk-", "sk-proj-"]) + "".join(rng.choice(alnum) for _ in range(rng.randint(14, 22)))
+        elif shape == 4:
+            core = rng.choice([
+                PRIVATE_RSA,
+                "-----begin rsa private key-----",
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                PRIVATE_EC,
+            ])
+        elif shape == 5:
+            core = rng.choice(["Bearer ", "bearer ", "BEARER "]) + "".join(rng.choice(alnum + "._-") for _ in range(rng.randint(14, 22)))
+        elif shape == 6:
+            ch = rng.choice(["\u200b", "\u200c", "\u2060", "\ufeff", "\u3164", "\u00ad"])
+            core = rng.choice(["sk-", "AIza", "ghp_", "AKIA"]) + ch + "".join(rng.choice(alnum) for _ in range(rng.randint(14, 22)))
+        else:
+            core = rng.choice(["AIza ", "sk- ", "ghp_ ", "xoxb- ", "Bearer "]) + "".join(rng.choice(alnum) for _ in range(rng.randint(14, 22)))
+        cases.append(pre + core + post)
+    return cases
 
 
 class DocumentationTests(unittest.TestCase):

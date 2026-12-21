@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -70,17 +71,84 @@ _JS_WORD_BOUNDARY = r"(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![
 _JS_SPACE_CLASS = r" \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _PHONE_SEP = r"[\-" + _JS_SPACE_CLASS + r".]"
 
-# 이메일 로컬파트 상한(RFC 5321: 64자). `@`가 없는 텍스트는 이메일 규칙을 건너뛴다.
-EMAIL_LOCAL_PART_MAX = 64
-_EMAIL_LOCAL_CHARS = r"A-Za-z0-9._%+\-"
-# 선행 경계 고정 + possessive 로컬파트로 O(n²) 백트래킹을 막는다. 64자를 넘는 로컬파트도
-# 별도 분기로 끝까지 마스킹하므로 앱(app.js)이 차단할 패턴이 남지 않는다.
-_EMAIL_PATTERN_SRC = (
-    r"(?<![A-Za-z0-9._%+\-])"
-    + r"(?:[" + _EMAIL_LOCAL_CHARS + r"]{1," + str(EMAIL_LOCAL_PART_MAX) + r"}+"
-    + r"|[" + _EMAIL_LOCAL_CHARS + r"]{" + str(EMAIL_LOCAL_PART_MAX + 1) + r",}+)"
-    + r"@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
+# ---------------------------------------------------------------------------
+# app.js@a612e1c `normalizeForScan` 동치 정규화 (PKL3-RP-085 N-12 D6)
+# ---------------------------------------------------------------------------
+# app.js:
+#   INVISIBLE_CHAR_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E
+#     \u2060-\u2069\u3164\u2800\uFEFF\u0890-\u0891\u{13439}-\u{1343F}\p{Cf}]/gu
+# QuickJS 1.19.4 `\p{Cf}` 161자 + 명시 9자(0890-0891, 13439-1343F) + Cf가 아닌 명시
+# 3자(034F, 3164, 2800) = 아래 174자. QuickJS 1.19.4로 0..10FFFF 전수 대조해 차이 0.
+_INVISIBLE_CHAR_RE = re.compile(
+    "["
+    "\\u00AD\\u034F\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u180E"
+    "\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\u2800\\u3164\\uFEFF\\uFFF9-\\uFFFB"
+    "\\U000110BD\\U000110CD\\U00013430-\\U0001343F\\U0001BCA0-\\U0001BCA3"
+    "\\U0001D173-\\U0001D17A\\U000E0001\\U000E0020-\\U000E007F"
+    "]"
 )
+# 전각 FF01..FF5E → ASCII (JS: ch.charCodeAt(0) - 0xFEE0)
+_FULLWIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+# JS RegExp `\s` 집합(공백 제거 compact 패스가 지우는 문자)
+_JS_WS_CHARS = frozenset(
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_JS_WS_RE = re.compile("[" + _JS_SPACE_CLASS + "]")
+_JS_WS_CHAR_RE = re.compile("[" + _JS_SPACE_CLASS + "]")
+_WS_PRECEDED_S_RE = re.compile(r"(?<=[" + _JS_SPACE_CLASS + r"])s")
+# 공백 제거 compact 문자열에서 앞 문자가 compact 단어문자가 아닌 sk- 시작(원본 경계도 통과).
+_COMPACT_SK_OK_RE = re.compile(r"(?<![A-Za-z0-9_\-])sk-")
+
+
+def normalize_for_scan(text: str) -> str:
+    """app.js `normalizeForScan`와 같은 선행 정규화(제로폭·Cf 제거, 전각→ASCII, U+3000→공백)."""
+    s = _INVISIBLE_CHAR_RE.sub("", text)
+    s = s.translate(_FULLWIDTH_FOLD)
+    return s.replace("\u3000", " ")
+
+
+# app.js ALLOWED_IDENTIFIER_PATTERNS — long-token 예외 허용 식별자(PKL3-RP-085 N-12 D1).
+_ALLOWED_IDENTIFIER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[0-9a-fA-F]{40}"),
+    re.compile(r"[0-9a-fA-F]{64}"),
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    re.compile(r"USER-MSG-[0-9]{8}-[0-9]{4}-(?:STATUS_CHECK|PAUSE_ALL|APPROVE_MERGE|ASSIGN_TASK|CUSTOM)(?:-[0-9]+)?"),
+    re.compile(r"user-msg-[0-9]{8}-[0-9]{4}-(?:status_check|pause_all|approve_merge|assign_task|custom)(?:-[0-9]+)?"),
+)
+
+
+def is_allowed_identifier(token: str) -> bool:
+    """공개 식별자(SHA-1/256 hex, UUID, 자체 USER-MSG id)는 long-token 마스킹에서 제외한다."""
+    return any(pattern.fullmatch(token) is not None for pattern in _ALLOWED_IDENTIFIER_RES)
+
+
+# 이메일 모양 — app.js와 같은 상한/모양(PKL3-RP-085 N-12 D8):
+# 로컬 {1,64}, 도메인 {1,255}, TLD {2,24}, 선행 lookbehind 없음. `@`가 없으면 규칙을 건너뛴다.
+_EMAIL_PATTERN_SRC = r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,24}"
+
+# 휴대폰 — app.js phone-kr과 같은 대안 순서/모양(D5): +82 모바일, +82 서울, 01x, 02.
+# JS `\b`/`\s`는 ASCII 단어문자·JS 공백 집합으로 옮긴다.
+_PHONE_KR_SRC = (
+    r"(?:\+82" + _PHONE_SEP + r"?0?1[016789]" + _PHONE_SEP + r"?[0-9]{3,4}" + _PHONE_SEP + r"?[0-9]{4}"
+    + r"|\+82" + _PHONE_SEP + r"?0?2" + _PHONE_SEP + r"?[0-9]{3,4}" + _PHONE_SEP + r"?[0-9]{4}"
+    + r"|" + _ASCII_WORD_START + r"01[016789]" + _PHONE_SEP + r"?[0-9]{3,4}" + _PHONE_SEP + r"?[0-9]{4}"
+    + r"|" + _ASCII_WORD_START + r"02" + _PHONE_SEP + r"?[0-9]{3,4}" + _PHONE_SEP + r"?[0-9]{4})"
+    + _ASCII_WORD_END
+)
+
+# 나머지 app.js@a612e1c 패턴(순서·연산자 그대로). JS `/i`(u 없음)는 ASCII 대소문자만 접으므로
+# Python `re.ASCII | re.IGNORECASE`로 옮긴다.
+_PRIVATE_KEY_SRC = r"-----BEGIN (?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----"
+_BEARER_SRC = r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}"
+_API_KEY_SK_SRC = r"(?<![A-Za-z0-9_\-])sk-[A-Za-z0-9_\-]{16,}"
+_GOOGLE_API_KEY_SRC = r"AIza[0-9A-Za-z_\-]{16,}"
+_AKIA_SRC = r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}"
+_GITHUB_TOKEN_SRC = r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}"
+_SLACK_TOKEN_SRC = r"xox[baprs]-[0-9A-Za-z\-]{10,}"
+# app.js api-key = AIza… | \bAKIA… | (?<![A-Za-z0-9_\-])sk-… (D2·D3)
+_API_KEY_SRC = r"(?:" + _GOOGLE_API_KEY_SRC + r"|" + _AKIA_SRC + r"|" + _API_KEY_SK_SRC + r")"
+_ASCII_CI = re.ASCII | re.IGNORECASE
 
 # 앱(app.js)이 그대로 쓰는 길이 상한과 맞춘다.
 _LEN = {
@@ -109,83 +177,52 @@ class ExportError(ValueError):
 # 민감정보 패턴 (필드 단위 레닥션)
 # ---------------------------------------------------------------------------
 
+# 규칙 계약·문서·정적 가드 테스트용 목록(실행 경로는 아래 _APP_PARITY_RULES 하나만 쓴다).
+# 패턴 자체는 모두 app.js@a612e1c 규칙과 같다.
 _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("bearer", re.compile(r"(?i)" + _ASCII_WORD_START + r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}")),
-    ("api-key-sk", re.compile(_ASCII_WORD_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
-    ("google-api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
-    (
-        "github-token",
-        re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"),
-    ),
-    ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
+    ("private-key", re.compile(_PRIVATE_KEY_SRC, _ASCII_CI)),
+    ("bearer", re.compile(_BEARER_SRC, _ASCII_CI)),
+    ("api-key-sk", re.compile(_API_KEY_SK_SRC)),
+    ("google-api-key", re.compile(_GOOGLE_API_KEY_SRC)),
+    ("github-token", re.compile(_GITHUB_TOKEN_SRC)),
+    ("slack-token", re.compile(_SLACK_TOKEN_SRC)),
     ("email", re.compile(_EMAIL_PATTERN_SRC)),
-    (
-        "phone-kr",
-        re.compile(
-            _ASCII_WORD_START
-            + r"01[016789]"
-            + _PHONE_SEP + r"?[0-9]{3,4}"
-            + _PHONE_SEP + r"?[0-9]{4}"
-            + _ASCII_WORD_END
-        ),
-    ),
+    ("phone-kr", re.compile(_PHONE_KR_SRC)),
 )
 
-# 32자 이상 토큰. 앱의 long-token 규칙과 같은 문자 집합을 쓰되, 여기서는 엔트로피를 본다.
-# 경계는 앱의 JS `\b`(long-token)와 같게 잡는다: 하이픈으로 끝나는 런은 하이픈 전
-# 단어문자에서 끝나야 하고(`0`+`-`*42 같은 런은 매치 자체가 없다), 시작도 JS `\b`와 같게
-# 단어문자 경계여야 한다. 예전 시작 경계 `(?<![A-Za-z0-9_\-])`는 비단어문자 뒤 `-`에서도
-# 시작해 토큰 앞 하이픈을 흡수(`' -'+34자`, `--`+34자)하거나 선행 하이픈을 32자 최소
-# 길이에 합산(`'-'+31자`)해 앱(app.js) `redactSensitive` 출력과 달랐다(PKL3-RP-082 N-09/R3-01).
-#
-# 이 정규식은 규칙 계약(테스트·문서의 경계 단언)으로 보존한다. 다만 `'1-'*50000`처럼
-# 알파벳이 없는 숫자·하이픈 런에서는 JS \b 시작 후보마다 문자 룩어헤드가 끝까지 재스캔해
-# O(n²)가 된다(PKL3-RP-084 E-02/E-03~E-05). 실행 경로 `_redact_long_tokens`는 같은 규칙을
-# 아래 `_LONG_TOKEN_RUN_RE` 런 단위 선형 스캔으로 계산해 O(n)을 보장한다(출력 100% 동일).
+# app.js SENSITIVE_PATTERNS와 같은 순서·패턴(api-key → github-token → private-key → bearer →
+# slack-token → email → phone-kr → long-token). redact_text/scan/sweep가 모두 이 순서를 따른다.
+# long-token 경계는 JS `\b`를 그대로 옮긴다(PKL3-RP-080 N-01: '0'+'-'*42는 매치 아님).
 _LONG_TOKEN_RE = re.compile(
     _JS_WORD_BOUNDARY
     + r"(?=[A-Za-z0-9_\-]{32,}" + _JS_WORD_BOUNDARY + r")"
     + r"(?=[A-Za-z0-9_\-]*[0-9])"
-    + r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
     + r"[A-Za-z0-9_\-]{32,}"
     + _JS_WORD_BOUNDARY
 )
 _LONG_TOKEN_RUN_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
 
-# 직렬화된 최종 JSON에 대해 앱(app.js)의 scanSensitiveText와 같은 규칙으로 한 번 더 훑는다.
-# 앱이 불러오기를 차단하는 패턴이 스냅샷에 하나라도 남으면 안 되기 때문이다.
 _APP_PARITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
-    ("api-key-sk", re.compile(_ASCII_WORD_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
-    ("github-token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}")),
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("bearer", re.compile(r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}")),
-    ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
+    ("api-key", re.compile(_API_KEY_SRC)),
+    ("github-token", re.compile(_GITHUB_TOKEN_SRC)),
+    ("private-key", re.compile(_PRIVATE_KEY_SRC, _ASCII_CI)),
+    ("bearer", re.compile(_BEARER_SRC, _ASCII_CI)),
+    ("slack-token", re.compile(_SLACK_TOKEN_SRC)),
     ("email", re.compile(_EMAIL_PATTERN_SRC)),
-    (
-        "phone-kr",
-        re.compile(
-            _ASCII_WORD_START
-            + r"01[016789]"
-            + _PHONE_SEP + r"?[0-9]{3,4}"
-            + _PHONE_SEP + r"?[0-9]{4}"
-            + _ASCII_WORD_END
-        ),
-    ),
-    (
-        "long-token",
-        # app.js: \b(?=[A-Za-z0-9_\-]{32,}\b)(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}\b
-        # JS `\b`를 그대로 옮긴다. `(?![A-Za-z0-9_])`만 쓰면 클래스 안의 `-` 끝도 경계로
-        # 인정해 '0'+'-'*42 같은 런을 앱과 달리 과탐·과마스킹한다(PKL3-RP-080 N-01).
-        re.compile(
-            _JS_WORD_BOUNDARY
-            + r"(?=[A-Za-z0-9_\-]{32,}" + _JS_WORD_BOUNDARY + r")"
-            + r"(?=[A-Za-z0-9_\-]*[0-9])"
-            + r"[A-Za-z0-9_\-]{32,}"
-            + _JS_WORD_BOUNDARY
-        ),
-    ),
+    ("phone-kr", re.compile(_PHONE_KR_SRC)),
+    ("long-token", _LONG_TOKEN_RE),
+)
+# long-token은 O(n) 런 스캐너(_redact_long_tokens)로 적용하고, 나머지 7종은 이 순서로 적용한다.
+_APP_REDACT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = _APP_PARITY_RULES[:-1]
+
+# app.js compactSource — 공백을 지운 2차 패스에서만 쓰는 강한 접두 규칙(D7).
+# (email·phone-kr·long-token에는 compactSource가 없다.)
+_COMPACT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("api-key", re.compile(r"(?:" + _GOOGLE_API_KEY_SRC + r"|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_\-]{16,})")),
+    ("github-token", re.compile(_GITHUB_TOKEN_SRC)),
+    ("private-key", re.compile(r"-----BEGIN(?:PGP[A-Z]*PRIVATEKEY(?:BLOCK)?|[A-Z]*PRIVATEKEY)-----", _ASCII_CI)),
+    ("bearer", re.compile(r"Bearer(?=[A-Za-z0-9._\-]*[0-9])[A-Za-z0-9._\-]{16,}", _ASCII_CI)),
+    ("slack-token", re.compile(_SLACK_TOKEN_SRC)),
 )
 
 
@@ -210,28 +247,19 @@ def shannon_entropy(text: str) -> float:
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
-def _redact_long_tokens(text: str) -> tuple[str, int]:
-    # long-token 규칙은 숫자([0-9])와 ASCII 문자([A-Za-z])를 모두 가진 런만 잡는다.
-    # 둘 중 하나라도 없으면 매치가 불가능하므로 즉시 반환한다(결과는 동일).
-    if not _ASCII_DIGIT_RE.search(text) or not _ASCII_LETTER_RE.search(text):
-        return text, 0
+def _iter_long_token_spans(text: str):
+    r"""app.js long-token 규칙의 매치 스팬을 런 단위 선형 스캔(O(n))으로 돌려준다.
 
-    # 런 단위 선형 스캔(O(n)). `_LONG_TOKEN_RE`를 그대로 sub하면 `'1-'*50000` 같은
-    # 알파벳 없는 숫자·하이픈 런에서 JS \b 시작 후보마다 문자 룩어헤드가 끝까지 재스캔해
-    # O(n²)가 된다(PKL3-RP-084 E-02/E-03~E-05).
-    # 최대 런 R = [A-Za-z0-9_\-]{32,}에서 `_LONG_TOKEN_RE`가 만드는 매치는 최대 1개다:
-    # - JS \b 시작 경계는 R의 첫 단어문자(선행 '-' 제외)에서 성립하고,
-    # - 탐욕 `[A-Za-z0-9_\-]{32,}` + 후행 JS \b는 R의 마지막 단어문자 바로 뒤
-    #   (후행 '-' 제외)에서 끝난다.
-    # 따라서 스팬은 [첫 단어문자, 마지막 단어문자+1)이고, 길이 32 이상이며 R에 숫자와
-    # ASCII 문자가 모두 있을 때만 섀넌 엔트로피(>= 3.0)를 검사해 `[REDACTED]`로 바꾼다.
-    parts: list[str] = []
-    last = 0
-    count = 0
+    `_LONG_TOKEN_RE`를 그대로 sub하면 `'1-'*50000`처럼 숫자·하이픈이 번갈아 나오는 런에서
+    JS \b 시작 후보마다 문자 룩어헤드가 끝까지 재스캔해 O(n²)가 된다(PKL3-RP-084
+    E-02/E-03~E-05). 최대 런 R = [A-Za-z0-9_\-]{32,}에서 app.js long-token 매치는 최대 1개다:
+    - JS \b 시작 경계는 R의 첫 단어문자(선행 '-' 제외)에서 성립하고,
+    - 탐욕 [A-Za-z0-9_\-]{32,} + 후행 JS \b는 R의 마지막 단어문자 바로 뒤(후행 '-' 제외)에서 끝난다.
+    따라서 스팬은 [첫 단어문자, 마지막 단어문자+1)이고, 길이 32 이상이며 런에 숫자가 있을 때
+    앱 long-token이 매치한다(엔트로피·문자 종류 조건은 없다).
+    """
     for match in _LONG_TOKEN_RUN_RE.finditer(text):
         run = match.group(0)
-        if not _ASCII_DIGIT_RE.search(run) or not _ASCII_LETTER_RE.search(run):
-            continue
         left = len(run) - len(run.lstrip("-"))
         right = len(run) - len(run.rstrip("-"))
         start = match.start() + left
@@ -239,72 +267,253 @@ def _redact_long_tokens(text: str) -> tuple[str, int]:
         if end - start < 32:
             continue
         token = text[start:end]
-        if shannon_entropy(token) >= MIN_TOKEN_ENTROPY:
-            parts.append(text[last:start])
-            parts.append(REDACTED)
-            last = end
-            count += 1
+        if not _ASCII_DIGIT_RE.search(token):
+            continue
+        yield start, end, token
+
+
+def _redact_long_tokens(text: str) -> tuple[str, int]:
+    """app.js long-token 규칙을 선형 스캔으로 적용한다(allowIdentifier 예외 포함, D1)."""
+    if not _ASCII_DIGIT_RE.search(text):
+        return text, 0
+    parts: list[str] = []
+    last = 0
+    count = 0
+    for start, end, token in _iter_long_token_spans(text):
+        if is_allowed_identifier(token):
+            continue
+        parts.append(text[last:start])
+        parts.append(REDACTED)
+        last = end
+        count += 1
     if count == 0:
         return text, 0
     parts.append(text[last:])
     return "".join(parts), count
 
 
-def redact_text(value: Any) -> tuple[str, int]:
-    """민감정보를 `[REDACTED]`로 바꾸고 치환 횟수를 돌려준다.
+class _CompactMap:
+    r"""공백을 지운 compact 문자열과 원본 인덱스 양방향 매핑(지연 계산).
 
-    1) 종류별 민감정보 패턴, 2) 32자+ 고엔트로피 토큰, 3) 앱과 같은 규칙의 안전망 순서로
-    적용한다. 3)은 엔트로피가 낮아도 앱이 차단하는 32자+ 숫자 포함 토큰을 마저 가린다.
+    app.js buildCompactScan은 원본의 JS \s를 모두 지운 문자열과 compact→원본 인덱스 맵을 만든다.
+    매핑이 필요한 곳은 api-key 의 `sk-` 왼쪽 경계 검사(T-36/P3-05)와 T-43/P3-07 재개뿐이므로
+    전체 인덱스 배열을 O(n) Python 루프로 만들지 않고, 공백 위치 목록에서 bisect로 구한다.
     """
-    text = _to_text(value)
+
+    __slots__ = ("compact", "source", "_ws", "_keys")
+
+    def __init__(self, compact: str, source: str) -> None:
+        self.compact = compact
+        self.source = source
+        self._ws: list[int] | None = None
+        self._keys: list[int] | None = None
+
+    def _ensure(self) -> None:
+        if self._ws is None:
+            ws = [match.start() for match in _JS_WS_CHAR_RE.finditer(self.source)]
+            self._ws = ws
+            self._keys = [pos - index for index, pos in enumerate(ws)]
+
+    def origin(self, compact_index: int) -> int:
+        self._ensure()
+        assert self._keys is not None
+        return compact_index + bisect_right(self._keys, compact_index)
+
+    def compact_index_of_origin(self, origin: int) -> int:
+        self._ensure()
+        assert self._ws is not None
+        return origin - bisect_left(self._ws, origin)
+
+    def left_boundary_ok(self, compact_index: int) -> bool:
+        origin = self.origin(compact_index)
+        if origin <= 0:
+            return True
+        return not _compact_word_char(ord(self.source[origin - 1]))
+
+    def first_whitespace_preceded_sk(self, base: int, limit: int) -> int:
+        """[base, limit) 안에서 원본 바로 앞이 공백이라 경계가 통과되는 sk- 시작 위치."""
+        if base >= limit:
+            return -1
+        self._ensure()
+        if not self._ws:
+            return -1
+        last = limit - 1
+        if last >= len(self.compact):
+            last = len(self.compact) - 1
+        if last < base:
+            return -1
+        start_origin = self.origin(base)
+        end_origin = self.origin(last) + 1
+        if end_origin > len(self.source):
+            end_origin = len(self.source)
+        for match in _WS_PRECEDED_S_RE.finditer(self.source, start_origin, end_origin):
+            index = self.compact_index_of_origin(match.start())
+            if index < base:
+                continue
+            if index >= limit:
+                break
+            if self.compact.startswith("sk-", index):
+                return index
+        return -1
+
+
+def _build_compact(text: str) -> tuple[str, _CompactMap | None]:
+    r"""app.js buildCompactScan: JS \s를 모두 지운 문자열과 compact→원본 인덱스 맵."""
+    if not _JS_WS_RE.search(text):
+        return text, None
+    compact = _JS_WS_RE.sub("", text)
+    return compact, _CompactMap(compact, text)
+
+
+def _compact_word_char(code: int) -> bool:
+    # app.js isCompactWordChar: ASCII [A-Za-z0-9_-]
+    return (
+        (48 <= code <= 57)
+        or (65 <= code <= 90)
+        or (97 <= code <= 122)
+        or code == 95
+        or code == 45
+    )
+
+
+def _compact_resume_index(cmap: _CompactMap, start: int, end: int) -> int:
+    """app.js compactResumeIndex: 거부된 compact sk- 매치가 뒤쪽 진짜 매치를 삼키지 않게 한다.
+
+    app.js는 거부된 스팬 [start+1, end)에서 다음 `sk-`/`AIza`/`AKIA` 후보를 하나씩 보며 경계를
+    검사한다. 경계를 통과하는 sk- 후보는 (a) compact 앞 문자가 단어문자가 아니거나 (b) 원본 바로
+    앞이 공백이었던 경우뿐이므로, (a)는 negative lookbehind 정규식 한 번, (b)는 원본의 공백-뒤-s
+    위치로 찾아 둘의 최소를 고른다(앱과 같은 결과를 O(n) 이하로).
+    """
+    compact = cmap.compact
+    base = start + 1
+    limit = end
+    i_az = compact.find("AIza", base, limit)
+    i_ak = compact.find("AKIA", base, limit)
+    match = _COMPACT_SK_OK_RE.search(compact, base, limit)
+    i_sk = match.start() if match is not None else -1
+    i_ws_sk = cmap.first_whitespace_preceded_sk(base, limit)
+    best = -1
+    for candidate in (i_az, i_ak, i_sk, i_ws_sk):
+        if candidate >= 0 and (best < 0 or candidate < best):
+            best = candidate
+    return best if best >= 0 else limit
+
+
+def _iter_compact_matches(cmap: _CompactMap):
+    """app.js collectSensitiveMatches(compact=true)와 같은 순서로 (kind, start, end)를 낸다."""
+    compact = cmap.compact
+    for kind, pattern in _COMPACT_RULES:
+        pos = 0
+        while True:
+            match = pattern.search(compact, pos)
+            if match is None:
+                break
+            start, end = match.start(), match.end()
+            if end == start:
+                pos = start + 1
+                continue
+            if kind == "api-key" and compact.startswith("sk-", start) and not cmap.left_boundary_ok(start):
+                pos = _compact_resume_index(cmap, start, end)
+                continue
+            yield kind, start, end
+            pos = end
+
+
+def _compact_kind(text: str) -> str | None:
+    """공백 제거 재스캔에서 걸린 첫 종류. 앱은 걸리면 문자열 전체를 차단한다."""
+    compact, cmap = _build_compact(text)
+    if cmap is None:
+        return None
+    for kind, _start, _end in _iter_compact_matches(cmap):
+        return kind
+    return None
+
+
+def redact_text(value: Any) -> tuple[str, int]:
+    """app.js@a612e1c `redactSensitive`와 같은 출력을 `[REDACTED]` 표기로 돌려준다.
+
+    1) normalizeForScan 동치 정규화(제로폭·Cf 제거, 전각→ASCII, U+3000→공백),
+    2) app.js SENSITIVE_PATTERNS 순서 그대로 7종 규칙 + long-token(allowIdentifier 예외,
+       O(n) 런 스캔),
+    3) 공백 제거 compact 2차 패스(강한 접두 5종)에서 하나라도 걸리면 앱처럼 문자열 전체를
+       `[REDACTED]` 하나로 바꾼다.
+    """
+    text = normalize_for_scan(_to_text(value))
     total = 0
-    for kind, pattern in _SENSITIVE_RULES:
+    for kind, pattern in _APP_REDACT_RULES:
         if kind == "email" and "@" not in text:
             continue
         text, n = pattern.subn(REDACTED, text)
         total += n
     text, n = _redact_long_tokens(text)
     total += n
-    has_digit = _ASCII_DIGIT_RE.search(text) is not None
-    for kind, pattern in _APP_PARITY_RULES:
-        if kind == "email" and "@" not in text:
-            continue
-        if kind == "long-token" and not has_digit:
-            continue
-        text, n = pattern.subn(REDACTED, text)
-        total += n
+    if _compact_kind(text) is not None:
+        return REDACTED, total + 1
     return text, total
 
 
 def _sweep_text(text: str) -> tuple[str, int]:
-    """직렬화된 JSON 전체에 앱과 동일한 규칙을 적용한다(앱 차단 패턴 0 보장)."""
+    """직렬화된 JSON 전체에 앱과 동일한 규칙을 적용한다(앱 차단 패턴 0 보장).
+
+    정규화·공백 제거 패스에서만 보이는 잔여 패턴은 여기서 억지로 바꾸지 않고
+    scan_sensitive_text가 최종 검사에서 fail-closed로 막는다.
+    """
     total = 0
-    has_digit = _ASCII_DIGIT_RE.search(text) is not None
-    for kind, pattern in _APP_PARITY_RULES:
+    for kind, pattern in _APP_REDACT_RULES:
         if kind == "email" and "@" not in text:
-            continue
-        if kind == "long-token" and not has_digit:
             continue
         text, n = pattern.subn(REDACTED, text)
         total += n
+    text, n = _redact_long_tokens(text)
+    total += n
     return text, total
 
 
-def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
-    """앱과 같은 규칙으로 남은 민감정보 패턴을 찾는다. 원문은 담지 않는다."""
-    src = _to_text(text)
-    findings: list[dict[str, Any]] = []
-    has_digit = _ASCII_DIGIT_RE.search(src) is not None
+def _collect_raw_findings(findings: list[dict[str, Any]], text: str, limit: int = 50) -> None:
+    """한 패스(raw 또는 normalize 결과)에 app.js 규칙을 적용해 finding을 모은다."""
+    has_at = "@" in text
+    has_digit = _ASCII_DIGIT_RE.search(text) is not None
     for kind, pattern in _APP_PARITY_RULES:
-        if kind == "email" and "@" not in src:
+        if kind == "email" and not has_at:
             continue
-        if kind == "long-token" and not has_digit:
+        if kind == "long-token":
+            if not has_digit:
+                continue
+            for start, end, token in _iter_long_token_spans(text):
+                if is_allowed_identifier(token):
+                    continue
+                findings.append({"kind": "long-token", "start": start, "length": end - start})
+                if len(findings) >= limit:
+                    return
             continue
-        for match in pattern.finditer(src):
+        for match in pattern.finditer(text):
             token = match.group(0)
             if token == "":
                 continue
             findings.append({"kind": kind, "start": match.start(), "length": len(token)})
+            if len(findings) >= limit:
+                return
+
+
+def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
+    """app.js `scanSensitiveText`와 같은 3패스(raw → 정규화 → 공백 제거)로 남은 패턴을 찾는다.
+
+    원문은 담지 않는다. start/length는 매치가 발견된 패스 문자열 기준이다.
+    """
+    src = _to_text(text)
+    findings: list[dict[str, Any]] = []
+    _collect_raw_findings(findings, src)
+    if len(findings) >= 50:
+        return findings
+    normalized = normalize_for_scan(src)
+    if normalized != src:
+        _collect_raw_findings(findings, normalized)
+        if len(findings) >= 50:
+            return findings
+    compact, cmap = _build_compact(normalized)
+    if cmap is not None:
+        for kind, start, end in _iter_compact_matches(cmap):
+            findings.append({"kind": kind, "start": start, "length": end - start})
             if len(findings) >= 50:
                 return findings
     return findings
