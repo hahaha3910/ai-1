@@ -21,6 +21,7 @@ from types import MappingProxyType
 from lab.pc_assist import collector as collector_module
 from lab.pc_assist import observer_poc as observer_poc_module
 from lab.pc_assist.collector import (
+    CollectionRateLimiter,
     CollectorPolicy,
     CollectorRunConfig,
     DiscardingLocalSink,
@@ -1617,6 +1618,490 @@ class CollectorP3HardeningRegressionTests(CollectorTestBase):
             self.assertNotIn("hong.gildong", value, key)
             self.assertNotIn("%68", value, key)
             self.assertNotIn("010-1234", value, key)
+
+
+class CollectorF04F08HardeningTests(CollectorTestBase):
+    """PKL3-RP-059 remaining P3/GAP items F-04..F-08 (offline contract + synthetic)."""
+
+    BINDING = {
+        "pid": 987654,
+        "start_time": 111.5,
+        "module_path": "C:\\Windows\\System32\\notepad.exe",
+        "hwnd": 65536,
+    }
+
+    def _bound_event(self, **overrides):
+        params = dict(self.BINDING)
+        params.update(overrides)
+        return self._event(**params)
+
+    def _assert_stop_blocked(self, result, adapter):
+        self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "STOP_ACTIVE"))
+        self.assertEqual(adapter.capture_calls, 0)
+
+    # --- F-04 (R-S-04): custom config.stop_file / HALT marker ---
+    def test_halt_marker_blocks_default_collector(self):
+        halt = self.tmp_path / "HALT"
+        halt.write_text("{}", encoding="utf-8")
+        adapter = ScriptedDesktopAdapter([self._event()])
+        collector = self._collector(adapter)
+        result = collector.collect_once(now_ts=1001.0)
+        self._assert_stop_blocked(result, adapter)
+        self.assertEqual(adapter.list_calls, 0)
+        self.assertTrue(collector.session.revoked)
+
+        halt.unlink()
+        halt.mkdir()
+        adapter_dir = ScriptedDesktopAdapter([self._event()])
+        self._assert_stop_blocked(self._collector(adapter_dir).collect_once(now_ts=1001.0), adapter_dir)
+        halt.rmdir()
+
+        os.symlink(str(self.tmp_path / "missing-target"), str(halt))
+        adapter_link = ScriptedDesktopAdapter([self._event()])
+        self._assert_stop_blocked(self._collector(adapter_link).collect_once(now_ts=1001.0), adapter_link)
+        halt.unlink()
+
+        adapter_ok = ScriptedDesktopAdapter([self._event()])
+        self.assertEqual(self._collector(adapter_ok).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+    def test_config_json_stop_file_and_invalid_config_fail_closed(self):
+        cfg = self.tmp_path / "config.json"
+        cfg.write_text(json.dumps({"stop_file": "ALT_HALT"}), encoding="utf-8")
+        adapter_ok = ScriptedDesktopAdapter([self._event()])
+        self.assertEqual(self._collector(adapter_ok).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        alt = self.tmp_path / "ALT_HALT"
+        alt.write_text("halt", encoding="utf-8")
+        adapter_block = ScriptedDesktopAdapter([self._event()])
+        self._assert_stop_blocked(self._collector(adapter_block).collect_once(now_ts=1001.0), adapter_block)
+        alt.unlink()
+
+        # Absolute config.stop_file path outside work_dir.
+        other_dir = Path(tempfile.mkdtemp(prefix="d-collector-abs-"))
+        self.addCleanup(shutil.rmtree, str(other_dir), True)
+        abs_marker = other_dir / "ABS_HALT"
+        cfg.write_text(json.dumps({"stop_file": str(abs_marker)}), encoding="utf-8")
+        adapter_abs_ok = ScriptedDesktopAdapter([self._event()])
+        self.assertEqual(self._collector(adapter_abs_ok).collect_once(now_ts=1001.0)["status"], "BASELINE")
+        abs_marker.write_text("x", encoding="utf-8")
+        adapter_abs = ScriptedDesktopAdapter([self._event()])
+        self._assert_stop_blocked(self._collector(adapter_abs).collect_once(now_ts=1001.0), adapter_abs)
+
+        # Traversal / corrupt / non-object / empty / wrong type / oversized: fail closed.
+        bad_payloads = (
+            json.dumps({"stop_file": "../outside"}),
+            "{not json",
+            "[]",
+            json.dumps({"stop_file": ""}),
+            json.dumps({"stop_file": 123}),
+            json.dumps({"stop_file": "x"}) + " " * 70000,
+        )
+        for payload in bad_payloads:
+            cfg.write_text(payload, encoding="utf-8")
+            adapter_bad = ScriptedDesktopAdapter([self._event()])
+            self._assert_stop_blocked(self._collector(adapter_bad).collect_once(now_ts=1001.0), adapter_bad)
+
+        cfg.write_text(json.dumps({"worker_id": "win-pc-01"}), encoding="utf-8")
+        adapter_nokey = ScriptedDesktopAdapter([self._event()])
+        self.assertEqual(self._collector(adapter_nokey).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        cfg.unlink()
+        cfg.mkdir()
+        adapter_cfgdir = ScriptedDesktopAdapter([self._event()])
+        self._assert_stop_blocked(self._collector(adapter_cfgdir).collect_once(now_ts=1001.0), adapter_cfgdir)
+
+    def test_stop_markers_resolver_rules(self):
+        from lab.pc_assist import stop_markers
+
+        path, error = stop_markers.resolve_stop_file_marker("/tmp/work", "HALT")
+        self.assertEqual(Path(path), Path("/tmp/work/HALT"))
+        self.assertIsNone(error)
+        self.assertEqual(
+            stop_markers.resolve_stop_file_marker("/tmp/work", "../HALT"),
+            (None, "STOP_FILE_OUTSIDE_WORK_DIR"),
+        )
+        self.assertEqual(stop_markers.resolve_stop_file_marker("/tmp/work", ""), (None, "INVALID_STOP_FILE"))
+        self.assertEqual(stop_markers.resolve_stop_file_marker("/tmp/work", "a\x00b"), (None, "INVALID_STOP_FILE"))
+        self.assertEqual(
+            stop_markers.resolve_stop_file_marker("/tmp/work", "/var/tmp/HALT"),
+            ("/var/tmp/HALT", None),
+        )
+        status = stop_markers.custom_stop_status(self.tmp_path)
+        self.assertIs(status["active"], False)
+        self.assertEqual(status["configured_stop_file"], "STOP")
+        self.assertIs(stop_markers.custom_stop_signal_active(None), True)  # fail-closed
+        self.assertIs(stop_markers.custom_stop_signal_active("   "), True)
+
+    # --- F-05 (R-P-04): hourly/daily rate caps ---
+    def test_rate_caps_hourly_boundary_and_no_adapter_call(self):
+        frames = [
+            self._event(pixel_hash="p0"),
+            self._event(elements=(SyntheticUIElement("e1", "내용", "Edit", "변경 1"),), pixel_hash="p1"),
+            self._event(elements=(SyntheticUIElement("e1", "내용", "Edit", "변경 2"),), pixel_hash="p2"),
+            self._event(elements=(SyntheticUIElement("e1", "내용", "Edit", "변경 3"),), pixel_hash="p3"),
+        ]
+        adapter = ScriptedDesktopAdapter(frames)
+        sink = CaptureSink()
+        policy = CollectorPolicy(
+            allowed_processes=("notepad.exe",),
+            debounce_sec=0,
+            max_deliveries_per_session=10,
+            max_per_hour=2,
+            max_per_day=5,
+        )
+        collector = self._collector(adapter, policy=policy, sink=sink)
+        r0 = collector.collect_once(now_ts=1000.0)
+        adapter.advance()
+        r1 = collector.collect_once(now_ts=1001.0)
+        adapter.advance()
+        r2 = collector.collect_once(now_ts=1002.0)
+        adapter.advance()
+        list_before = adapter.list_calls
+        r3 = collector.collect_once(now_ts=1003.0)
+        self.assertEqual([r0["status"], r1["status"], r2["status"]], ["BASELINE", "DELIVERED", "DELIVERED"])
+        self.assertEqual((r3["status"], r3["reason"]), ("BLOCKED", "RATE_LIMIT_HOURLY_EXCEEDED"))
+        self.assertEqual(adapter.list_calls, list_before)
+        self.assertEqual(sink.calls, 2)
+        self.assertTrue(collector.session.revoked)
+        stats = dict(collector.stats())
+        self.assertEqual(stats["max_per_hour"], 2)
+        self.assertEqual(stats["max_per_day"], 5)
+        self.assertEqual(stats["rate_limiter"]["last_hour"], 2)
+        self.assertEqual(stats["rate_limiter"]["last_day"], 2)
+
+    def test_rate_limiter_shared_across_sessions_and_window_boundaries(self):
+        limiter = CollectionRateLimiter(max_per_hour=2, max_per_day=3)
+        self.assertEqual(limiter.max_per_hour, 2)
+        self.assertEqual(limiter.max_per_day, 3)
+
+        def deliver_at(now_ts, idx):
+            frames = [
+                self._event(pixel_hash="a%d" % idx),
+                self._event(
+                    elements=(SyntheticUIElement("e1", "내용", "Edit", "내용 %d" % idx),),
+                    pixel_hash="b%d" % idx,
+                ),
+            ]
+            adapter = ScriptedDesktopAdapter(frames)
+            sink = CaptureSink()
+            policy = CollectorPolicy(
+                allowed_processes=("notepad.exe",),
+                debounce_sec=0,
+                max_deliveries_per_session=5,
+                max_per_hour=2,
+                max_per_day=3,
+            )
+            collector = ScreenObservationCollector(
+                self._session(),
+                adapter,
+                policy=policy,
+                sink=sink,
+                lock_checker=lambda: False,
+                rate_limiter=limiter,
+            )
+            baseline = collector.collect_once(now_ts=now_ts)
+            adapter.advance()
+            delivered = collector.collect_once(now_ts=now_ts + 1.0)
+            return baseline, delivered, sink
+
+        self.assertEqual(deliver_at(1000.0, 1)[1]["status"], "DELIVERED")  # 1001
+        self.assertEqual(deliver_at(1002.0, 2)[1]["status"], "DELIVERED")  # 1003
+
+        frames3 = [
+            self._event(pixel_hash="x0"),
+            self._event(elements=(SyntheticUIElement("e1", "n", "Edit", "X"),), pixel_hash="x1"),
+        ]
+        adapter3 = ScriptedDesktopAdapter(frames3)
+        policy3 = CollectorPolicy(
+            allowed_processes=("notepad.exe",), debounce_sec=0, max_deliveries_per_session=5, max_per_hour=2, max_per_day=3
+        )
+        collector3 = ScreenObservationCollector(
+            self._session(), adapter3, policy=policy3, sink=CaptureSink(), lock_checker=lambda: False, rate_limiter=limiter
+        )
+        r3 = collector3.collect_once(now_ts=1004.0)
+        self.assertEqual((r3["status"], r3["reason"]), ("BLOCKED", "RATE_LIMIT_HOURLY_EXCEEDED"))
+        self.assertEqual(adapter3.list_calls, 0)
+
+        # Sliding hourly window: 1001 expires at now - 3600 == 1001 (strict >).
+        self.assertEqual(limiter.check(4600.0), "RATE_LIMIT_HOURLY_EXCEEDED")
+        self.assertIsNone(limiter.check(4601.0))
+        limiter.record(4601.0)
+        # Daily cap 3 reached (1001, 1003, 4601).
+        self.assertEqual(limiter.check(4602.0), "RATE_LIMIT_DAILY_EXCEEDED")
+        snapshot = limiter.snapshot(4602.0)
+        self.assertEqual(snapshot["last_day"], 3)
+        self.assertEqual(snapshot["max_per_day"], 3)
+        # After 24h from 1001 the day window drops the oldest entry (2 remain).
+        self.assertIsNone(limiter.check(87402.0))
+        with self.assertRaises(ValueError):
+            limiter.check(math.nan)
+        with self.assertRaises(ValueError):
+            limiter.record(True)  # type: ignore[arg-type]
+
+    def test_rate_cap_and_guard_policy_validation(self):
+        for kwargs in ({"max_per_hour": -1}, {"max_per_day": -1}, {"max_per_hour": True}, {"max_per_day": 1.5}):
+            with self.assertRaises(ValueError):
+                CollectorPolicy(**kwargs)  # type: ignore[arg-type]
+        for kwargs in ({"require_window_binding": "yes"}, {"require_console_session": 1}):
+            with self.assertRaises(TypeError):
+                CollectorPolicy(**kwargs)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            CollectionRateLimiter(max_per_hour=-1)
+        with self.assertRaises(ValueError):
+            CollectionRateLimiter(max_per_day=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            ScreenObservationCollector(self._session(), ScriptedDesktopAdapter([self._event()]), rate_limiter=object())  # type: ignore[arg-type]
+
+        zero_policy = CollectorPolicy(allowed_processes=("notepad.exe",), max_per_hour=0)
+        adapter = ScriptedDesktopAdapter([self._event()])
+        result = self._collector(adapter, policy=zero_policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "RATE_LIMIT_HOURLY_EXCEEDED"))
+        self.assertEqual(adapter.list_calls, 0)
+
+    # --- F-06 (R-W-09 / C-05): PID+start_time+module_path+hwnd binding ---
+    def test_window_binding_pins_identity_and_blocks_change(self):
+        policy = CollectorPolicy(
+            allowed_processes=("notepad.exe",),
+            debounce_sec=0,
+            max_deliveries_per_session=5,
+            require_window_binding=True,
+        )
+        frames = [
+            self._bound_event(pixel_hash="p0"),
+            self._bound_event(elements=(SyntheticUIElement("e1", "내용", "Edit", "변경"),), pixel_hash="p1"),
+        ]
+        adapter = ScriptedDesktopAdapter(frames)
+        sink = CaptureSink()
+        collector = self._collector(adapter, policy=policy, sink=sink)
+        r0 = collector.collect_once(now_ts=1001.0)
+        adapter.advance()
+        r1 = collector.collect_once(now_ts=1002.0)
+        self.assertEqual([r0["status"], r1["status"]], ["BASELINE", "DELIVERED"])
+        text = json.dumps([dict(r0), dict(r1), dict(collector.stats())], ensure_ascii=False, default=str)
+        self.assertNotIn("987654", text)
+        self.assertNotIn("System32", text)
+
+        for changed in (
+            {"pid": 987655},
+            {"start_time": 222.5},
+            {"module_path": "C:\\Windows\\System32\\evil.exe"},
+            {"hwnd": 65537},
+        ):
+            frames_bad = [
+                self._bound_event(pixel_hash="q0"),
+                self._bound_event(
+                    elements=(SyntheticUIElement("e1", "내용", "Edit", "변경"),),
+                    pixel_hash="q1",
+                    **changed,
+                ),
+            ]
+            adapter_bad = ScriptedDesktopAdapter(frames_bad)
+            collector_bad = self._collector(adapter_bad, policy=policy, sink=CaptureSink())
+            self.assertEqual(collector_bad.collect_once(now_ts=1001.0)["status"], "BASELINE")
+            adapter_bad.advance()
+            rb = collector_bad.collect_once(now_ts=1002.0)
+            self.assertEqual((rb["status"], rb["reason"]), ("BLOCKED", "WINDOW_IDENTITY_CHANGED"), changed)
+            self.assertEqual(adapter_bad.capture_calls, 1)
+            self.assertTrue(collector_bad.session.revoked)
+
+    def test_window_binding_required_and_invalid_values_fail_closed(self):
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), require_window_binding=True)
+        adapter = ScriptedDesktopAdapter([self._event()])
+        result = self._collector(adapter, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "WINDOW_BINDING_REQUIRED"))
+        self.assertEqual(adapter.list_calls, 1)
+        self.assertEqual(adapter.capture_calls, 0)
+
+        invalid_variants = (
+            {"pid": 0},
+            {"pid": True},
+            {"pid": "987654"},
+            {"start_time": 0},
+            {"start_time": -1.0},
+            {"start_time": math.nan},
+            {"start_time": True},
+            {"module_path": "  "},
+            {"module_path": 5},
+            {"hwnd": 0},
+            {"hwnd": ""},
+            {"hwnd": True},
+            {"hwnd": None},
+        )
+        for variant in invalid_variants:
+            params = dict(self.BINDING)
+            params.update(variant)
+            adapter_bad = ScriptedDesktopAdapter([self._event(**params)])
+            result_bad = self._collector(adapter_bad, policy=policy).collect_once(now_ts=1001.0)
+            self.assertEqual((result_bad["status"], result_bad["reason"]), ("BLOCKED", "WINDOW_BINDING_INVALID"), variant)
+            self.assertEqual(adapter_bad.capture_calls, 0)
+
+        adapter_supplied = ScriptedDesktopAdapter([self._bound_event(pid=0)])
+        result_supplied = self._collector(adapter_supplied).collect_once(now_ts=1001.0)
+        self.assertEqual((result_supplied["status"], result_supplied["reason"]), ("BLOCKED", "WINDOW_BINDING_INVALID"))
+
+        live_policy = CollectorPolicy(allowed_processes=("notepad.exe",), allow_live_adapter=True)
+        adapter_live = LiveScriptedAdapter([self._bound_event()])
+        result_live = self._collector(adapter_live, policy=live_policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_live["status"], result_live["reason"]), ("BLOCKED", "LIVE_ADAPTER_HARDENING_REQUIRED"))
+        self.assertEqual(adapter_live.capture_calls, 0)
+
+    # --- F-07 (R-W-11 / C-02): cross-window Z-order occlusion ---
+    def test_z_order_and_occlusion_guard(self):
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), debounce_sec=0, max_deliveries_per_session=5)
+
+        adapter_flag = ScriptedDesktopAdapter([self._event(is_occluded=True)])
+        result_flag = self._collector(adapter_flag, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_flag["status"], result_flag["reason"]), ("BLOCKED", "OCCLUDING_WINDOW_DETECTED"))
+        self.assertEqual(adapter_flag.capture_calls, 0)
+
+        adapter_invalid = ScriptedDesktopAdapter([self._event(is_occluded=1)])
+        result_invalid = self._collector(adapter_invalid, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_invalid["status"], result_invalid["reason"]), ("BLOCKED", "OCCLUSION_STATE_INVALID"))
+
+        adapter_occluders = ScriptedDesktopAdapter([self._event(occluders=("win-over",))])
+        result_occ = self._collector(adapter_occluders, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_occ["status"], result_occ["reason"]), ("BLOCKED", "OCCLUDING_WINDOW_DETECTED"))
+
+        adapter_self = ScriptedDesktopAdapter([self._event(occluders=("win-note-1",))])
+        self.assertEqual(self._collector(adapter_self, policy=policy).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        selected = self._event(z_order=1, bounds=(0, 0, 100, 100), pixel_hash="s")
+        above_overlap = self._event(
+            window_id="win-over",
+            window_title="겹친 알림창",
+            app_name="알림",
+            process_name="notify.exe",
+            z_order=0,
+            bounds=(50, 50, 150, 150),
+            pixel_hash="o",
+        )
+        adapter_z = ScriptedDesktopAdapter([(selected, above_overlap)])
+        result_z = self._collector(adapter_z, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_z["status"], result_z["reason"]), ("BLOCKED", "OCCLUDING_WINDOW_DETECTED"))
+
+        above_far = self._event(
+            window_id="win-over",
+            window_title="옆 창",
+            app_name="알림",
+            process_name="notify.exe",
+            z_order=0,
+            bounds=(200, 0, 300, 100),
+            pixel_hash="o",
+        )
+        adapter_far = ScriptedDesktopAdapter([(selected, above_far)])
+        self.assertEqual(self._collector(adapter_far, policy=policy).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        below = self._event(
+            window_id="win-over",
+            window_title="아래 창",
+            app_name="알림",
+            process_name="notify.exe",
+            z_order=2,
+            bounds=(0, 0, 100, 100),
+            pixel_hash="o",
+        )
+        adapter_below = ScriptedDesktopAdapter([(selected, below)])
+        self.assertEqual(self._collector(adapter_below, policy=policy).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        above_nogeo = self._event(
+            window_id="win-over",
+            window_title="겹친 알림창",
+            app_name="알림",
+            process_name="notify.exe",
+            z_order=0,
+            pixel_hash="o",
+        )
+        adapter_nogeo = ScriptedDesktopAdapter([(selected, above_nogeo)])
+        result_nogeo = self._collector(adapter_nogeo, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_nogeo["status"], result_nogeo["reason"]), ("BLOCKED", "OCCLUDING_WINDOW_DETECTED"))
+
+        for bad in ({"z_order": -1}, {"z_order": True}, {"z_order": "0"}, {"bounds": (0, 0, 100)}):
+            params = {"pixel_hash": "b"}
+            params.update(bad)
+            adapter_bad = ScriptedDesktopAdapter([self._event(**params)])
+            result_bad = self._collector(adapter_bad, policy=policy).collect_once(now_ts=1001.0)
+            self.assertEqual((result_bad["status"], result_bad["reason"]), ("BLOCKED", "OCCLUSION_STATE_INVALID"), bad)
+
+    # --- F-08 (R-W-10 / C-04, C-09): RDP/WTS session + remote control ---
+    def test_remote_session_guard(self):
+        good = {
+            "session_type": "console",
+            "session_connected": True,
+            "active_console_session": True,
+            "remote_control_active": False,
+        }
+        policy = CollectorPolicy(allowed_processes=("notepad.exe",), require_console_session=True)
+        adapter_ok = ScriptedDesktopAdapter([self._event(**good)])
+        self.assertEqual(self._collector(adapter_ok, policy=policy).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+        adapter_missing = ScriptedDesktopAdapter([self._event()])
+        result_missing = self._collector(adapter_missing, policy=policy).collect_once(now_ts=1001.0)
+        self.assertEqual((result_missing["status"], result_missing["reason"]), ("BLOCKED", "REMOTE_SESSION_STATE_UNKNOWN"))
+
+        cases = (
+            ({"session_type": "rdp"}, "REMOTE_SESSION_BLOCKED"),
+            ({"session_type": "RDP"}, "REMOTE_SESSION_BLOCKED"),
+            ({"session_type": "remote_session"}, "REMOTE_SESSION_BLOCKED"),
+            ({"session_type": "weird"}, "REMOTE_SESSION_STATE_INVALID"),
+            ({"session_connected": False}, "SESSION_DISCONNECTED"),
+            ({"session_connected": None}, "SESSION_DISCONNECTED"),
+            ({"session_connected": 1}, "SESSION_DISCONNECTED"),
+            ({"active_console_session": False}, "NON_CONSOLE_SESSION"),
+            ({"remote_control_active": True}, "REMOTE_CONTROL_DETECTED"),
+            ({"remote_control_active": None}, "REMOTE_CONTROL_DETECTED"),
+            ({"remote_control_active": 0}, "REMOTE_CONTROL_DETECTED"),
+        )
+        for override, reason in cases:
+            params = dict(good)
+            params.update(override)
+            adapter_b = ScriptedDesktopAdapter([self._event(**params)])
+            result_b = self._collector(adapter_b, policy=policy).collect_once(now_ts=1001.0)
+            self.assertEqual((result_b["status"], result_b["reason"]), ("BLOCKED", reason), override)
+            self.assertEqual(adapter_b.capture_calls, 0)
+
+        # Supplied session state is enforced even without the policy flag.
+        adapter_supplied = ScriptedDesktopAdapter(
+            [
+                self._event(
+                    session_type="rdp",
+                    session_connected=True,
+                    active_console_session=True,
+                    remote_control_active=False,
+                )
+            ]
+        )
+        result_supplied = self._collector(adapter_supplied).collect_once(now_ts=1001.0)
+        self.assertEqual((result_supplied["status"], result_supplied["reason"]), ("BLOCKED", "REMOTE_SESSION_BLOCKED"))
+
+        # Default policy + no session fields stays allowed for the synthetic prep phase.
+        adapter_default = ScriptedDesktopAdapter([self._event()])
+        self.assertEqual(self._collector(adapter_default).collect_once(now_ts=1001.0)["status"], "BASELINE")
+
+    def test_windows_stub_reports_hardening_capabilities_without_os(self):
+        stub = WindowsUiaOcrAdapter()
+        caps = stub.hardening_capabilities()
+        self.assertIs(caps["window_binding_contract"], True)
+        self.assertIs(caps["window_binding_os_acquisition"], False)
+        self.assertIs(caps["z_order_occlusion_contract"], True)
+        self.assertIs(caps["z_order_occlusion_os_acquisition"], False)
+        self.assertIs(caps["remote_session_contract"], True)
+        self.assertIs(caps["remote_session_os_acquisition"], False)
+        self.assertEqual(caps["os_capture_calls"], 0)
+        fields = set(WindowDescriptor.__dataclass_fields__)
+        for name in (
+            "pid",
+            "start_time",
+            "module_path",
+            "hwnd",
+            "z_order",
+            "is_occluded",
+            "occluders",
+            "session_type",
+            "session_connected",
+            "active_console_session",
+            "remote_control_active",
+        ):
+            self.assertIn(name, fields)
 
 
 if __name__ == "__main__":

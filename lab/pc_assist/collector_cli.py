@@ -41,6 +41,8 @@ from lab.pc_assist.collector import (
     DEFAULT_MAX_DELIVERIES_PER_SESSION,
     DEFAULT_MAX_ELEMENTS,
     DEFAULT_MAX_OCR_LINES,
+    DEFAULT_MAX_PER_DAY,
+    DEFAULT_MAX_PER_HOUR,
     CollectorPolicy,
     CollectorRunConfig,
     DiscardingLocalSink,
@@ -63,6 +65,12 @@ from lab.pc_assist.observer_poc import (
     is_stop_active,
 )
 from lab.pc_assist.synthetic_adapter import ScriptedDesktopAdapter, SyntheticWindowEvent
+from lab.pc_assist.stop_markers import (
+    CONFIG_FILENAME as STOP_CONFIG_FILENAME,
+    DEFAULT_STOP_FILE,
+    SECONDARY_STOP_MARKERS,
+    custom_stop_status,
+)
 
 try:  # read-only STOP marker probe; import failure falls back to fail-closed STOP
     from worker.autostart import stop_present as _stop_present
@@ -190,14 +198,35 @@ def _host_stop_signal_active(work_dir: str) -> bool:
     """True when an env/file STOP signal is active for ``work_dir`` (fail-closed).
 
     Env sources: ``PC_ASSIST_STOP`` and generic ``STOP`` (PKL3-RP-058 F-03). File source:
-    ``<work_dir>/STOP`` (any entry) and its OS-temp fallback marker.
+    ``<work_dir>/STOP`` (any entry) and its OS-temp fallback marker plus the custom
+    ``config.stop_file`` (e.g. ``HALT``) / secondary ``HALT`` marker (PKL3-RP-059 F-04).
     """
     try:
         if _env_stop_state()[1] or _generic_stop_env_state()[1]:
             return True
-        return bool(is_stop_active(False, work_dir=work_dir))
+        if is_stop_active(False, work_dir=work_dir):
+            return True
+        return bool(_custom_stop_status(work_dir)["active"])
     except Exception:
         return True
+
+
+def _custom_stop_status(work_dir: str) -> dict[str, Any]:
+    """Safe summary of custom STOP markers (config.stop_file / HALT) for ``work_dir``."""
+    try:
+        return custom_stop_status(work_dir)
+    except Exception:
+        return {
+            "active": True,
+            "reason": "STOP_MARKER_PROBE_FAILED",
+            "config_present": False,
+            "config_valid": False,
+            "config_error": "STOP_MARKER_PROBE_FAILED",
+            "configured_stop_file": DEFAULT_STOP_FILE,
+            "configured_stop_file_present": False,
+            "present_markers": [],
+            "markers_checked": [],
+        }
 
 
 # --- status -------------------------------------------------------------------------
@@ -215,8 +244,10 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
     env_set, env_signal = _env_stop_state()
     stop_env_set, stop_env_signal = _generic_stop_env_state()
     stop_file_present = _stop_file_present(effective_work_dir)
+    custom_stop = _custom_stop_status(effective_work_dir)
     host_signal = _host_stop_signal_active(effective_work_dir)
     policy = CollectorPolicy()
+    adapter_capabilities = adapter.hardening_capabilities()
 
     return {
         "ok": True,
@@ -233,6 +264,11 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
             "env_stop_set": bool(stop_env_set),
             "env_stop_signal_active": bool(stop_env_signal),
             "stop_file_present": bool(stop_file_present),
+            "custom_stop_file_present": bool(custom_stop.get("active")),
+            "stop_file_config_present": bool(custom_stop.get("config_present")),
+            "stop_file_config_valid": bool(custom_stop.get("config_valid")),
+            "stop_file_config_error": custom_stop.get("config_error"),
+            "configured_stop_file": custom_stop.get("configured_stop_file"),
             "work_dir": effective_work_dir,
             "policy": "STOP_DEFAULT_LOCKED_NO_RELEASE_PATH",
         },
@@ -243,6 +279,7 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
             "probe_if_stop_released": {"status": probe_status.status, "reason": probe_status.reason},
             "live_capture_enabled": False,
             "os_capture_calls": 0,
+            "hardening_capabilities": adapter_capabilities,
         },
         "environment": {
             "platform": sys.platform,
@@ -261,15 +298,50 @@ def build_status(*, work_dir: str | None = None) -> dict[str, Any]:
             "network": False,
             "cost_krw": 0,
             "max_deliveries_per_session": DEFAULT_MAX_DELIVERIES_PER_SESSION,
+            "max_per_hour": DEFAULT_MAX_PER_HOUR,
+            "max_per_day": DEFAULT_MAX_PER_DAY,
             "debounce_sec": DEFAULT_DEBOUNCE_SEC,
             "max_elements": DEFAULT_MAX_ELEMENTS,
             "max_ocr_lines": DEFAULT_MAX_OCR_LINES,
             "require_live_lock_checker": policy.require_live_lock_checker,
             "allow_live_adapter": policy.allow_live_adapter,
+            "require_window_binding": policy.require_window_binding,
+            "require_console_session": policy.require_console_session,
             "allowed_processes": sorted(policy.allowed_processes),
             "allowed_processes_empty_fail_closed": True,
             "default_ttl_sec": 300,
             "blocked_window_keywords_count": len(BLOCKED_WINDOW_KEYWORDS),
+            "custom_stop_config_file": STOP_CONFIG_FILENAME,
+            "secondary_stop_markers": list(SECONDARY_STOP_MARKERS),
+        },
+        "hardening": {
+            "f04_custom_stop_file": {
+                "offline_supported": True,
+                "config_file": STOP_CONFIG_FILENAME,
+                "secondary_markers": list(SECONDARY_STOP_MARKERS),
+                "os_calls": 0,
+            },
+            "f05_rate_caps": {
+                "offline_supported": True,
+                "max_per_hour": DEFAULT_MAX_PER_HOUR,
+                "max_per_day": DEFAULT_MAX_PER_DAY,
+            },
+            "f06_window_binding": {
+                "contract_supported": True,
+                "os_acquisition": False,
+                "required_for_live": True,
+                "reason": "REAL_WINDOWS_ADAPTER_REQUIRED",
+            },
+            "f07_z_order_occlusion": {
+                "contract_supported": True,
+                "os_acquisition": False,
+                "reason": "REAL_WINDOWS_ADAPTER_REQUIRED",
+            },
+            "f08_remote_session": {
+                "contract_supported": True,
+                "os_acquisition": False,
+                "reason": "REAL_WINDOWS_ADAPTER_REQUIRED",
+            },
         },
         "guards": {
             "live_capture_paths": 0,

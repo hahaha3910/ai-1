@@ -36,6 +36,19 @@ class SyntheticWindowEvent:
     is_locked: Any = False
     exists: Any = True
     is_minimized: Any = False
+    # Optional contract fields for the F-06/F-07/F-08 guards (never from a real OS).
+    pid: int | None = None
+    start_time: float | None = None
+    module_path: str = ""
+    hwnd: int | str | None = None
+    z_order: int | None = None
+    is_occluded: Any = None
+    occluders: tuple[str, ...] = ()
+    bounds: tuple[int, int, int, int] | None = None
+    session_type: str = ""
+    session_connected: Any = None
+    active_console_session: Any = None
+    remote_control_active: Any = None
 
     def to_descriptor(self) -> WindowDescriptor:
         return WindowDescriptor(
@@ -48,6 +61,18 @@ class SyntheticWindowEvent:
             is_locked=self.is_locked,
             has_overlay=self.has_overlay,
             is_minimized=self.is_minimized,
+            pid=self.pid,
+            start_time=self.start_time,
+            module_path=self.module_path,
+            hwnd=self.hwnd,
+            z_order=self.z_order,
+            is_occluded=self.is_occluded,
+            occluders=self.occluders,
+            bounds=self.bounds,
+            session_type=self.session_type,
+            session_connected=self.session_connected,
+            active_console_session=self.active_console_session,
+            remote_control_active=self.remote_control_active,
         )
 
     def to_snapshot(self) -> SyntheticWindowSnapshot:

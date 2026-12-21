@@ -43,7 +43,15 @@ class AdapterStatus:
 
 @dataclass(frozen=True)
 class WindowDescriptor:
-    """Lightweight description of one desktop window (no captured content)."""
+    """Lightweight description of one desktop window (no captured content).
+
+    Identity / occlusion / session fields (PKL3-RP-059 F-06/F-07/F-08) are optional
+    contract slots for the future live Windows adapter. In this preparation phase the
+    stub never fills them from OS APIs; synthetic events may supply them to exercise the
+    fail-closed collector guards. Defaults mean "not supplied" and are only enforced
+    when ``CollectorPolicy.require_window_binding`` / ``require_console_session`` is
+    True or when the adapter supplies any of the fields.
+    """
 
     window_id: str
     window_title: str
@@ -54,6 +62,21 @@ class WindowDescriptor:
     is_locked: Any = False
     has_overlay: Any = False
     is_minimized: Any = False
+    # F-06 (C-05): process/module/hwnd window binding acquired by a live adapter.
+    pid: int | None = None
+    start_time: float | None = None
+    module_path: str = ""
+    hwnd: int | str | None = None
+    # F-07 (C-02): cross-window Z-order / occlusion information.
+    z_order: int | None = None
+    is_occluded: Any = None
+    occluders: tuple[str, ...] = ()
+    bounds: tuple[int, int, int, int] | None = None
+    # F-08 (C-04/C-09): RDP/WTS session and remote-control state of the desktop.
+    session_type: str = ""
+    session_connected: Any = None
+    active_console_session: Any = None
+    remote_control_active: Any = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +143,24 @@ class WindowsUiaOcrAdapter:
     def is_live(self) -> bool:
         # The stub is never a live adapter in the preparation phase.
         return False
+
+    def hardening_capabilities(self) -> dict[str, Any]:
+        """Contract metadata for F-06/F-07/F-08 (zero OS calls in the stub).
+
+        The collector accepts the identity / Z-order / RDP-WTS fields and enforces the
+        fail-closed guards, but the real OS acquisition (GetWindowThreadProcessId,
+        QueryFullProcessImageName, GetWindowRect/Z-order enumeration, WTSQuerySessionInformation,
+        SM_REMOTESESSION) belongs to the future live Windows adapter and is not implemented here.
+        """
+        return {
+            "window_binding_contract": True,
+            "window_binding_os_acquisition": False,
+            "z_order_occlusion_contract": True,
+            "z_order_occlusion_os_acquisition": False,
+            "remote_session_contract": True,
+            "remote_session_os_acquisition": False,
+            "os_capture_calls": 0,
+        }
 
     def _probe(self) -> AdapterStatus:
         if is_stop_active(

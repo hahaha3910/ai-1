@@ -39,6 +39,7 @@ from lab.pc_assist.observer_poc import (
     EgressGate,
     ObservationSession,
     SyntheticWindowSnapshot,
+    _get_default_work_dir,
     _normalize_for_masking,
     _title_has_visible_content,
     _validate_snapshot_types,
@@ -47,11 +48,17 @@ from lab.pc_assist.observer_poc import (
     observe_and_prepare_egress,
     sanitize_element_value,
 )
+from lab.pc_assist.stop_markers import custom_stop_signal_active
 
 DEFAULT_DEBOUNCE_SEC = 2.0
 DEFAULT_MAX_ELEMENTS = 2000
 DEFAULT_MAX_OCR_LINES = 200
 DEFAULT_MAX_DELIVERIES_PER_SESSION = 1
+#: Sliding-window collection caps (PKL3-RP-059 F-05 / R-P-04).
+DEFAULT_MAX_PER_HOUR = 20
+DEFAULT_MAX_PER_DAY = 60
+HOUR_SECONDS = 3600.0
+DAY_SECONDS = 86400.0
 
 
 def _normalize_process_name(name: str) -> str:
@@ -264,22 +271,36 @@ def ensure_percent_safe_mask_binding() -> bool:
 
 
 def _stop_signal_active(session: ObservationSession) -> bool:
-    """Fail-closed STOP check: env ``PC_ASSIST_STOP``/``STOP``, session, checker, files."""
+    """Fail-closed STOP check: env ``PC_ASSIST_STOP``/``STOP``, session, checker, files.
+
+    Also honours the custom worker ``config.stop_file`` (e.g. ``HALT``) and the
+    conventional secondary ``HALT`` marker in the work directory (PKL3-RP-059 F-04).
+    """
     try:
         if env_stop_signal_active():
             return True
     except Exception:
         return True
     try:
-        return bool(
+        if bool(
             is_stop_active(
                 session.stop_active,
                 work_dir=session.work_dir,
                 stop_checker=session.stop_checker,
             )
-        )
+        ):
+            return True
     except Exception:
         return True
+    try:
+        work_dir = session.work_dir
+        if not isinstance(work_dir, str) or not work_dir.strip():
+            work_dir = _get_default_work_dir()
+        if custom_stop_signal_active(work_dir):
+            return True
+    except Exception:
+        return True
+    return False
 
 
 ensure_percent_safe_mask_binding()
@@ -367,6 +388,13 @@ class CollectorPolicy:
     require_live_lock_checker: bool = True
     max_deliveries_per_session: int = DEFAULT_MAX_DELIVERIES_PER_SESSION
     allow_live_adapter: bool = False
+    # PKL3-RP-059 F-05: sliding-window collection rate caps (0 = deny all deliveries).
+    max_per_hour: int = DEFAULT_MAX_PER_HOUR
+    max_per_day: int = DEFAULT_MAX_PER_DAY
+    # PKL3-RP-059 F-06/F-08: strict guards for a live adapter contract. Defaults are
+    # off for the synthetic prep phase; a live adapter requires both to be True.
+    require_window_binding: bool = False
+    require_console_session: bool = False
 
     def __post_init__(self) -> None:
         allowed = self.allowed_processes
@@ -385,14 +413,113 @@ class CollectorPolicy:
         if debounce < 0:
             raise ValueError("debounce_sec must be non-negative")
 
-        for field_name in ("max_elements", "max_ocr_lines", "max_deliveries_per_session"):
+        for field_name in (
+            "max_elements",
+            "max_ocr_lines",
+            "max_deliveries_per_session",
+            "max_per_hour",
+            "max_per_day",
+        ):
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(field_name + " must be a non-negative int")
 
-        for field_name in ("require_live_lock_checker", "allow_live_adapter"):
+        for field_name in (
+            "require_live_lock_checker",
+            "allow_live_adapter",
+            "require_window_binding",
+            "require_console_session",
+        ):
             if not isinstance(getattr(self, field_name), bool):
                 raise TypeError(field_name + " must be a bool")
+
+
+class CollectionRateLimiter:
+    """Sliding-window hourly/daily delivery cap tracker (PKL3-RP-059 F-05 / R-P-04).
+
+    Pure in-memory timestamps; can be shared across sessions/collector instances so a
+    runner cannot bypass the hourly/daily cap by opening a new session. No clock is
+    read: the caller passes the same ``now_ts`` used for the collect cycle.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_per_hour: int = DEFAULT_MAX_PER_HOUR,
+        max_per_day: int = DEFAULT_MAX_PER_DAY,
+    ) -> None:
+        for name, value in (("max_per_hour", max_per_hour), ("max_per_day", max_per_day)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(name + " must be a non-negative int")
+        self._max_per_hour = max_per_hour
+        self._max_per_day = max_per_day
+        self._timestamps: list[float] = []
+        self._lock = threading.Lock()
+
+    @property
+    def max_per_hour(self) -> int:
+        return self._max_per_hour
+
+    @property
+    def max_per_day(self) -> int:
+        return self._max_per_day
+
+    @staticmethod
+    def _validated_ts(now_ts: Any) -> float:
+        if isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(now_ts):
+            raise ValueError("now_ts must be a finite number")
+        return float(now_ts)
+
+    def _prune_locked(self, now_ts: float) -> None:
+        cutoff = now_ts - DAY_SECONDS
+        self._timestamps = [stamp for stamp in self._timestamps if stamp > cutoff]
+
+    def check(self, now_ts: Any) -> str | None:
+        """Return a block reason when the next delivery would exceed a cap."""
+        now = self._validated_ts(now_ts)
+        with self._lock:
+            self._prune_locked(now)
+            day_count = len(self._timestamps)
+            hour_count = sum(1 for stamp in self._timestamps if stamp > now - HOUR_SECONDS)
+        if day_count >= self._max_per_day:
+            return "RATE_LIMIT_DAILY_EXCEEDED"
+        if hour_count >= self._max_per_hour:
+            return "RATE_LIMIT_HOURLY_EXCEEDED"
+        return None
+
+    def record(self, now_ts: Any) -> None:
+        now = self._validated_ts(now_ts)
+        with self._lock:
+            self._prune_locked(now)
+            self._timestamps.append(now)
+
+    def snapshot(self, now_ts: Any = None) -> dict[str, int]:
+        with self._lock:
+            if now_ts is None:
+                now = max(self._timestamps) if self._timestamps else 0.0
+            else:
+                now = self._validated_ts(now_ts)
+                self._prune_locked(now)
+            hour_count = sum(1 for stamp in self._timestamps if stamp > now - HOUR_SECONDS)
+            return {
+                "last_hour": hour_count,
+                "last_day": len(self._timestamps),
+                "max_per_hour": self._max_per_hour,
+                "max_per_day": self._max_per_day,
+            }
+
+
+def _valid_bounds(bounds: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != 4:
+        return None
+    for value in bounds:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+    return (bounds[0], bounds[1], bounds[2], bounds[3])
+
+
+def _rects_overlap(left: tuple[int, int, int, int], right: tuple[int, int, int, int]) -> bool:
+    return left[0] < right[2] and right[0] < left[2] and left[1] < right[3] and right[1] < left[3]
 
 
 @dataclass(frozen=True)
@@ -513,6 +640,7 @@ class ScreenObservationCollector:
         sink: Callable[[bytes], Any] | None = None,
         gate: EgressGate | None = None,
         lock_checker: Callable[[], Any] | None = None,
+        rate_limiter: CollectionRateLimiter | None = None,
     ) -> None:
         if not isinstance(session, ObservationSession):
             raise TypeError("session must be an ObservationSession")
@@ -533,6 +661,12 @@ class ScreenObservationCollector:
         chosen_lock_checker = lock_checker if lock_checker is not None else session.lock_checker
         if chosen_lock_checker is not None and not callable(chosen_lock_checker):
             raise TypeError("lock_checker must be callable or None")
+        if rate_limiter is None:
+            rate_limiter = CollectionRateLimiter(
+                max_per_hour=policy.max_per_hour, max_per_day=policy.max_per_day
+            )
+        if not isinstance(rate_limiter, CollectionRateLimiter):
+            raise TypeError("rate_limiter must be a CollectionRateLimiter or None")
 
         self._session = session
         self._adapter = adapter
@@ -540,12 +674,15 @@ class ScreenObservationCollector:
         self._sink = sink
         self._gate = gate
         self._lock_checker = chosen_lock_checker
+        self._rate_limiter = rate_limiter
         self._run_lock = threading.RLock()
 
         self._baseline: SyntheticWindowSnapshot | None = None
+        self._pinned_binding: tuple[Any, ...] | None = None
         self._halted_reason: str | None = None
         self._last_fingerprint: str | None = None
         self._last_event_ts: float | None = None
+        self._last_now_ts: float | None = None
         self._observed_count = 0
         self._baseline_count = 0
         self._delivered_count = 0
@@ -593,6 +730,9 @@ class ScreenObservationCollector:
                     "blocked_count": self._blocked_count,
                     "halted_reason": self._halted_reason,
                     "max_deliveries_per_session": self._policy.max_deliveries_per_session,
+                    "max_per_hour": self._policy.max_per_hour,
+                    "max_per_day": self._policy.max_per_day,
+                    "rate_limiter": self._rate_limiter.snapshot(self._last_now_ts),
                     "gate_stats": gate_stats,
                 }
             )
@@ -640,8 +780,12 @@ class ScreenObservationCollector:
             is_live = self._adapter.is_live()
         except Exception:
             return "ADAPTER_ERROR", "IS_LIVE_EXCEPTION"
-        if is_live is not False and self._policy.allow_live_adapter is not True:
-            return "LIVE_ADAPTER_BLOCKED", None
+        if is_live is not False:
+            if self._policy.allow_live_adapter is not True:
+                return "LIVE_ADAPTER_BLOCKED", None
+            # A live adapter may only run with the F-06/F-08 hardening guards on.
+            if not (self._policy.require_window_binding and self._policy.require_console_session):
+                return "LIVE_ADAPTER_HARDENING_REQUIRED", None
         try:
             status = self._adapter.availability()
         except Exception:
@@ -692,6 +836,142 @@ class ScreenObservationCollector:
             return "WORKSTATION_LOCKED"
         if descriptor.has_overlay is not False:
             return "OVERLAY_DETECTED"
+        return None
+
+    def _binding_block_reason(self, descriptor: WindowDescriptor) -> str | None:
+        """F-06 (C-05): PID+start_time+module_path+hwnd window binding guard.
+
+        Enforced when ``policy.require_window_binding`` is True or when the adapter
+        supplies any binding field. The first valid identity is pinned for the session;
+        any later identity change (HWND reuse / different process) blocks fail-closed.
+        """
+        enforced = self._policy.require_window_binding is True
+        module_path = descriptor.module_path
+        supplied = (
+            descriptor.pid is not None
+            or descriptor.start_time is not None
+            or (isinstance(module_path, str) and module_path != "")
+            or descriptor.hwnd is not None
+        )
+        if not enforced and not supplied:
+            return None
+        pid = descriptor.pid
+        start_time = descriptor.start_time
+        hwnd = descriptor.hwnd
+        valid = (
+            not isinstance(pid, bool)
+            and isinstance(pid, int)
+            and pid > 0
+            and not isinstance(start_time, bool)
+            and isinstance(start_time, (int, float))
+            and math.isfinite(start_time)
+            and start_time > 0
+            and isinstance(module_path, str)
+            and bool(module_path.strip())
+            and (
+                (not isinstance(hwnd, bool) and isinstance(hwnd, int) and hwnd > 0)
+                or (isinstance(hwnd, str) and bool(hwnd.strip()))
+            )
+        )
+        if not valid:
+            if enforced and not supplied:
+                return "WINDOW_BINDING_REQUIRED"
+            return "WINDOW_BINDING_INVALID"
+        identity = (
+            pid,
+            float(start_time),
+            module_path.strip().replace("/", "\\").lower(),
+            hwnd if isinstance(hwnd, int) else hwnd.strip(),
+        )
+        if self._pinned_binding is None:
+            self._pinned_binding = identity
+            return None
+        if identity != self._pinned_binding:
+            return "WINDOW_IDENTITY_CHANGED"
+        return None
+
+    def _session_block_reason(self, descriptor: WindowDescriptor) -> str | None:
+        """F-08 (C-04/C-09): RDP/WTS session switch and remote-control guard.
+
+        ``session_type`` must be ``console``; ``session_connected`` and
+        ``active_console_session`` must be strictly True and ``remote_control_active``
+        strictly False. The live Windows adapter must fill these from WTS / SMART
+        (WTSQuerySessionInformation, SM_REMOTESESSION); this prep collector only
+        enforces the contract fail-closed on the values it receives.
+        """
+        enforced = self._policy.require_console_session is True
+        session_type = descriptor.session_type
+        supplied = (
+            (isinstance(session_type, str) and session_type.strip() != "")
+            or descriptor.session_connected is not None
+            or descriptor.active_console_session is not None
+            or descriptor.remote_control_active is not None
+        )
+        if not enforced and not supplied:
+            return None
+        if not isinstance(session_type, str) or not session_type.strip():
+            return "REMOTE_SESSION_STATE_UNKNOWN"
+        normalized = session_type.strip().lower()
+        if normalized in ("rdp", "remote", "remote_session", "wts_remote", "remotedesktop"):
+            return "REMOTE_SESSION_BLOCKED"
+        if normalized != "console":
+            return "REMOTE_SESSION_STATE_INVALID"
+        if descriptor.session_connected is not True:
+            return "SESSION_DISCONNECTED"
+        if descriptor.active_console_session is not True:
+            return "NON_CONSOLE_SESSION"
+        if descriptor.remote_control_active is not False:
+            return "REMOTE_CONTROL_DETECTED"
+        return None
+
+    def _occlusion_block_reason(
+        self, descriptor: WindowDescriptor, windows: Iterable[Any]
+    ) -> str | None:
+        """F-07 (C-02): cross-window Z-order overlap / occlusion guard.
+
+        Blocks when the selected window reports occlusion, names an occluder, or when
+        another listed window sits above it in Z-order (lower ``z_order``) and overlaps
+        its bounds (or its geometry is unknown). Real Windows Z-order enumeration and
+        PrintWindow/occlusion checks belong to the live adapter.
+        """
+        is_occluded = descriptor.is_occluded
+        if is_occluded is True:
+            return "OCCLUDING_WINDOW_DETECTED"
+        if is_occluded is not None and is_occluded is not False:
+            return "OCCLUSION_STATE_INVALID"
+        occluders = descriptor.occluders
+        if occluders not in (None, (), []):
+            if not isinstance(occluders, (tuple, list, set, frozenset)):
+                return "OCCLUSION_STATE_INVALID"
+            if any(not isinstance(item, str) or not item.strip() for item in occluders):
+                return "OCCLUSION_STATE_INVALID"
+            if any(item != descriptor.window_id for item in occluders):
+                return "OCCLUDING_WINDOW_DETECTED"
+        z_order = descriptor.z_order
+        sel_bounds = _valid_bounds(descriptor.bounds)
+        if descriptor.bounds is not None and sel_bounds is None:
+            return "OCCLUSION_STATE_INVALID"
+        if z_order is None:
+            return None
+        if isinstance(z_order, bool) or not isinstance(z_order, int) or z_order < 0:
+            return "OCCLUSION_STATE_INVALID"
+        for other in windows:
+            if not isinstance(other, WindowDescriptor) or other.window_id == descriptor.window_id:
+                continue
+            other_z = other.z_order
+            if other_z is None:
+                continue
+            if isinstance(other_z, bool) or not isinstance(other_z, int) or other_z < 0:
+                return "OCCLUSION_STATE_INVALID"
+            if other_z >= z_order:
+                continue
+            if sel_bounds is None:
+                return "OCCLUDING_WINDOW_DETECTED"
+            other_bounds = _valid_bounds(other.bounds)
+            if other_bounds is None:
+                return "OCCLUDING_WINDOW_DETECTED"
+            if _rects_overlap(sel_bounds, other_bounds):
+                return "OCCLUDING_WINDOW_DETECTED"
         return None
 
     def _snapshot_block_reason(
@@ -758,6 +1038,7 @@ class ScreenObservationCollector:
             now_value = time.time() if now_ts is None else now_ts
             if isinstance(now_value, bool) or not isinstance(now_value, (int, float)) or not math.isfinite(now_value):
                 return self._block("INVALID_TIMESTAMP")
+            self._last_now_ts = float(now_value)
 
             # 2) Adapter gate: prep branch rejects live adapters; stubs stay offline/STOP.
             adapter_reason, adapter_detail = self._check_adapter()
@@ -777,6 +1058,14 @@ class ScreenObservationCollector:
                 if self._policy.require_live_lock_checker:
                     return self._block("LOCK_CHECKER_REQUIRED")
                 gate_kwargs = {"now_ts": now_ts}
+
+            # 3b) Sliding-window hourly/daily collection caps before any window call.
+            try:
+                rate_reason = self._rate_limiter.check(now_value)
+            except Exception:
+                return self._block("RATE_LIMITER_ERROR")
+            if rate_reason is not None:
+                return self._block(rate_reason)
 
             # 4) Window filter: enumerate, then accept only the bound single window.
             try:
@@ -800,6 +1089,14 @@ class ScreenObservationCollector:
                     descriptor_reason,
                     revoke_reason="WINDOW_CLOSED" if descriptor_reason == "WINDOW_CLOSED" else None,
                 )
+            # 4b) F-06/F-08/F-07 contract guards (identity binding, RDP/WTS session, Z-order).
+            for guard_reason in (
+                self._binding_block_reason(selected),
+                self._session_block_reason(selected),
+                self._occlusion_block_reason(selected, listing.windows),
+            ):
+                if guard_reason is not None:
+                    return self._block(guard_reason)
 
             # 5) Capture only the selected window through the adapter boundary.
             try:
@@ -872,6 +1169,10 @@ class ScreenObservationCollector:
                 return self._block(str(delivery.get("reason", "DELIVERY_BLOCKED")))
 
             self._delivered_count += 1
+            try:
+                self._rate_limiter.record(now_value)
+            except Exception:
+                return self._block("RATE_LIMITER_ERROR")
             self._last_fingerprint = fingerprint
             self._last_event_ts = now_value
             self._baseline = snapshot
@@ -889,13 +1190,18 @@ class ScreenObservationCollector:
 
 
 __all__ = [
+    "CollectionRateLimiter",
     "CollectorPolicy",
     "CollectorRunConfig",
+    "DAY_SECONDS",
     "DEFAULT_DEBOUNCE_SEC",
     "DEFAULT_MAX_DELIVERIES_PER_SESSION",
     "DEFAULT_MAX_ELEMENTS",
     "DEFAULT_MAX_OCR_LINES",
+    "DEFAULT_MAX_PER_DAY",
+    "DEFAULT_MAX_PER_HOUR",
     "DiscardingLocalSink",
+    "HOUR_SECONDS",
     "STOP_ENV_VAR_NAMES",
     "ScreenObservationCollector",
     "ensure_percent_safe_mask_binding",

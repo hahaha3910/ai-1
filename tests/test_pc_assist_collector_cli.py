@@ -974,5 +974,94 @@ class CollectorCliStaticGuardTests(unittest.TestCase):
         self.assertIs(parsed["live_request"], False)
 
 
+class CollectorCliHardeningTests(CliTestBase):
+    """PKL3-RP-059 F-04..F-08 CLI status/dry-run metadata and custom STOP markers."""
+
+    def test_status_reports_hardening_metadata(self):
+        payload = collector_cli.build_status(work_dir=str(self.work_dir))
+        stop = payload["stop"]
+        self.assertIs(stop["custom_stop_file_present"], False)
+        self.assertIs(stop["stop_file_config_present"], False)
+        self.assertIs(stop["stop_file_config_valid"], True)
+        self.assertIsNone(stop["stop_file_config_error"])
+        self.assertEqual(stop["configured_stop_file"], "STOP")
+
+        policy = payload["policy"]
+        self.assertEqual(policy["max_per_hour"], collector_module.DEFAULT_MAX_PER_HOUR)
+        self.assertEqual(policy["max_per_day"], collector_module.DEFAULT_MAX_PER_DAY)
+        self.assertIs(policy["require_window_binding"], False)
+        self.assertIs(policy["require_console_session"], False)
+        self.assertEqual(policy["custom_stop_config_file"], "config.json")
+        self.assertEqual(policy["secondary_stop_markers"], ["HALT"])
+
+        hardening = payload["hardening"]
+        self.assertIs(hardening["f04_custom_stop_file"]["offline_supported"], True)
+        self.assertIs(hardening["f05_rate_caps"]["offline_supported"], True)
+        for key in ("f06_window_binding", "f07_z_order_occlusion", "f08_remote_session"):
+            self.assertIs(hardening[key]["contract_supported"], True)
+            self.assertIs(hardening[key]["os_acquisition"], False)
+            self.assertEqual(hardening[key]["reason"], "REAL_WINDOWS_ADAPTER_REQUIRED")
+
+        caps = payload["adapter"]["hardening_capabilities"]
+        self.assertIs(caps["window_binding_os_acquisition"], False)
+        self.assertIs(caps["z_order_occlusion_os_acquisition"], False)
+        self.assertIs(caps["remote_session_os_acquisition"], False)
+        self.assertEqual(caps["os_capture_calls"], 0)
+
+    def test_halt_and_config_stop_file_flow_through_status_and_dry_run(self):
+        halt = self.work_dir / "HALT"
+        halt.write_text("{}", encoding="utf-8")
+        payload = collector_cli.build_status(work_dir=str(self.work_dir))
+        self.assertIs(payload["stop"]["custom_stop_file_present"], True)
+        self.assertIs(payload["stop"]["host_stop_signal_active"], True)
+        dry = collector_cli.run_synthetic_dry_run(work_dir=str(self.work_dir))
+        self.assertEqual(dry["delivered"], 0)
+        self.assertEqual(dry["debounced"], 0)
+        self.assertIs(dry["all_steps_passed"], False)
+        self.assertIs(dry["host_stop_signal_active"], True)
+        for step in dry["steps"]:
+            self.assertEqual(step["adapter_list_calls"], 0, step["step"])
+            self.assertEqual(step["adapter_capture_calls"], 0, step["step"])
+            self.assertTrue(all(status in ("BLOCKED", "CONSENT_REVOKED") for status in step["actual_statuses"]))
+        halt.unlink()
+
+        (self.work_dir / "config.json").write_text(json.dumps({"stop_file": "CUSTOM_HALT"}), encoding="utf-8")
+        payload2 = collector_cli.build_status(work_dir=str(self.work_dir))
+        self.assertIs(payload2["stop"]["custom_stop_file_present"], False)
+        self.assertIs(payload2["stop"]["stop_file_config_present"], True)
+        self.assertEqual(payload2["stop"]["configured_stop_file"], "CUSTOM_HALT")
+        (self.work_dir / "CUSTOM_HALT").write_text("stop", encoding="utf-8")
+        payload3 = collector_cli.build_status(work_dir=str(self.work_dir))
+        self.assertIs(payload3["stop"]["custom_stop_file_present"], True)
+        self.assertIs(payload3["stop"]["host_stop_signal_active"], True)
+
+        (self.work_dir / "CUSTOM_HALT").unlink()
+        (self.work_dir / "config.json").write_text("{broken", encoding="utf-8")
+        payload4 = collector_cli.build_status(work_dir=str(self.work_dir))
+        self.assertIs(payload4["stop"]["stop_file_config_valid"], False)
+        self.assertEqual(payload4["stop"]["stop_file_config_error"], "CONFIG_CORRUPT")
+        self.assertIs(payload4["stop"]["custom_stop_file_present"], True)
+        self.assertIs(payload4["stop"]["host_stop_signal_active"], True)
+
+        (self.work_dir / "config.json").unlink()
+        (self.work_dir / "HALT").write_text("{}", encoding="utf-8")
+        completed = self._run_cli("--status", "--json", "--work-dir", str(self.work_dir))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        data = json.loads(completed.stdout)
+        self.assertIs(data["stop"]["custom_stop_file_present"], True)
+        self.assertIs(data["stop"]["host_stop_signal_active"], True)
+        self.assertEqual(data["adapter"]["os_capture_calls"], 0)
+        self.assertEqual(data["guards"]["file_writes"], 0)
+        self.assertEqual(sorted(path.name for path in self.work_dir.iterdir()), ["HALT"])
+
+        completed_dry = self._run_cli("--dry-run-synthetic", "--json", "--work-dir", str(self.work_dir))
+        self.assertEqual(completed_dry.returncode, 0, completed_dry.stderr)
+        dry_payload = json.loads(completed_dry.stdout)
+        self.assertEqual(dry_payload["delivered"], 0)
+        self.assertIs(dry_payload["all_steps_passed"], False)
+        self.assertIs(dry_payload["host_stop_signal_active"], True)
+        self.assertEqual(sorted(path.name for path in self.work_dir.iterdir()), ["HALT"])
+
+
 if __name__ == "__main__":
     unittest.main()
