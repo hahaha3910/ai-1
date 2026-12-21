@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,6 +64,8 @@ AGENT_HEADER = ["agent_id", "display_name", "role", "connection_type", "is_conne
 
 # Same eight rules as SENSITIVE_PATTERNS in command-center-mobile/app.js.
 # The app blocks import when any of them matches the snapshot text.
+# JS `\b` is ASCII-only ([A-Za-z0-9_]); Python's `\b` treats Korean as a word character,
+# so the two `\b` rules are written here with equivalent ASCII lookarounds.
 APP_JS_PATTERNS = {
     "api-key": r"AIza[0-9A-Za-z_\-]{16,}",
     "github-token": r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}",
@@ -70,8 +73,8 @@ APP_JS_PATTERNS = {
     "bearer": r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}",
     "slack-token": r"xox[baprs]-[0-9A-Za-z\-]{10,}",
     "email": r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-    "phone-kr": r"\b01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}\b",
-    "long-token": r"\b(?=[A-Za-z0-9_\-]{32,}\b)(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}\b",
+    "phone-kr": r"(?<![A-Za-z0-9_])01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}(?![A-Za-z0-9_])",
+    "long-token": r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_])",
 }
 
 DANGEROUS_KEYS = {"__proto__", "constructor", "prototype"}
@@ -294,6 +297,27 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(exporter.detect_mode("export.txt", json_text), "json")
         self.assertEqual(len(exporter.parse_rows(csv_text, "auto", source_name="x.txt")), 1)
 
+    def test_csv_field_over_limit_raises_export_error(self):
+        text = "id,status,instruction\nT-1,OPEN," + ("A" * 200000) + "\n"
+        with self.assertRaises(exporter.ExportError) as ctx:
+            exporter.parse_rows(text, "csv")
+        self.assertIn("CSV", str(ctx.exception))
+        self.assertNotIn("AAAA", str(ctx.exception))
+
+    def test_cr_only_csv_parses(self):
+        rows = exporter.parse_rows("id,status,instruction\rT-1,OPEN,값\rT-2,DONE,b\r", "csv")
+        self.assertEqual([r["id"] for r in rows], ["T-1", "T-2"])
+        self.assertEqual(rows[0]["instruction"], "값")
+        self.assertEqual(rows[1]["status"], "DONE")
+
+    def test_lone_surrogate_fails_closed(self):
+        parsed = exporter.parse_rows('[{"id":"T1","status":"OPEN","instruction":"x\\ud800y"}]', "json")
+        snap = exporter.build_snapshot(parsed, None, generated_at=NOW)
+        with self.assertRaises(exporter.ExportError):
+            exporter.serialize_snapshot(snap)
+        with self.assertRaises(exporter.ExportError):
+            exporter.parse_rows("id,status\nT-1,\ud800\n", "csv")
+
     def test_empty_inputs_fail_closed(self):
         with self.assertRaises(exporter.ExportError):
             exporter.parse_rows("", "csv")
@@ -347,6 +371,66 @@ class ParsingTests(unittest.TestCase):
 
 
 class RedactionTests(unittest.TestCase):
+    def test_redaction_rules_use_ascii_word_boundaries_not_python_unicode_b(self):
+        for kind, pattern in exporter._SENSITIVE_RULES + exporter._APP_PARITY_RULES:
+            self.assertNotIn(r"\b", pattern.pattern, kind)
+        rules = dict(exporter._APP_PARITY_RULES)
+        self.assertIn("(?<![A-Za-z0-9_])", rules["phone-kr"].pattern)
+        self.assertIn("(?![A-Za-z0-9_])", rules["phone-kr"].pattern)
+        self.assertIn("(?<![A-Za-z0-9_])", rules["long-token"].pattern)
+        self.assertIn("(?![A-Za-z0-9_])", rules["long-token"].pattern)
+
+    def test_korean_adjacent_sk_key_and_bearer_are_redacted(self):
+        secrets = _secret_values()
+        bearer = "Bea" + "rer" + " " + "a1b2c3d4e5f6g7h8"
+        snap, text = _export_text(
+            [
+                _task_row(id="T-KR-SK", instruction="토큰" + secrets["sk"]),
+                _task_row(id="T-KR-BEARER", instruction="값" + bearer),
+            ]
+        )
+        self.assertNotIn(secrets["sk"], text)
+        self.assertNotIn("a1b2c3d4e5f6g7h8", text)
+        self.assertIn("[REDACTED]", text)
+        self.assertEqual(snap["meta"]["redactedCount"], 2)
+        self.assertEqual(exporter.scan_sensitive_text(text), [])
+        self.assertEqual(_app_scan(text), [])
+
+    def test_korean_adjacent_long_tokens_are_masked_for_app_parity(self):
+        lowent = "A" * 30 + "1234"
+        digits = "1" * 40
+        cases = [
+            ("leading_low_entropy", "값" + lowent, lowent),
+            ("leading_all_digits", "번호" + digits, digits),
+            ("trailing_low_entropy", lowent + "값", lowent),
+            ("space_control", "값 " + lowent, lowent),
+        ]
+        for label, instruction, token in cases:
+            snap, text = _export_text([_task_row(id="T-KR-TOK", instruction=instruction)])
+            self.assertNotIn(token, text, label)
+            self.assertIn("[REDACTED]", text, label)
+            self.assertGreaterEqual(snap["meta"]["redactedCount"], 1, label)
+            self.assertEqual(exporter.scan_sensitive_text(text), [], label)
+            self.assertEqual(_app_scan(text), [], label)
+
+    def test_email_redaction_is_linear_and_has_no_partial_leak(self):
+        start = time.perf_counter()
+        redacted, count = exporter.redact_text("a" * 100000)
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(redacted, "a" * 100000)
+        self.assertEqual(count, 0)
+
+        start = time.perf_counter()
+        redacted, _count = exporter.redact_text("a" * 30000 + "@" + "b" * 30000)
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(redacted, "a" * 30000 + "@" + "b" * 30000)
+
+        long_local = "a" * 100 + "@example.com"
+        redacted, count = exporter.redact_text(long_local)
+        self.assertEqual(redacted, "[REDACTED]")
+        self.assertEqual(count, 1)
+        self.assertEqual(_app_scan(redacted), [])
+
     def test_redacts_all_sensitive_kinds(self):
         secrets = _secret_values()
         task_rows = [
@@ -534,6 +618,12 @@ class TimeAndStaleTests(unittest.TestCase):
         self.assertEqual(exporter.normalize_status("blocked"), "BLOCKED")
         self.assertEqual(exporter.normalize_status("open"), "OPEN")
         self.assertEqual(exporter.normalize_status("보류"), "보류")
+        self.assertEqual(exporter.normalize_status("DONE (2026-12-20 17:04 KST)"), "DONE")
+        self.assertEqual(exporter.normalize_status("DONE — 검증 완료"), "DONE")
+        self.assertEqual(exporter.normalize_status("OPEN (대기)"), "OPEN")
+        self.assertEqual(exporter.normalize_status("IN_PROGRESS — 2/3"), "IN_PROGRESS")
+        self.assertEqual(exporter.normalize_status("BLOCKED: 승인 대기"), "BLOCKED")
+        self.assertEqual(exporter.normalize_status("DONE_1"), "DONE_1")
 
 
 class AggregationTests(unittest.TestCase):
@@ -624,6 +714,45 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(agent["name"], "피클 1")
         self.assertEqual(agent["role"], "주 연구 실행")
         self.assertEqual(agent["note"], "연결 확인")
+
+    def test_annotated_status_counts_as_its_leading_status(self):
+        task_rows = [
+            _task_row(id="T-A", status="DONE (2026-12-20 17:04 KST)", to_ai="agent-a", created_at="2026-12-21T09:00:00+09:00"),
+            _task_row(id="T-B", status="DONE — 검증 완료", to_ai="agent-a", created_at="2026-12-21T10:00:00+09:00"),
+            _task_row(id="T-C", status="OPEN (대기)", to_ai="agent-a", created_at="2026-12-21T11:00:00+09:00"),
+        ]
+        snap, text = _export_text(task_rows, None)
+        by_status = snap["aggregates"]["tasks"]["byStatus"]
+        self.assertEqual(by_status, {"OPEN": 1, "IN_PROGRESS": 0, "BLOCKED": 0, "DONE": 2, "OTHER": 0})
+        agent = {a["id"]: a for a in snap["aggregates"]["agents"]}["agent-a"]
+        self.assertEqual(agent["counts"], {"OPEN": 1, "IN_PROGRESS": 0, "BLOCKED": 0, "DONE": 2})
+        self.assertEqual({t["status"] for t in snap["tasks"]}, {"DONE", "OPEN"})
+        self.assertEqual({a["id"]: a["state"] for a in snap["agents"]}["agent-a"], "waiting")
+        self.assertEqual(_app_scan(text), [])
+
+    def test_agent_cap_30_applies_to_agents_and_aggregates(self):
+        task_rows = [_task_row(id=f"T-{i:02d}", status="OPEN", to_ai=f"agent-{i:02d}") for i in range(35)]
+        snap, text = _export_text(task_rows, None)
+        self.assertEqual(snap["meta"]["itemLimits"]["agents"], 30)
+        self.assertEqual(len(snap["agents"]), 30)
+        self.assertEqual(len(snap["aggregates"]["agents"]), 30)
+        self.assertEqual([a["id"] for a in snap["agents"]], [a["id"] for a in snap["aggregates"]["agents"]])
+        self.assertEqual(snap["agents"][0]["id"], "agent-00")
+        self.assertEqual(snap["agents"][-1]["id"], "agent-29")
+        self.assertEqual(snap["aggregates"]["tasks"]["total"], 35)
+        self.assertEqual(snap["meta"]["sourceRowCounts"]["tasks"], 35)
+        self.assertEqual(_app_scan(text), [])
+
+    def test_snapshot_size_guard_still_fails_closed_for_oversized_snapshot(self):
+        # 항목 상한(20/30/200/200)이 적용된 뒤에도 최종 스냅샷 크기 검사는 방어선으로 남는다.
+        snap = exporter.build_snapshot([_task_row(id="T-1")], None, generated_at=NOW)
+        snap["messages"] = [
+            {"id": f"M-{i:04d}", "time": "", "sender": "x", "subject": "", "text": "가" * 400}
+            for i in range(1500)
+        ]
+        with self.assertRaises(exporter.ExportError) as ctx:
+            exporter.serialize_snapshot(snap)
+        self.assertIn("상한", str(ctx.exception))
 
     def test_tracks_aggregate_by_research_id(self):
         task_rows = [
@@ -1031,6 +1160,39 @@ class CliTests(unittest.TestCase):
             result = _run_cli("--tasks", str(tasks))
         self.assertEqual(result.returncode, 2)
 
+    def test_csv_field_over_limit_fails_closed_exit2_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / "bigfield.csv"
+            out = Path(tmp) / "snapshot.json"
+            tasks.write_text("id,status,instruction\nT-1,OPEN," + ("A" * 200000) + "\n", encoding="utf-8")
+            result = _run_cli("--tasks", str(tasks), "--out", str(out))
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("오류:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse(out.exists())
+
+    def test_cr_only_csv_cli_parses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / "tasks.csv"
+            tasks.write_bytes("id,status,instruction\rT-1,OPEN,값\rT-2,DONE,b\r".encode("utf-8"))
+            result = _run_cli("--tasks", str(tasks), "--now", NOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        snap = json.loads(result.stdout)
+        self.assertEqual({t["id"] for t in snap["tasks"]}, {"T-1", "T-2"})
+
+    def test_lone_surrogate_json_fails_closed_exit2_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / "surrogate.json"
+            out = Path(tmp) / "snapshot.json"
+            tasks.write_text('[{"id":"T1","status":"OPEN","instruction":"x\\ud800y"}]', encoding="utf-8")
+            result = _run_cli("--tasks", str(tasks), "--out", str(out))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("오류:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(out.exists())
+
     def test_protected_output_path_refused_and_base_sample_untouched(self):
         before = hashlib.sha256(SAMPLE.read_bytes()).hexdigest()
         for force in (False, True):
@@ -1094,6 +1256,9 @@ class DocumentationTests(unittest.TestCase):
             "네트워크",
             "추정 진행률",
             "command-center-mobile.snapshot.v1",
+            "131,072",
+            "서로게이트",
+            "ASCII",
         ):
             self.assertIn(keyword, text, keyword)
         self.assertNotRegex(text, r"https?://")

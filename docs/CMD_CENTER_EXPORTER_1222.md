@@ -4,6 +4,7 @@
 - 브랜치: `feat/cmd-center-exporter-1222` (베이스 `feat/command-center-mobile-1222@b5ae64d`, `origin/main@0bddb7a` 무변경)
 - 구현: `tools/export_command_center_snapshot.py` · 테스트: `tests/test_cmd_center_exporter.py`
 - 대상 앱: `command-center-mobile/` (기존 파일은 수정하지 않음)
+- 보강: `PKL3-RP-078` 지적 해소 — P2 `F-01`(Python `\b` vs JS `\b`), P3 `F-02`(상태 주석 정규화)·`F-03`(미포착 예외 3경로)·`F-04`(agents 30명 상한), 관찰 `E-24`(이메일 정규식 O(n²))
 
 ## 목표와 경계
 
@@ -80,7 +81,8 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 ## 입력 형식
 
 - **CSV / TSV**: 첫 비어 있지 않은 줄을 헤더로 본다. BOM 허용, 따옴표 안 쉼표 처리.
-  데이터 행이 0개(빈 파일·헤더만 있음)이면 오류로 멈춘다.
+  CRLF(`\r\n`)·LF(`\n`)·CR-only(`\r`) 줄바꿈을 모두 읽는다. 데이터 행이 0개(빈 파일·헤더만 있음)이면
+  오류로 멈춘다. 셀 하나가 131,072자를 넘으면 `csv.Error`를 `ExportError`로 바꿔 종료 코드 2로 멈춘다.
 - **JSON**: 행 객체의 배열, 또는 `{"tasks": [...]}` · `{"messages": [...]}` · `{"rows": [...]}`
   같은 객체. `--tasks`/`--messages` 파일 이름 힌트로 `tasks`/`messages` 키를 고른다.
 - 헤더 이름은 소문자·밑줄로 정규화한다(`Task ID` → `task_id`).
@@ -97,7 +99,7 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 | `research_id` | `tracks[]` 그룹 키, `tasks[].research_id` |
 | `task_type` | `tasks[].task_type` |
 | `instruction` | `tasks[].title` (160자 상한) |
-| `status` (필수) | `tasks[].status` — `OPEN` · `IN_PROGRESS` · `BLOCKED` · `DONE`로 정규화 |
+| `status` (필수) | `tasks[].status` — `OPEN` · `IN_PROGRESS` · `BLOCKED` · `DONE`로 정규화. `DONE (2026-12-20 17:04 KST)`·`DONE — 검증 완료`처럼 뒤에 주석이 붙으면 선행 토큰이 정규 상태일 때 그 값으로 접는다 |
 | `priority`, `output_ref`, `parent_task_id`, `depth` | 스냅샷에 넣지 않음 |
 
 ### MESSAGES 시트 열 (9열 규격)
@@ -165,13 +167,19 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 - `schema`·`generated_at`은 앱이 실제로 읽는 정식 필드다. `schemaVersion`·`generatedAt`은 같은
   값의 별칭이며, `staleThresholdHours`는 72다.
 - 앱의 항목 상한과 맞춰 `tracks` 20 · `agents` 30 · `tasks` 200 · `messages` 200개까지만
-  싣는다. 목록이 잘려도 `aggregates`는 입력 전체 기준으로 센다.
+  싣는다. `agents`와 `aggregates.agents` 모두 같은 id 정렬 순서로 30명에서 자른다(나머지 AI는
+  싣지 않지만 `aggregates.tasks`·`meta.sourceRowCounts`는 입력 전체 기준이다). 목록이 잘려도
+  `aggregates.tasks`·`aggregates.messages`는 입력 전체 기준으로 센다.
 - `tracks[].branch`·`commit`은 TASK 시트에 없으므로 비운다(임의로 만들지 않음).
 - `aggregates.agents`는 AI id를 맵 키가 아닌 `id` 값으로 둔 **목록**이다(입력에서 온 id가
   위험한 키가 되지 않게).
 
 ## 집계 규칙
 
+- **상태 정규화**: 앞뒤 공백·대소문자·`-`/공백을 다듬고, `INPROGRESS`·`IN-PROGRESS`·`in progress`는
+  `IN_PROGRESS`로 본다. 뒤에 괄호·대시·콜론 주석이 붙은 값은 선행 토큰(`[A-Z_]+`)이
+  `OPEN`/`IN_PROGRESS`/`BLOCKED`/`DONE`일 때만 그 정규 상태로 접는다(`DONE (시각)` → `DONE`).
+  그 밖의 미지 상태(`DONE_1`, `보류` 등)는 원문을 유지한다.
 - **AI별 상태 건수**: `to_ai`가 그 AI인 TASK의 `status`를 `OPEN` / `IN_PROGRESS` / `BLOCKED` /
   `DONE`으로 세어 `agents[].task_counts`와 `aggregates.agents[].counts`에 기록한다.
 - **AI 상태(`state`)**: `IN_PROGRESS`가 있으면 `working`, 없고 `BLOCKED`가 있으면 `blocked`,
@@ -196,9 +204,17 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
    - 개인키 헤더(`-----BEGIN … PRIVATE KEY-----`)
    - 이메일, 한국 휴대폰 번호(`01x` 형식)
    - 32자+ 고엔트로피 토큰(섀넌 엔트로피 3.0 이상)과, 앱이 차단하는 32자+ 숫자 포함 토큰
+   - **경계 규칙**: JS 정규식의 `\b`는 ASCII 단어문자(`[A-Za-z0-9_]`) 기준이다. Python `\b`는
+     한글을 단어문자로 보아 경계가 달라지므로(`토큰sk-...`·`값AAAA...1234` 같은 한영 혼합),
+     비밀·토큰 경계는 JS `\b`와 동치인 `(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])`로 통일했다.
+   - **이메일 성능**: `@`가 없는 필드는 이메일 규칙을 건너뛴다. 선행 경계 고정 + 로컬파트
+     상한 64자(64자 초과 로컬파트는 별도 분기로 끝까지 마스킹) + possessive 수량자로 긴 필드의
+     O(n²) 백트래킹을 막는다.
 2. **앱 차단 패턴 0 보장**: 직렬화한 최종 JSON을 `command-center-mobile/app.js`의
    `scanSensitiveText`와 같은 규칙으로 다시 훑어 하나라도 남으면 출력을 중단한다. 그래서
-   변환 결과는 앱의 민감정보 차단에 걸리지 않는다.
+   변환 결과는 앱의 민감정보 차단에 걸리지 않는다. app.js의 패턴 중 `\b`를 쓰는 `phone-kr`·
+   `long-token` 두 종은 JS `\b`(ASCII 경계)와 의미가 같도록 Python 쪽에서 ASCII lookaround로
+   옮겨 적었으며, 나머지 6종은 원문 그대로다.
 3. **프로토타입 오염 키 차단**: `__proto__`, `constructor`, `prototype` 키는 CSV·TSV 헤더와
    JSON 객체 어느 깊이에서든 읽는 즉시 버린다. 입력이 어떤 AI id를 값으로 가져도 출력에서는
    맵 키로 쓰지 않는다.
@@ -206,9 +222,10 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
    무변경). 이미 있는 파일은 `--force` 없이 덮어쓰지 않는다.
 5. **원자적 쓰기**: 임시 파일에 쓰고 `os.replace`로 바꾼다. 실패하면 기존 출력 파일도 그대로다.
 6. **fail-closed**: 입력 없음, 빈 파일, 헤더만 있음, 잘못된 JSON, 필수 열(`id`·`status`·
-   `msg_id`)이나 값 누락, 5MB 초과 입력, 해석 불가능한 `--now`, `--sample`과 파일 옵션 혼용은
-   모두 종료 코드 2로 멈추고 아무것도 쓰지 않는다. JSON 문법 오류 메시지는 줄·열만 알리고
-   원문을 노출하지 않는다.
+   `msg_id`)이나 값 누락, 5MB 초과 입력, 해석 불가능한 `--now`, `--sample`과 파일 옵션 혼용,
+   CSV/TSV 셀 131,072자 초과(`csv.Error`), JSON lone surrogate(`\ud800` — 서로게이트, UTF-8 인코딩 불가)는
+   모두 `ExportError`로 바꿔 종료 코드 2로 멈추고 아무것도 쓰지 않는다(트레이스백 없음).
+   JSON 문법 오류 메시지는 줄·열만 알리고 원문을 노출하지 않는다.
 7. **길이 상한**: 앱과 같은 필드 상한(id 80, 제목 160, 본문 400자 등)으로 자른다.
 
 ## 검증
@@ -223,7 +240,8 @@ python3 -m unittest tests.test_security -v
 테스트는 CSV·TSV·JSON 파싱, `sample_snapshot.json` 스키마 호환, 민감정보 종류별 레닥션,
 프로토타입 오염 키 무시, 72시간 경계 stale 판정, 집계 정확성, 항목 상한, CLI `--help` ·
 파일 입출력 · 빈 입력/오류 fail-closed, 보호 경로·기존 파일 보호를 확인한다.
-증거 로그는 `work/cmd-center-exporter-1222/`에 남긴다.
+증거 로그는 `work/cmd-center-exporter-1222/`(초기 구현)와 `work/cmd-center-exporter-fix-1222/`
+(P2/P3 보강)에 남긴다.
 
 ## 한계
 
@@ -234,3 +252,6 @@ python3 -m unittest tests.test_security -v
   새 스냅샷을 만들려면 이 스크립트를 다시 실행해야 한다.
 - TASK 시트에 없는 브랜치·커밋·게이트 세부는 비워 둔다. 추정 진행률·점수·예측은 만들지 않는다.
 - AI id는 시트에 적힌 문자열 그대로 쓴다(대소문자 별칭을 합치지 않는다).
+- 항목 상한(`tracks` 20 · `agents` 30 · `tasks` 200 · `messages` 200)과 필드 길이 상한이 모두
+  적용된 정상 경로에서는 출력이 앱 입력 상한(500,000자 / 1.5MB) 아래로 유지된다. 스냅샷 크기
+  검사는 직접 만든 스냅샷 등에 대비한 방어선으로 남는다.

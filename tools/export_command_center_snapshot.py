@@ -53,6 +53,24 @@ STATUS_ORDER = ("OPEN", "IN_PROGRESS", "BLOCKED", "DONE")
 UNASSIGNED_TRACK = "UNASSIGNED"
 MIN_TOKEN_ENTROPY = 3.0
 
+# JS 정규식의 `\b`는 ASCII 단어문자([A-Za-z0-9_]) 기준이다. Python의 `\b`는 유니코드
+# `\w`(한글 포함) 기준이라 '토큰sk-...'처럼 한글에 붙은 비밀이나 토큰에서 경계가 사라진다.
+# 그래서 비밀/토큰 경계는 JS `\b`와 동치인 ASCII lookaround로 통일한다.
+_ASCII_WORD_START = r"(?<![A-Za-z0-9_])"
+_ASCII_WORD_END = r"(?![A-Za-z0-9_])"
+
+# 이메일 로컬파트 상한(RFC 5321: 64자). `@`가 없는 텍스트는 이메일 규칙을 건너뛴다.
+EMAIL_LOCAL_PART_MAX = 64
+_EMAIL_LOCAL_CHARS = r"A-Za-z0-9._%+\-"
+# 선행 경계 고정 + possessive 로컬파트로 O(n²) 백트래킹을 막는다. 64자를 넘는 로컬파트도
+# 별도 분기로 끝까지 마스킹하므로 앱(app.js)이 차단할 패턴이 남지 않는다.
+_EMAIL_PATTERN_SRC = (
+    r"(?<![A-Za-z0-9._%+\-])"
+    + r"(?:[" + _EMAIL_LOCAL_CHARS + r"]{1," + str(EMAIL_LOCAL_PART_MAX) + r"}+"
+    + r"|[" + _EMAIL_LOCAL_CHARS + r"]{" + str(EMAIL_LOCAL_PART_MAX + 1) + r",}+)"
+    + r"@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
+)
+
 # 앱(app.js)이 그대로 쓰는 길이 상한과 맞춘다.
 _LEN = {
     "id": 80,
@@ -82,16 +100,21 @@ class ExportError(ValueError):
 
 _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("bearer", re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._\-]{16,}")),
-    ("api-key-sk", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
+    ("bearer", re.compile(r"(?i)" + _ASCII_WORD_START + r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}")),
+    ("api-key-sk", re.compile(_ASCII_WORD_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
     ("google-api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
     (
         "github-token",
         re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"),
     ),
     ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
-    ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")),
-    ("phone-kr", re.compile(r"(?<![0-9])01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}(?![0-9])")),
+    ("email", re.compile(_EMAIL_PATTERN_SRC)),
+    (
+        "phone-kr",
+        re.compile(
+            _ASCII_WORD_START + r"01[016789][\-\s.]?[0-9]{3,4}[\-\s.]?[0-9]{4}" + _ASCII_WORD_END
+        ),
+    ),
 )
 
 # 32자 이상 토큰. 앱의 long-token 규칙과 같은 문자 집합을 쓰되, 여기서는 엔트로피를 본다.
@@ -107,17 +130,26 @@ _LONG_TOKEN_RE = re.compile(
 # 앱이 불러오기를 차단하는 패턴이 스냅샷에 하나라도 남으면 안 되기 때문이다.
 _APP_PARITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api-key", re.compile(r"AIza[0-9A-Za-z_\-]{16,}")),
-    ("api-key-sk", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
+    ("api-key-sk", re.compile(_ASCII_WORD_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{16,}")),
     ("github-token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[0-9A-Za-z_]{16,}")),
     ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("bearer", re.compile(r"Bearer[ \t]+[A-Za-z0-9._\-]{16,}")),
     ("slack-token", re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}")),
-    ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")),
-    ("phone-kr", re.compile(r"\b01[016789][\-\s.]?\d{3,4}[\-\s.]?\d{4}\b")),
+    ("email", re.compile(_EMAIL_PATTERN_SRC)),
+    (
+        "phone-kr",
+        re.compile(
+            _ASCII_WORD_START + r"01[016789][\-\s.]?[0-9]{3,4}[\-\s.]?[0-9]{4}" + _ASCII_WORD_END
+        ),
+    ),
     (
         "long-token",
         re.compile(
-            r"\b(?=[A-Za-z0-9_\-]{32,}\b)(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{32,}\b"
+            _ASCII_WORD_START
+            + r"(?=[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_]))"
+            r"(?=[A-Za-z0-9_\-]*[0-9])"
+            r"[A-Za-z0-9_\-]{32,}"
+            + _ASCII_WORD_END
         ),
     ),
 )
@@ -167,12 +199,16 @@ def redact_text(value: Any) -> tuple[str, int]:
     """
     text = _to_text(value)
     total = 0
-    for _kind, pattern in _SENSITIVE_RULES:
+    for kind, pattern in _SENSITIVE_RULES:
+        if kind == "email" and "@" not in text:
+            continue
         text, n = pattern.subn(REDACTED, text)
         total += n
     text, n = _redact_long_tokens(text)
     total += n
-    for _kind, pattern in _APP_PARITY_RULES:
+    for kind, pattern in _APP_PARITY_RULES:
+        if kind == "email" and "@" not in text:
+            continue
         text, n = pattern.subn(REDACTED, text)
         total += n
     return text, total
@@ -181,7 +217,9 @@ def redact_text(value: Any) -> tuple[str, int]:
 def _sweep_text(text: str) -> tuple[str, int]:
     """직렬화된 JSON 전체에 앱과 동일한 규칙을 적용한다(앱 차단 패턴 0 보장)."""
     total = 0
-    for _kind, pattern in _APP_PARITY_RULES:
+    for kind, pattern in _APP_PARITY_RULES:
+        if kind == "email" and "@" not in text:
+            continue
         text, n = pattern.subn(REDACTED, text)
         total += n
     return text, total
@@ -192,6 +230,8 @@ def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
     src = _to_text(text)
     findings: list[dict[str, Any]] = []
     for kind, pattern in _APP_PARITY_RULES:
+        if kind == "email" and "@" not in src:
+            continue
         for match in pattern.finditer(src):
             token = match.group(0)
             if token == "":
@@ -412,34 +452,41 @@ def _parse_json_rows(text: str, source_name: str) -> list[dict[str, str]]:
 def _parse_delimited_rows(text: str, mode: str, source_name: str) -> list[dict[str, str]]:
     delimiter = "\t" if mode == "tsv" else ","
     body = text.lstrip("\ufeff")
-    reader = csv.reader(io.StringIO(body), delimiter=delimiter)
+    # newline=""이어야 CR-only(\r) 줄바꿈도 csv 모듈이 정상적으로 나눈다.
+    reader = csv.reader(io.StringIO(body, newline=""), delimiter=delimiter)
     header: list[str | None] | None = None
     rows: list[dict[str, str]] = []
-    for raw_row in reader:
-        if not raw_row or all((cell or "").strip() == "" for cell in raw_row):
-            continue
-        if header is None:
-            header = []
-            seen: set[str] = set()
-            for cell in raw_row:
-                if _is_dangerous_key(cell):
-                    header.append(None)
-                    continue
-                key = normalize_key(cell)
-                if not key or key in DANGEROUS_KEYS or key in seen:
-                    header.append(None)
-                    continue
-                seen.add(key)
-                header.append(key)
-            if not any(header):
-                raise ExportError("헤더 행이 비어 있습니다.")
-            continue
-        row: dict[str, str] = {}
-        for i, key in enumerate(header):
-            if key is None or i >= len(raw_row):
+    try:
+        for raw_row in reader:
+            if not raw_row or all((cell or "").strip() == "" for cell in raw_row):
                 continue
-            row[key] = (raw_row[i] or "").strip()
-        rows.append(row)
+            if header is None:
+                header = []
+                seen: set[str] = set()
+                for cell in raw_row:
+                    if _is_dangerous_key(cell):
+                        header.append(None)
+                        continue
+                    key = normalize_key(cell)
+                    if not key or key in DANGEROUS_KEYS or key in seen:
+                        header.append(None)
+                        continue
+                    seen.add(key)
+                    header.append(key)
+                if not any(header):
+                    raise ExportError("헤더 행이 비어 있습니다.")
+                continue
+            row: dict[str, str] = {}
+            for i, key in enumerate(header):
+                if key is None or i >= len(raw_row):
+                    continue
+                row[key] = (raw_row[i] or "").strip()
+            rows.append(row)
+    except csv.Error:
+        # 셀 131,072자 초과 등 csv 모듈 오류는 fail-closed(ExportError → 종료 코드 2)로 바꾼다.
+        raise ExportError(
+            "CSV/TSV 구문 오류로 변환을 중단했습니다(셀 길이 상한 초과 또는 잘못된 줄바꿈·따옴표)."
+        ) from None
     if header is None:
         raise ExportError("입력이 비어 있습니다.")
     if not rows:
@@ -451,7 +498,11 @@ def parse_rows(text: str, mode: str = "auto", *, source_name: str = "") -> list[
     """CSV/TSV/JSON 텍스트를 정규화된 행 목록으로 바꾼다."""
     if not isinstance(text, str):
         raise ExportError("입력은 텍스트여야 합니다.")
-    if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
+    try:
+        encoded_len = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ExportError("입력에 UTF-8로 인코딩할 수 없는 문자(서로게이트 코드포인트)가 있습니다.") from None
+    if encoded_len > MAX_INPUT_BYTES:
         raise ExportError("입력이 너무 큽니다(최대 5MB).")
     eff_mode = detect_mode(source_name, text) if mode == "auto" else mode
     if eff_mode == "json":
@@ -483,8 +534,13 @@ def normalize_status(value: Any) -> str:
     raw = re.sub(r"[\s\-]+", "_", raw).strip("_")
     if raw == "INPROGRESS":
         return "IN_PROGRESS"
-    if raw == "IN_PROGRESS":
-        return "IN_PROGRESS"
+    # 'DONE (2026-12-20 17:04 KST)', 'DONE — 검증 완료'처럼 상태 뒤에 주석이 붙으면
+    # 선행 토큰이 정규 상태(OPEN/IN_PROGRESS/BLOCKED/DONE)일 때만 그 값으로 접는다.
+    leading = re.match(r"([A-Z_]+)(?![A-Za-z0-9_])", raw)
+    if leading:
+        token = leading.group(1).strip("_")
+        if token in STATUS_ORDER:
+            return token
     return raw
 
 
@@ -728,6 +784,11 @@ def build_snapshot(
             }
         )
 
+    # 앱(app.js)의 항목 상한과 맞춰 agents·aggregates.agents 모두 30명에서 자른다(같은 id 정렬 순서).
+    agent_limit = MAX_ITEMS["agents"]
+    agents_out = agents_out[:agent_limit]
+    agent_aggregates = agent_aggregates[:agent_limit]
+
     # --- 트랙: TASK의 research_id별 상태 건수 집계 (브랜치·커밋은 시트에 없으므로 비움) ---
     track_groups: dict[str, list[dict[str, Any]]] = {}
     for task in tasks_full:
@@ -909,7 +970,11 @@ def serialize_snapshot(snapshot: Mapping[str, Any]) -> str:
     if findings:
         kinds = ", ".join(sorted({str(f["kind"]) for f in findings}))
         raise ExportError(f"민감정보 패턴이 남아 있어 출력을 중단했습니다: {kinds}")
-    if len(final_text) > MAX_SNAPSHOT_CHARS or len(final_text.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
+    try:
+        encoded_len = len(final_text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ExportError("출력에 UTF-8로 인코딩할 수 없는 문자(서로게이트 코드포인트)가 있어 출력을 중단했습니다.") from None
+    if len(final_text) > MAX_SNAPSHOT_CHARS or encoded_len > MAX_SNAPSHOT_BYTES:
         raise ExportError("스냅샷이 관제실 앱의 입력 상한(500,000자 / 1.5MB)을 넘어 출력을 중단했습니다.")
     return final_text
 
@@ -1273,6 +1338,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_output(text, args.out, force=bool(args.force))
     except ExportError as exc:
         print(f"오류: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeError:
+        print("오류: UTF-8로 인코딩할 수 없는 문자가 있어 출력을 중단했습니다.", file=sys.stderr)
         return 2
     except OSError as exc:
         print(f"오류: 파일 처리에 실패했습니다({exc.strerror or type(exc).__name__}).", file=sys.stderr)
