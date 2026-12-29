@@ -447,7 +447,12 @@
       a.name = cleanText(getOwn(r, 'name', ''), 80);
       a.role = cleanText(getOwn(r, 'role', ''), 100);
       a.state = cleanState(getOwn(r, 'state', ''));
-      a.last_active_at = cleanText(getOwn(r, 'last_active_at', ''), 40);
+      // Older snapshots mixed assignment and connection timestamps in last_active_at.
+      // Never interpret that legacy field as sender evidence.
+      a.last_sent_at = cleanText(getOwn(r, 'last_sent_at', ''), 40);
+      a.last_verified_at = cleanText(getOwn(r, 'last_verified_at', ''), 40);
+      var registered = getOwn(r, 'connection_registered', null);
+      a.connection_registered = typeof registered === 'boolean' ? registered : null;
       a.note = cleanText(getOwn(r, 'note', ''), 160);
       agents.push(a);
     });
@@ -625,6 +630,7 @@
     var gms = parseTime(snap.generated_at);
     var parts = [];
     parts.push('스냅샷 시각: ' + (isNaN(gms) ? '미기록' : formatKst(gms, true) + ' KST'));
+    parts.push('로컬 기록 · 실시간 연결 미확인');
     parts.push('트랙 ' + snap.tracks.length);
     parts.push('AI ' + snap.agents.length);
     parts.push('업무 ' + snap.tasks.length);
@@ -658,7 +664,7 @@
     else addPill(container, '비용 ' + g.cost_krw + '원', 'tone-warn');
 
     if (snap.synthetic) addPill(container, '합성 샘플', 'tone-warn');
-    setText(note, g.note || '안전 가드: STOP=TRUE · origin/main 무변경 · 0원');
+    setText(note, (g.note || '안전 가드: STOP=TRUE · origin/main 무변경 · 0원') + ' · 스냅샷 입력값(실시간 확인 아님)');
   }
 
   function renderTracks() {
@@ -697,14 +703,18 @@
     });
   }
 
-  function latestActivityFor(agent, snap) {
-    var best = parseTime(agent.last_active_at);
+  function latestSentFor(agent, snap) {
+    var refMs = parseTime(snap.generated_at);
+    if (isNaN(refMs)) return NaN;
+    var best = parseTime(agent.last_sent_at);
+    if (best > refMs) best = NaN;
     var msgs = snap.messages || [];
     for (var i = 0; i < msgs.length; i++) {
       var m = msgs[i];
-      if (m.sender === agent.id || (agent.name && m.sender === agent.name)) {
+      // Match only the recorded identifier, not a potentially ambiguous display name.
+      if (m.sender === agent.id && agent.id) {
         var t = parseTime(m.time);
-        if (!isNaN(t) && (isNaN(best) || t > best)) best = t;
+        if (!isNaN(t) && t <= refMs && (isNaN(best) || t > best)) best = t;
       }
     }
     return best;
@@ -717,7 +727,7 @@
     clearNode(list);
     var snap = state.snapshot;
     if (!snap) {
-      list.appendChild(el('li', 'empty', '스냅샷을 불러오면 AI별 상태와 마지막 실제 활동이 표시됩니다.'));
+      list.appendChild(el('li', 'empty', '스냅샷을 불러오면 AI별 업무 기록과 발신 기록이 표시됩니다.'));
       return;
     }
     var counts = Object.create(null);
@@ -745,16 +755,27 @@
       var li = el('li', 'card agent-card');
       var row = el('div', 'row-between');
       row.appendChild(el('strong', null, a.name || a.id || '이름 없음 AI'));
-      row.appendChild(el('span', 'badge ' + STATE_TONES[a.state], STATE_LABELS[a.state]));
+      row.appendChild(el('span', 'badge ' + STATE_TONES[a.state], '업무 ' + STATE_LABELS[a.state]));
       li.appendChild(row);
       if (a.role) li.appendChild(el('p', 'meta-line', '역할: ' + a.role));
-      var last = latestActivityFor(a, snap);
+      var last = latestSentFor(a, snap);
       var lastText = isNaN(last)
-        ? '마지막 실제 활동: 기록 없음'
-        : ('마지막 실제 활동: ' + formatAge(refMs - last) + ' (' + formatKst(last, true) + ' KST)');
+        ? '마지막 발신 기록: 미확인'
+        : ('마지막 발신 기록: ' + formatAge(refMs - last) + ' (' + formatKst(last, true) + ' KST)');
       li.appendChild(el('p', 'meta-line', lastText));
+      if (!isNaN(last) && refMs - last > STALE_AFTER_MS) {
+        li.appendChild(el('p', 'meta-line', '발신 기록 72시간 초과 · 현재 활동 미확인'));
+      }
+      var registered = a.connection_registered;
+      var verified = parseTime(a.last_verified_at);
+      var captured = parseTime(snap.generated_at);
+      var verifiedText = isNaN(verified) || isNaN(captured) || verified > captured
+        ? '미확인' : formatKst(verified, true) + ' KST';
+      li.appendChild(el('p', 'meta-line', '연결 등록 기록: ' +
+        (registered === true ? '예' : registered === false ? '아니오' : '미확인') +
+        ' · 확인 시각: ' + verifiedText));
       if (a.note) li.appendChild(el('p', 'meta-line', a.note));
-      li.setAttribute('aria-label', (a.name || a.id || 'AI') + ' 상태 ' + STATE_LABELS[a.state]);
+      li.setAttribute('aria-label', (a.name || a.id || 'AI') + ' 업무 기록 ' + STATE_LABELS[a.state]);
       list.appendChild(li);
     });
   }

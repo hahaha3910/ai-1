@@ -120,7 +120,7 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 ### AGENTS 시트 열 (선택)
 
 `agent_id` → `id`, `display_name` → `name`, `role` → `role`, `notes` → `note`,
-`last_verified_at` → 마지막 활동 후보. `AGENTS` 파일을 주지 않으면 `id`를 이름으로 쓰고
+`last_verified_at` → 등록 확인 시각(발신과 분리), `is_connected` → 연결 등록 기록(true/false/null). `AGENTS` 파일을 주지 않으면 `id`를 이름으로 쓰고
 역할·메모는 비운다.
 
 ### 시각 표기
@@ -156,13 +156,13 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
     "sourceRowCounts": {"tasks": 0, "messages": 0, "agents": 0}
   },
   "tracks": [{"id": "track-...", "name": "...", "branch": "", "commit": "", "status": "OPEN 1 · IN_PROGRESS 0 · BLOCKED 0 · DONE 2", "status_tone": "warn", "gate": "STOP=TRUE 유지 · 0원", "owner": "...", "updated_at": "...", "note": "..."}],
-  "agents": [{"id": "...", "name": "...", "role": "...", "state": "working", "last_active_at": "...", "note": "...", "task_counts": {"OPEN": 0, "IN_PROGRESS": 1, "BLOCKED": 0, "DONE": 2}, "isStale": false}],
+  "agents": [{"id": "...", "name": "...", "role": "...", "state": "working", "last_active_at": "...", "last_sent_at": "...", "last_verified_at": "...", "connection_registered": true, "note": "...", "task_counts": {"OPEN": 0, "IN_PROGRESS": 1, "BLOCKED": 0, "DONE": 2}, "isStale": false}],
   "tasks": [{"id": "...", "title": "...", "owner": "...", "status": "OPEN", "updated_at": "...", "research_id": "...", "task_type": "...", "isStale": false}],
   "messages": [{"id": "...", "time": "...", "sender": "...", "subject": "[REPORT] → ALL", "text": "..."}],
   "aggregates": {
     "staleThresholdHours": 72,
     "tasks": {"total": 8, "byStatus": {"OPEN": 2, "IN_PROGRESS": 2, "BLOCKED": 1, "DONE": 3, "OTHER": 0}, "stale": 3, "unknownTime": 0},
-    "agents": [{"id": "...", "counts": {"OPEN": 0, "IN_PROGRESS": 0, "BLOCKED": 0, "DONE": 0}, "lastActivityAt": "...", "isStale": false, "staleTaskCount": 0}],
+    "agents": [{"id": "...", "counts": {"OPEN": 0, "IN_PROGRESS": 0, "BLOCKED": 0, "DONE": 0}, "lastActivityAt": "...", "lastSentAt": "...", "lastVerifiedAt": "...", "connectionRegistered": true, "isStale": false, "staleTaskCount": 0}],
     "messages": {"total": 5, "lastMessageAt": "..."}
   }
 }
@@ -192,8 +192,10 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
   `DONE`으로 세어 `agents[].task_counts`와 `aggregates.agents[].counts`에 기록한다.
 - **AI 상태(`state`)**: `IN_PROGRESS`가 있으면 `working`, 없고 `BLOCKED`가 있으면 `blocked`,
   없고 `OPEN`이 있으면 `waiting`, `DONE`만 있으면 `waiting`, 아무것도 없으면 `unknown`.
-- **마지막 활동 시각**: 그 AI가 맡은 TASK의 `updated_at`(없으면 `created_at`), 그 AI가 보낸
-  MESSAGES의 `created_at`, AGENTS의 `last_verified_at` 중 가장 늦은 시각.
+- **마지막 발신 기록(12/24 변경)**: 해당 AI가 보낸 MESSAGES의 유효한 `created_at` 중 스냅샷 시각 이하의 최댓값. TASK 배정/수정 및 AGENTS 등록은 발신 증거가 아니다. 발신 기록이 없으면 미확인(null 또는 빈 문자열).
+- `agents[].last_sent_at` / `aggregates.agents[].lastSentAt`으로 명시하며 기존 `last_active_at` / `lastActivityAt`도 이제 발신 기록만 가리킨다.
+- `last_verified_at` / `lastVerifiedAt`과 `connection_registered` / `connectionRegistered`는 AGENTS에 기록된 확인 시각·연결 등록 여부이다. 현재 연결 또는 실행을 보장하지 않는다. 미래 확인 시각은 미확인.
+- AI `state`는 기존 TASK 상태 집계이며 실제 활동 여부가 아니다. AI `isStale`은 마지막 발신 기록 기준(72시간 초과)이며 기록 없음은 null이다.
 - **72시간+ 경과(`isStale`)**: `generated_at - updated_at > 72시간`이면 `true`. 정확히 72시간은
   신선(`false`)으로 본다(앱의 `age > 3일`과 같은 경계). 시각을 해석할 수 없으면 `null`.
   `aggregates.tasks.stale`·`unknownTime`·`staleTaskCount`는 그 결과에서 다시 센 값이다.

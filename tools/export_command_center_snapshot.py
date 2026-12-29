@@ -921,8 +921,8 @@ def _map_messages(rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> lis
     return records
 
 
-def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> dict[str, dict[str, str]]:
-    index: dict[str, dict[str, str]] = {}
+def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
     for row in agent_rows:
         agent_id = redactor.text(_pick(row, ("agent_id", "id")), _LEN["id"])
         if not agent_id:
@@ -931,7 +931,10 @@ def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redac
         role = redactor.text(_pick(row, ("role", "position")), _LEN["role"])
         note = redactor.text(_pick(row, ("notes", "note")), _LEN["note"])
         verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at", "last_active_at")), redactor)
+        registered_raw = _to_text(_pick(row, ("is_connected",))).strip().lower()
+        registered = {"true": True, "false": False}.get(registered_raw)
         index[agent_id] = {
+            "connection_registered": registered,
             "name": name,
             "role": role,
             "note": note,
@@ -1039,13 +1042,18 @@ def build_snapshot(
             if task["status"] in counts:
                 counts[task["status"]] += 1
         sent = [m for m in messages_full if m["sender"] == agent_id]
-        activity: list[datetime] = []
-        activity.extend(t["_updated_dt"] for t in owned if t["_updated_dt"] is not None)
-        activity.extend(m["_time_dt"] for m in sent if m["_time_dt"] is not None)
+        # A task can be created/updated by someone else. Neither assignment nor
+        # a registry connection check proves that this agent actually sent anything.
+        # Reject future timestamps relative to the captured snapshot as evidence.
+        sent_times = [m["_time_dt"] for m in sent
+                      if m["_time_dt"] is not None and m["_time_dt"] <= generated_dt]
+        last_dt = max(sent_times) if sent_times else None
         sheet_entry = agent_index.get(agent_id)
-        if sheet_entry is not None and sheet_entry.get("_verified_dt") is not None:
-            activity.append(sheet_entry["_verified_dt"])  # type: ignore[arg-type]
-        last_dt = max(activity) if activity else None
+        verified = sheet_entry.get("_verified_dt") if sheet_entry else None
+        verified_iso = (verified.isoformat(timespec="seconds")
+                        if verified is not None and verified <= generated_dt else "")
+        last_sent_iso = last_dt.isoformat(timespec="seconds") if last_dt else ""
+        registered = sheet_entry.get("connection_registered") if sheet_entry else None
         is_stale_agent: bool | None = None if last_dt is None else (generated_dt - last_dt) > stale_delta
         stale_task_count = sum(1 for t in owned if t["isStale"] is True)
 
@@ -1066,7 +1074,10 @@ def build_snapshot(
                 "name": sheet_entry["name"] if sheet_entry else agent_id,
                 "role": sheet_entry["role"] if sheet_entry else "",
                 "state": state,
-                "last_active_at": last_dt.isoformat(timespec="seconds") if last_dt else "",
+                "last_active_at": last_sent_iso,  # legacy alias, now sender evidence only
+                "last_sent_at": last_sent_iso,
+                "last_verified_at": verified_iso,
+                "connection_registered": registered,
                 "note": sheet_entry["note"] if sheet_entry else "",
                 "task_counts": dict(counts),
                 "isStale": is_stale_agent,
@@ -1076,7 +1087,10 @@ def build_snapshot(
             {
                 "id": agent_id,
                 "counts": dict(counts),
-                "lastActivityAt": last_dt.isoformat(timespec="seconds") if last_dt else None,
+                "lastActivityAt": last_sent_iso or None,  # legacy alias
+                "lastSentAt": last_sent_iso or None,
+                "lastVerifiedAt": verified_iso or None,
+                "connectionRegistered": registered,
                 "isStale": is_stale_agent,
                 "staleTaskCount": stale_task_count,
             }

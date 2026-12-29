@@ -91,7 +91,9 @@
 ```
 
 - `status_tone`: `ok` · `warn` · `danger` · `neutral` (그 외 값은 `neutral` 처리)
-- `agents[].state`: `waiting`(대기) · `working`(진행) · `blocked`(막힘) 그 외는 `미확인`
+- `agents[].state`: TASK 기록상의 `waiting`(대기) · `working`(진행) · `blocked`(막힘) 그 외는 `미확인`. 실제 현재 실행 상태는 아님.
+- 12/24 발신 증거 분리: `last_sent_at` 및 동일 AI id의 MESSAGES로 마지막 발신을 표시한다. 예전 `last_active_at`은 배정 시각이 섞여 있을 수 있으므로 새 UI에서 신뢰하지 않는다. 미래 기록이나 스냅샷 시각 미확인은 발신 근거에서 제외한다.
+- `last_verified_at`은 AGENTS 등록 확인 시각, `connection_registered`는 명시적 true/false/null. 현재 연결 여부가 아니다. 로컬 스냅샷을 5분마다 다시 읽더라도 최신 시트 조회나 실제 AI 호출은 아니다.
 - 시각은 ISO 8601 권장. `YYYY-MM-DD HH:MM KST` 형식도 읽습니다.
 - 3일(72시간) 이상 오래된 업무는 `updated_at`을 `generated_at`(없으면 현재 시각)과 비교해
   정확히 72시간(`age >= 72h`)부터 카드 강조(`is-stale`)와 `3일+ · N일 경과` 배지로 표시합니다.

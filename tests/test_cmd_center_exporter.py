@@ -1128,10 +1128,10 @@ class AggregationTests(unittest.TestCase):
         snap, _text = _export_text(task_rows, None)
         agg = {item["id"]: item for item in snap["aggregates"]["agents"]}
         agents = {item["id"]: item for item in snap["agents"]}
-        self.assertEqual(agg["vooy-1"]["lastActivityAt"], "2026-12-18T00:00:00+09:00")
-        self.assertIs(agg["vooy-1"]["isStale"], True)
+        self.assertIsNone(agg["vooy-1"]["lastActivityAt"])
+        self.assertIsNone(agg["vooy-1"]["isStale"])
         self.assertEqual(agg["vooy-1"]["staleTaskCount"], 1)
-        self.assertIs(agents["vooy-1"]["isStale"], True)
+        self.assertIsNone(agents["vooy-1"]["isStale"])
 
     def test_agent_without_activity_has_unknown_state_and_null_stale(self):
         task_rows = [_task_row(id="T-1", from_ai="req-1", to_ai="pickle-1", status="OPEN", created_at=NOW)]
@@ -1144,6 +1144,48 @@ class AggregationTests(unittest.TestCase):
         self.assertIsNone(agg["req-1"]["isStale"])
         self.assertEqual(agents["req-1"]["state"], "unknown")
         self.assertEqual(agents["req-1"]["last_active_at"], "")
+
+    def test_recent_assignment_and_registration_do_not_imply_recent_send(self):
+        tasks = [_task_row(id="T-1", to_ai="agent-a", status="IN_PROGRESS", created_at=NOW)]
+        messages = [_message_row(msg_id="M-1", sender_id="agent-a",
+                                 created_at="2026-12-18T00:00:00+09:00")]
+        registries = [{"agent_id": "agent-a", "is_connected": "TRUE", "last_verified_at": NOW}]
+        snap, _ = _export_text(tasks, messages, registries)
+        a = next(a for a in snap["agents"] if a["id"] == "agent-a")
+        self.assertEqual(a["state"], "working")  # task record, not a heartbeat
+        self.assertEqual(a["last_sent_at"], "2026-12-18T00:00:00+09:00")
+        self.assertEqual(a["last_active_at"], a["last_sent_at"])
+        self.assertEqual(a["last_verified_at"], NOW)
+        self.assertIs(a["connection_registered"], True)
+        self.assertIs(a["isStale"], True)
+
+    def test_false_and_missing_registry_flags_and_future_send(self):
+        tasks = [_task_row(id="T-1", to_ai="agent-a", status="IN_PROGRESS", created_at=NOW),
+                 _task_row(id="T-2", to_ai="agent-b", status="OPEN", created_at=NOW)]
+        messages = [_message_row(msg_id="M-1", sender_id="agent-a",
+                                 created_at="2026-12-23T00:00:00+09:00")]
+        registry = [{"agent_id": "agent-a", "is_connected": False,
+                     "last_verified_at": "2026-12-23T00:00:00+09:00"}]
+        snap, _ = _export_text(tasks, messages, registry)
+        by_id = {a["id"]: a for a in snap["agents"]}
+        self.assertIs(by_id["agent-a"]["connection_registered"], False)
+        self.assertEqual(by_id["agent-a"]["last_sent_at"], "")
+        self.assertEqual(by_id["agent-a"]["last_verified_at"], "")
+        self.assertIsNone(by_id["agent-a"]["isStale"])
+        self.assertIsNone(by_id["agent-b"]["connection_registered"])
+        self.assertEqual(by_id["agent-b"]["last_sent_at"], "")
+
+    def test_latest_send_uses_full_message_input_before_cap(self):
+        tasks = [_task_row(id="T-1", to_ai="agent-a", status="OPEN", created_at=NOW)]
+        messages = [_message_row(msg_id="M-old", sender_id="agent-a",
+                                 created_at="2026-12-18T00:00:00+09:00")]
+        messages.extend(_message_row(msg_id=f"M-{i}", sender_id="agent-b",
+                                     created_at=NOW) for i in range(201))
+        snap, _ = _export_text(tasks, messages)
+        a = next(a for a in snap["agents"] if a["id"] == "agent-a")
+        self.assertEqual(len(snap["messages"]), 200)
+        self.assertEqual(a["last_sent_at"], "2026-12-18T00:00:00+09:00")
+        self.assertIs(a["isStale"], True)
 
     def test_agents_sheet_supplies_name_role_note(self):
         agent_rows = [
@@ -1399,7 +1441,7 @@ class SchemaCompatibilityTests(unittest.TestCase):
         self.assertEqual(by_id["syn-agent-01"]["state"], "working")
         self.assertEqual(by_id["syn-agent-02"]["state"], "waiting")
         self.assertEqual(by_id["syn-agent-03"]["state"], "blocked")
-        self.assertIs(by_id["syn-agent-05"]["isStale"], True)
+        self.assertIsNone(by_id["syn-agent-05"]["isStale"])
         self.assertEqual(len(snap["tracks"]), 3)
 
     def test_local_file_input_is_marked_not_synthetic(self):

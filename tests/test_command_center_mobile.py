@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import unittest
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -147,6 +149,14 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         cls.readme = README.read_text(encoding="utf-8")
         cls.html = _HtmlCollector()
         cls.html.feed(cls.index)
+
+    @unittest.skipUnless(shutil.which("node"), "BLOCKED: Node.js 미설치")
+    def test_sender_evidence_node_dom_double(self):
+        proc = subprocess.run(
+            ["node", "--test", str(REPO_ROOT / "tests" / "test_command_center_activity.js")],
+            capture_output=True, text=True, timeout=30, cwd=REPO_ROOT,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_required_files_exist_and_are_wired(self):
         for path in (INDEX, APP_JS, STYLES, SAMPLE, README):
@@ -531,7 +541,7 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
         )
         self.assertEqual(dict(summary), {"대기": "2", "진행": "2", "막힘": "1"})
         self.assertEqual(page.locator(".agent-card").count(), 5)
-        self.assertIn("마지막 실제 활동:", page.inner_text("#agentList"))
+        self.assertIn("마지막 발신 기록:", page.inner_text("#agentList"))
 
         self.assertEqual(page.locator(".task-card").count(), 5)
         self.assertEqual(page.locator(".task-card.is-stale").count(), 2)
@@ -558,6 +568,42 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
 
         for url in requests:
             self.assertTrue(url.startswith("file://"), url)
+        self.assertEqual(errors, [])
+
+    def test_sender_evidence_separate_from_legacy_assignment_and_registry(self):
+        _ctx, page, requests, errors = self.new_page()
+        snap = {
+            "schema": "command-center-mobile.snapshot.v1", "synthetic": True,
+            "generated_at": "2026-12-22T01:00:00+09:00",
+            "agents": [
+                {"id": "agent-a", "name": "Agent A", "state": "working",
+                 "last_active_at": "2026-12-22T00:59:00+09:00",
+                 "last_verified_at": "2026-12-22T00:00:00+09:00",
+                 "connection_registered": True},
+                {"id": "agent-b", "name": "Agent B", "state": "waiting",
+                 "last_sent_at": "2026-12-18T00:00:00+09:00",
+                 "connection_registered": False},
+                {"id": "agent-c", "name": "Agent C", "state": "unknown"},
+            ],
+            "messages": [
+                {"id": "message-a", "sender": "Agent A", "time": "2026-12-22T00:59:00+09:00"},
+                {"id": "message-b", "sender": "agent-b", "time": "2026-12-23T00:00:00+09:00"},
+                {"id": "message-c", "sender": "agent-c", "time": "2026-12-21T23:00:00+09:00"},
+            ],
+        }
+        self.open_sample(page, json.dumps(snap))
+        page.wait_for_selector(".agent-card")
+        cards = page.locator(".agent-card")
+        self.assertEqual(cards.count(), 3)
+        self.assertIn("업무 진행", cards.nth(0).inner_text())
+        self.assertIn("마지막 발신 기록: 미확인", cards.nth(0).inner_text())
+        self.assertIn("연결 등록 기록: 예", cards.nth(0).inner_text())
+        self.assertIn("발신 기록 72시간 초과", cards.nth(1).inner_text())
+        self.assertIn("연결 등록 기록: 아니오", cards.nth(1).inner_text())
+        self.assertIn("마지막 발신 기록: 2시간 전", cards.nth(2).inner_text())
+        self.assertIn("연결 등록 기록: 미확인", cards.nth(2).inner_text())
+        self.assertIn("실시간 연결 미확인", page.inner_text("#snapshotMeta"))
+        self.assertTrue(all(url.startswith("file://") for url in requests))
         self.assertEqual(errors, [])
 
     def test_03_xss_payload_stays_text(self):
