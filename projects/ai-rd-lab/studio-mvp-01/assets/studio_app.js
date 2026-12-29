@@ -224,6 +224,8 @@
 
   function renderStepper() {
     var nav = byId('stepper');
+    // 다시 그리면 버튼이 새로 만들어지므로, 단계 표시에 있던 키보드 초점 위치를 기억했다가 되돌린다.
+    var focusedIdx = Array.prototype.indexOf.call(nav.children, document.activeElement);
     clear(nav);
     var list = C.stepStatusList(project);
     for (var i = 0; i < list.length; i++) {
@@ -236,10 +238,58 @@
       dot.setAttribute('aria-hidden', 'true');
       btn.appendChild(dot);
       btn.appendChild(document.createTextNode(s.no + '. ' + s.title + (s.ok ? ' ✓' : '')));
+      if (!s.ok) { btn.appendChild(mk('span', 'sr-only', ' (미완료)')); }
       btn.title = s.ok ? '완료' : ('미완료: ' + (s.firstError || ''));
-      (function (no) { btn.addEventListener('click', function () { setStep(no); }); })(s.no);
+      (function (no) { btn.addEventListener('click', function () { goStep(no); }); })(s.no);
       nav.appendChild(btn);
     }
+    if (focusedIdx >= 0 && nav.children[focusedIdx]) { nav.children[focusedIdx].focus({ preventScroll: true }); }
+  }
+
+  // 단계 표시 키보드 이동: 초점만 옮기고, 단계 전환은 Enter/Space(버튼 기본 동작)로 한다.
+  function onStepperKeydown(ev) {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) { return; }
+    var btns = byId('stepper').children;
+    var idx = Array.prototype.indexOf.call(btns, document.activeElement);
+    if (idx < 0) { return; }
+    var next = -1;
+    if (ev.key === 'ArrowRight') { next = (idx + 1) % btns.length; }
+    else if (ev.key === 'ArrowLeft') { next = (idx - 1 + btns.length) % btns.length; }
+    else if (ev.key === 'Home') { next = 0; }
+    else if (ev.key === 'End') { next = btns.length - 1; }
+    if (next < 0) { return; }
+    ev.preventDefault();
+    btns[next].focus();
+  }
+
+  // 사용자가 단계를 옮기면 새 단계 제목으로 초점을 보내 화면 낭독기·키보드 사용자가 위치를 알 수 있게 한다.
+  function focusStepHeading() {
+    var h = byId('h-step' + ui.step);
+    if (h) { h.focus({ preventScroll: true }); }
+  }
+  function goStep(n) {
+    setStep(n);
+    focusStepHeading();
+  }
+
+  // 행 삭제 버튼은 다시 그려지며 사라진다. 초점이 문서 처음으로 튀지 않게 같은 목록의 이웃 삭제 버튼으로 옮긴다.
+  var pendingDelete = null;
+  function deleteButtons(box) {
+    return Array.prototype.filter.call(box ? box.querySelectorAll('button') : [], function (b) { return b.textContent === '삭제'; });
+  }
+  function rememberDelete(ev) {
+    var t = ev.target;
+    pendingDelete = null;
+    if (!t || t.tagName !== 'BUTTON' || t.textContent !== '삭제') { return; }
+    var box = t.parentNode && t.parentNode.closest('[id]');
+    if (box) { pendingDelete = { boxId: box.id, idx: deleteButtons(box).indexOf(t), btn: t }; }
+  }
+  function restoreDeleteFocus() {
+    var p = pendingDelete;
+    pendingDelete = null;
+    if (!p || p.btn.isConnected) { return; }
+    var rest = deleteButtons(byId(p.boxId));
+    if (rest.length) { rest[Math.min(p.idx, rest.length - 1)].focus(); } else { focusStepHeading(); }
   }
 
   function setStep(n) {
@@ -320,10 +370,12 @@
     var r = C.validateStep(project, cur);
     if (!r.ok) {
       showStepErrorsIfNeeded(cur);
+      var box = byId('s' + cur + '-errors');
+      if (box) { box.focus(); }
       toast('현재 단계 입력을 확인해 주세요. (' + r.errors[0].message + ')');
       return;
     }
-    setStep(target);
+    goStep(target);
   }
 
   // ------------------------------------------------------------------
@@ -1813,8 +1865,11 @@
     document.addEventListener('click', function (ev) {
       var t = ev.target;
       if (t && t.getAttribute && t.getAttribute('data-next')) { tryNext(Number(t.getAttribute('data-next'))); }
-      if (t && t.getAttribute && t.getAttribute('data-prev')) { setStep(Number(t.getAttribute('data-prev'))); }
+      if (t && t.getAttribute && t.getAttribute('data-prev')) { goStep(Number(t.getAttribute('data-prev'))); }
     });
+    document.addEventListener('click', rememberDelete, true);
+    document.addEventListener('click', restoreDeleteFocus);
+    byId('stepper').addEventListener('keydown', onStepperKeydown);
 
     // 1단계
     byId('s1-evidence-add').addEventListener('click', function () {

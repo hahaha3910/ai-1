@@ -17,7 +17,7 @@
         <p class="eyebrow">AI-LAB Offline Studio · STUDIO-MVP-01 · 12/22 디자인 씽킹 연수용</p>
         <h1>오프라인 최소 통합 작업 흐름 <span class="ver">v1.0</span></h1>
       </div>
-      <div class="badges" aria-label="상태 표시">
+      <div class="badges" role="group" aria-label="상태 표시">
         <span class="badge" id="badge-cost">비용 0원</span>
         <span class="badge" id="badge-save">저장 대기</span>
         <span class="badge off" id="badge-stop">STOP 꺼짐(데모)</span>
@@ -25,7 +25,7 @@
       </div>
     </div>
     <p class="offline-note">외부 요청 0 · 인터넷 연결 없이 이 파일 하나로 동작합니다 · 합성(가상) 데이터 전용 · 실제 개인정보 입력 금지</p>
-    <div class="toolbar" role="toolbar" aria-label="전역 도구">
+    <div class="toolbar" role="group" aria-label="전역 도구">
       <button type="button" id="btn-new" class="btn ghost">새 프로젝트</button>
       <span class="divider" aria-hidden="true">|</span>
       <span class="toolbar-label">합성 예제:</span>
@@ -44,13 +44,14 @@
 <div id="banner" class="banner" role="alert" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-<nav id="stepper" class="stepper" aria-label="9단계 작업 흐름"></nav>
+<nav id="stepper" class="stepper" aria-label="9단계 작업 흐름" aria-describedby="stepper-help"></nav>
+<p id="stepper-help" class="sr-only">단계 버튼에서 좌우 화살표, Home, End 키로 이동하고 Enter 키로 단계를 엽니다.</p>
 
-<main id="main" class="wrap">
+<main id="main" class="wrap" tabindex="-1">
 
   <!-- 1. 주제 / 관찰 근거 -->
   <section class="panel" id="panel-step1" data-step="1" aria-labelledby="h-step1">
-    <h2 id="h-step1">1단계 · 주제와 관찰 근거</h2>
+    <h2 id="h-step1" tabindex="-1">1단계 · 주제와 관찰 근거</h2>
     <p class="hint">해결하려는 주제와, 그 문제를 뒤받침하는 관찰·근거를 적습니다. 모든 내용은 가상(합성) 시나리오로 적어 주세요.</p>
     <div class="field">
       <label for="s1-topic">주제 <span aria-hidden="true">*</span></label>
@@ -72,13 +73,13 @@
       <input id="s1-evidence-input" type="text" maxlength="500" autocomplete="off" placeholder="관찰 근거 한 줄 (가상 예시)">
       <button type="button" id="s1-evidence-add" class="btn">근거 추가</button>
     </div>
-    <div id="s1-errors" class="errors" role="alert"></div>
+    <div id="s1-errors" class="errors" role="alert" tabindex="-1"></div>
     <div class="nav-row"><button type="button" class="btn next" data-next="2">다음: HMW 문제정의 →</button></div>
   </section>
 
   <!-- 2. HMW -->
   <section class="panel" id="panel-step2" data-step="2" aria-labelledby="h-step2" hidden>
-    <h2 id="h-step2">2단계 · HMW(How Might We) 문제정의</h2>
+    <h2 id="h-step2" tabindex="-1">2단계 · HMW(How Might We) 문제정의</h2>
     <p class="hint">"누가 / 무엇을 할 수 있도록 / 어떤 변화를 만드는가"를 채우고 HMW 문장을 만듭니다.</p>
     <div class="field"><label for="s2-who">누구를 위해 (who)</label><input id="s2-who" type="text" maxlength="200" autocomplete="off"></div>
     <div class="field"><label for="s2-need">무엇을 할 수 있도록 (need)</label><input id="s2-need" type="text" maxlength="200" autocomplete="off"></div>
@@ -88,13 +89,13 @@
       <label for="s2-statement">HMW 문제정의 문장 <span aria-hidden="true">*</span> (직접 고쳐 쓸 수 있습니다)</label>
       <textarea id="s2-statement" rows="3" maxlength="1000"></textarea>
     </div>
-    <div id="s2-errors" class="errors" role="alert"></div>
+    <div id="s2-errors" class="errors" role="alert" tabindex="-1"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="1">← 이전</button><button type="button" class="btn next" data-next="3">다음: 아이디어 3개 →</button></div>
   </section>
 
   <!-- 3. 아이디어 3개 + 가중 평가 -->
   <section class="panel" id="panel-step3" data-step="3" aria-labelledby="h-step3" hidden>
-    <h2 id="h-step3">3단계 · 아이디어 3개와 가중 평가</h2>
+    <h2 id="h-step3" tabindex="-1">3단계 · 아이디어 3개와 가중 평가</h2>
     <p class="hint">평가 기준과 가중치(0보다 큰 숫자)를 정하고, 아이디어 3개에 기준별 점수(1~5)를 매긴 뒤 "가중 평가 계산"을 누릅니다.</p>
     <h3>평가 기준과 가중치</h3>
     <div class="table-wrap">
@@ -107,14 +108,14 @@
     <h3>아이디어 3개</h3>
     <div id="s3-ideas" class="idea-grid"></div>
     <p><button type="button" id="s3-calc" class="btn">가중 평가 계산</button></p>
-    <div id="s3-errors" class="errors" role="alert"></div>
+    <div id="s3-errors" class="errors" role="alert" tabindex="-1"></div>
     <div id="s3-result" aria-live="polite"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="2">← 이전</button><button type="button" class="btn next" data-next="4">다음: 유사 서비스·반론 →</button></div>
   </section>
 
   <!-- 4. 유사 서비스 / 반론 -->
   <section class="panel" id="panel-step4" data-step="4" aria-labelledby="h-step4" hidden>
-    <h2 id="h-step4">4단계 · 유사 서비스·사례와 반론</h2>
+    <h2 id="h-step4" tabindex="-1">4단계 · 유사 서비스·사례와 반론</h2>
     <p class="hint">이미 있는 서비스·사례(가상 예시 포함)와 우리 아이디어의 차이를 적고, 예상 반론과 대응을 준비합니다.</p>
     <h3>유사 서비스 / 사례</h3>
     <div class="table-wrap">
@@ -134,24 +135,24 @@
     </div>
     <p id="s4-obj-empty" class="empty-state">아직 등록된 반론이 없습니다.</p>
     <p><button type="button" id="s4-obj-add" class="btn ghost small">반론 추가</button></p>
-    <div id="s4-errors" class="errors" role="alert"></div>
+    <div id="s4-errors" class="errors" role="alert" tabindex="-1"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="3">← 이전</button><button type="button" class="btn next" data-next="5">다음: 요구사항·수용기준 →</button></div>
   </section>
 
   <!-- 5. 요구사항 / 수용기준 -->
   <section class="panel" id="panel-step5" data-step="5" aria-labelledby="h-step5" hidden>
-    <h2 id="h-step5">5단계 · 요구사항과 수용기준</h2>
+    <h2 id="h-step5" tabindex="-1">5단계 · 요구사항과 수용기준</h2>
     <p class="hint">요구사항마다 "무엇이 되면 통과인지" 측정 가능한 수용기준을 함께 적습니다.</p>
     <div id="s5-req-body" class="req-list"></div>
     <p id="s5-req-empty" class="empty-state">아직 요구사항이 없습니다.</p>
     <p><button type="button" id="s5-req-add" class="btn ghost small">요구사항 추가</button></p>
-    <div id="s5-errors" class="errors" role="alert"></div>
+    <div id="s5-errors" class="errors" role="alert" tabindex="-1"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="4">← 이전</button><button type="button" class="btn next" data-next="6">다음: 시제품 →</button></div>
   </section>
 
   <!-- 6. 시제품 -->
   <section class="panel" id="panel-step6" data-step="6" aria-labelledby="h-step6" hidden>
-    <h2 id="h-step6">6단계 · 시제품 (로컬 HTML/CSS/JS)</h2>
+    <h2 id="h-step6" tabindex="-1">6단계 · 시제품 (로컬 HTML/CSS/JS)</h2>
     <p class="hint">합성 예제를 불러오면 문제별 시제품(로컬 HTML)이 생성됩니다. 빈 프로젝트에서는 아래 "간단 시제품 만들기"로 버튼·폼이 실제로 작동하는 HTML을 만듭니다.</p>
     <div id="s6-source-info" class="card"></div>
     <h3>시제품 미리보기</h3>
@@ -173,13 +174,13 @@
       <p><button type="button" id="s6c-generate" class="btn">시제품 생성</button></p>
       <div id="s6c-errors" class="errors" role="alert"></div>
     </details>
-    <div id="s6-errors" class="errors" role="alert"></div>
+    <div id="s6-errors" class="errors" role="alert" tabindex="-1"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="5">← 이전</button><button type="button" class="btn next" data-next="7">다음: 독립 검토 →</button></div>
   </section>
 
   <!-- 7. 독립 검토 -->
   <section class="panel" id="panel-step7" data-step="7" aria-labelledby="h-step7" hidden>
-    <h2 id="h-step7">7단계 · 독립 검토 (수동 인계 명세)</h2>
+    <h2 id="h-step7" tabindex="-1">7단계 · 독립 검토 (수동 인계 명세)</h2>
     <p class="hint">오프라인에서는 AI를 자동 호출하지 않습니다. 아래 인계 명세(역할·입력/출력·수용 테스트·승인 규칙)를 다른 사람이나 외부 도구에 건네고, 받은 검토 결과를 여기에 등록합니다.</p>
     <div id="s7-handoff" class="card handoff"></div>
     <p><button type="button" id="s7-download-handoff" class="btn ghost">인계서 MD 다운로드</button></p>
@@ -204,7 +205,7 @@
     </p>
     <div class="field"><label for="s7-note">검토 메모</label><input id="s7-note" type="text" maxlength="500" autocomplete="off"></div>
     <p><button type="button" id="s7-submit-review" class="btn">검토 결과 등록</button></p>
-    <div id="s7-errors" class="errors" role="alert"></div>
+    <div id="s7-errors" class="errors" role="alert" tabindex="-1"></div>
     <h3>등록된 검토 기록</h3>
     <div id="s7-reviews-list" class="card"></div>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="6">← 이전</button><button type="button" class="btn next" data-next="8">다음: 결함 수정 →</button></div>
@@ -212,7 +213,7 @@
 
   <!-- 8. 반복 개선 -->
   <section class="panel" id="panel-step8" data-step="8" aria-labelledby="h-step8" hidden>
-    <h2 id="h-step8">8단계 · 결함 수정 최대 3라운드 (조기 종료 · 악화 시 롤백)</h2>
+    <h2 id="h-step8" tabindex="-1">8단계 · 결함 수정 최대 3라운드 (조기 종료 · 악화 시 롤백)</h2>
     <div id="s8-status" class="card status-card" aria-live="polite"></div>
     <h3>다음 버전을 위한 결함 수정</h3>
     <div id="s8-pending"></div>
@@ -224,7 +225,7 @@
       <button type="button" id="s8-apply-fix" class="btn">수정 적용 (다음 버전 준비)</button>
       <button type="button" id="s8-auto-run" class="btn ghost">예제 자동 완주 (가상 검토자)</button>
     </p>
-    <div id="s8-errors" class="errors" role="alert"></div>
+    <div id="s8-errors" class="errors" role="alert" tabindex="-1"></div>
     <h3>버전별 기록</h3>
     <div class="table-wrap">
       <table>
@@ -252,7 +253,7 @@
 
   <!-- 9. 내보내기 -->
   <section class="panel" id="panel-step9" data-step="9" aria-labelledby="h-step9" hidden>
-    <h2 id="h-step9">9단계 · 발표용 요약 / 편집 가능한 원본 / JSON 기록 내보내기</h2>
+    <h2 id="h-step9" tabindex="-1">9단계 · 발표용 요약 / 편집 가능한 원본 / JSON 기록 내보내기</h2>
     <div id="s9-status" class="card"></div>
     <div class="row wrap">
       <button type="button" id="s9-download-summary-md" class="btn">발표용 요약 MD</button>
@@ -260,7 +261,7 @@
       <button type="button" id="s9-download-source-md" class="btn ghost">편집 가능한 원본 MD</button>
       <button type="button" id="s9-download-record-json" class="btn">JSON 기록 내보내기</button>
     </div>
-    <div id="s9-errors" class="errors" role="alert"></div>
+    <div id="s9-errors" class="errors" role="alert" tabindex="-1"></div>
     <h3>발표용 요약 미리보기</h3>
     <pre id="s9-summary-md" class="summary-preview"></pre>
     <h3>데이터 백업·복구 안내</h3>
