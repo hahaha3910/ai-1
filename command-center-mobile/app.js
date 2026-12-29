@@ -1000,7 +1000,7 @@
       if (a.counts) {
         var recorded = a.counts.OPEN + a.counts.IN_PROGRESS + a.counts.BLOCKED + a.counts.DONE + a.other_count;
         li.appendChild(el('p', 'meta-line', '업무 기록: 완료 ' + a.counts.DONE + ' / ' + recorded + '행 · 진행 ' +
-          a.counts.IN_PROGRESS + ' · 대기 ' + a.counts.OPEN + ' · 막힘 ' + a.counts.BLOCKED + (a.other_count ? ' · 기타(승인 대기 등) ' + a.other_count : '')));
+          a.counts.IN_PROGRESS + ' · 대기 ' + a.counts.OPEN + ' · 막힘 ' + a.counts.BLOCKED + (a.other_count ? ' · 기타 상태 ' + a.other_count : '')));
       }
       if (a.current.length) {
         var cur = el('ul', 'mini-list');

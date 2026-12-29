@@ -1392,9 +1392,10 @@ def build_snapshot(
                 if "status" not in task["conflict_fields"]:
                     settled[task["status"]] += 1
         current = sorted(
-            (t for t in owned if t["status"] != "DONE"),
+            # CANCELLED 같은 비표준 상태는 끝났는지 알 수 없으므로 진행 업무로 보지 않고 건수만 남긴다.
+            (t for t in owned if t["status"] in ("IN_PROGRESS", "BLOCKED", "OPEN") or t["_awaits_approval"]),
             key=lambda t: (
-                {"IN_PROGRESS": 0, "BLOCKED": 1, "OPEN": 3}.get(t["status"], 2),  # 2: 승인 대기 등 비표준 상태
+                {"IN_PROGRESS": 0, "BLOCKED": 1, "OPEN": 3}.get(t["status"], 2),  # 2: 승인 대기
                 -(t["_updated_dt"].timestamp() if t["_updated_dt"] else float("-inf")),
                 t["id"],
             ),

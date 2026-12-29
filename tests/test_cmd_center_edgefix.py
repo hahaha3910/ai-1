@@ -218,8 +218,8 @@ class ApprovalAndCostTests(unittest.TestCase):
             build(None, [msg("\u200b", msg_type="APPROVAL_REQUEST")])
 
     def test_approval_wait_counts_as_the_owners_open_work(self):
-        agent = by_id(build([task("T", status="AWAITING_APPROVAL")])["agents"])["worker-a"]
-        self.assertEqual((agent["open_task_count"], agent["other_status_count"]), (1, 1))
+        agent = by_id(build([task("T", status="AWAITING_APPROVAL"), task("X", status="CANCELLED")])["agents"])["worker-a"]
+        self.assertEqual((agent["open_task_count"], agent["other_status_count"]), (1, 2))
         self.assertEqual(agent["current_tasks"][0]["id"], "T")
 
     def test_annotated_approval_status_is_listed(self):
