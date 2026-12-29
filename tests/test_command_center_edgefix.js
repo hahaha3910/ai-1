@@ -92,3 +92,10 @@ test('overview shows cost and approvals from the snapshot', () => {
   assert.match($('overviewAlerts').textContent, /비용 칸을 읽을 수 없는 보고 1건/);
   assert.match($('approvalList').textContent, /푸시 승인/);
 });
+test('an in-progress row without a recent send is not shown as running', () => {
+  const $ = load({ agents: [{ id: 'a', state: 'working', last_sent_at: ago(100 * H) }, { id: 'b', state: 'working' },
+    { id: 'c', state: 'working', last_sent_at: ago(H) }] });
+  const badges = $('agentList').children.map(c => c.children[0].children[1]);
+  assert.deepEqual(badges.map(b => /최근 발신 없음/.test(b.textContent)), [true, true, false]);
+  assert.deepEqual(badges.map(b => b.className), ['badge tone-neutral', 'badge tone-neutral', 'badge tone-ok']);
+});

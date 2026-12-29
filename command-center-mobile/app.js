@@ -926,7 +926,11 @@
       var li = el('li', 'card agent-card');
       var row = el('div', 'row-between');
       row.appendChild(el('strong', null, agentLabel(a)));
-      row.appendChild(el('span', 'badge ' + STATE_TONES[a.state], '업무 ' + STATE_LABELS[a.state]));
+      var last = latestSentFor(a, snap);
+      // An IN_PROGRESS row alone is not evidence that the AI is running.
+      var unproven = a.state === 'working' && (isNaN(last) || isStaleAge(refMs - last, snap));
+      row.appendChild(el('span', 'badge ' + (unproven ? 'tone-neutral' : STATE_TONES[a.state]),
+        '업무 ' + STATE_LABELS[a.state] + (unproven ? ' 기록 · 최근 발신 없음' : ' 기록')));
       li.appendChild(row);
       if (IDENTITY_LABELS[a.identity]) {
         li.appendChild(el('p', 'notice-line', IDENTITY_LABELS[a.identity] +
@@ -951,7 +955,6 @@
         }
       }
       if (a.role) li.appendChild(el('p', 'meta-line', '역할: ' + a.role));
-      var last = latestSentFor(a, snap);
       var lastText = isNaN(last)
         ? '마지막 발신 기록: 미확인'
         : ('마지막 발신 기록: ' + formatAge(refMs - last) + ' (' + formatKst(last, true) + ' KST' +
