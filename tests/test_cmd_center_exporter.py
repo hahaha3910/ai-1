@@ -307,6 +307,7 @@ class ExporterStaticGuardTests(unittest.TestCase):
             "datetime",
             "pathlib",
             "typing",
+            "unicodedata",
         }
         imported: set[str] = set()
         for node in ast.walk(self.tree):
@@ -863,7 +864,8 @@ class RedactionTests(unittest.TestCase):
         for name, value in secrets.items():
             self.assertNotIn(value, text, name)
         self.assertEqual(snap["meta"]["redactedCount"], 10)
-        self.assertEqual(text.count("[REDACTED]"), 10)
+        rows_text = json.dumps([snap["tasks"], snap["messages"]], ensure_ascii=False)
+        self.assertEqual(rows_text.count("[REDACTED]"), 10)
         self.assertEqual(exporter.scan_sensitive_text(text), [])
         self.assertEqual(_app_scan(text), [])
 
@@ -988,13 +990,13 @@ class TimeAndStaleTests(unittest.TestCase):
         ]
         snap, _text = _export_text(rows, None)
         by_id = {t["id"]: t for t in snap["tasks"]}
-        self.assertIs(by_id["T-EXACT"]["isStale"], False)
+        self.assertIs(by_id["T-EXACT"]["isStale"], True)  # EDGEFIX: age >= threshold, same as the app
         self.assertIs(by_id["T-OLD"]["isStale"], True)
         self.assertIs(by_id["T-NEW"]["isStale"], False)
         self.assertIsNone(by_id["T-NONE"]["isStale"])
         self.assertIsNone(by_id["T-BAD"]["isStale"])
         self.assertEqual(by_id["T-NONE"]["updated_at"], "")
-        self.assertEqual(snap["aggregates"]["tasks"]["stale"], 1)
+        self.assertEqual(snap["aggregates"]["tasks"]["stale"], 2)
         self.assertEqual(snap["aggregates"]["tasks"]["unknownTime"], 2)
         self.assertEqual(snap["staleThresholdHours"], 72)
         self.assertEqual(snap["meta"]["staleThresholdHours"], 72)

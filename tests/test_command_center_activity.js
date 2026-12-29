@@ -70,10 +70,10 @@ test('older send remains stale even with a future message or recent registry dat
     last_verified_at: now, connection_registered: false
   }], [{id: 'm-future', sender: 'agent-a', time: '2026-12-23T00:00:00+09:00'}]), 'fixture').ok, true);
   let card = cards(document)[0];
-  assert.match(card, /발신 기록 72시간 초과/);
+  assert.match(card, /발신 기록 72시간 이상 경과/);
   assert.match(card, /연결 등록 기록: 아니오/);
   assert.equal(api.refreshNow('manual'), true);
-  assert.match(cards(document)[0], /발신 기록 72시간 초과/);
+  assert.match(cards(document)[0], /발신 기록 72시간 이상 경과/);
 });
 test('legacy fallback uses exact sender id not display name or unrelated sender', () => {
   const {api, document} = loadApp();

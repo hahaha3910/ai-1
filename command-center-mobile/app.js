@@ -17,13 +17,23 @@
   var REFRESH_INTERVAL_MS = 5 * 60 * 1000;
   var MAX_SNAPSHOT_CHARS = 500000;
   var MAX_SNAPSHOT_BYTES = 1500000;
-  var STALE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
+  var DEFAULT_STALE_HOURS = 72;
+  var MAX_STALE_HOURS = 24 * 365;
+  var HOUR_MS = 60 * 60 * 1000;
+  var MAX_SUMMARY_ITEMS = 12;
   var MESSAGE_LIMIT = 8;
   var SNAPSHOT_SCHEMA = 'command-center-mobile.snapshot.v1';
   var MAX_ITEMS = { tracks: 20, agents: 30, tasks: 200, messages: 200 };
 
   var STATE_LABELS = { waiting: '대기', working: '진행', blocked: '막힘', unknown: '미확인' };
   var STATE_TONES = { waiting: 'tone-warn', working: 'tone-ok', blocked: 'tone-danger', unknown: 'tone-neutral' };
+  var IDENTITY_LABELS = {
+    registered: '',
+    unlisted: '',
+    ambiguous: '별칭 미해결',
+    unregistered: '미등록 이름'
+  };
+  var CONFLICT_LABELS = { status: '상태', owner: '담당', content: '내용' };
   var TONES = { ok: true, warn: true, danger: true, neutral: true };
 
   // Each pattern: kind, label, source, flags (default 'g'), optional requires (fast-exit char),
@@ -389,10 +399,30 @@
     return Array.isArray(value) ? value.slice(0, limit) : [];
   }
 
-  function sortNewestFirst(items, timeKey) {
+  function cleanCount(value, fallback) {
+    return typeof value === 'number' && isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+  }
+
+  function cleanList(value, limit, maxLen) {
+    return sliceItems(value, limit).map(function (v) { return cleanText(v, maxLen); }).filter(Boolean);
+  }
+
+  function cleanStaleHours(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0 && value <= MAX_STALE_HOURS
+      ? value : DEFAULT_STALE_HOURS;
+  }
+
+  // Future timestamps (relative to the snapshot) and unreadable ones are never
+  // treated as "latest": they sort last and carry no age.
+  function usableTime(value, refMs) {
+    var t = parseTime(value);
+    return !isNaN(t) && !isNaN(refMs) && t > refMs ? NaN : t;
+  }
+
+  function sortNewestFirst(items, timeKey, refMs) {
     items.sort(function (a, b) {
-      var av = parseTime(a[timeKey]);
-      var bv = parseTime(b[timeKey]);
+      var av = usableTime(a[timeKey], refMs);
+      var bv = usableTime(b[timeKey], refMs);
       if (isNaN(av) && isNaN(bv)) return 0;
       if (isNaN(av)) return 1;
       if (isNaN(bv)) return -1;
@@ -407,6 +437,8 @@
     snap.schema = SNAPSHOT_SCHEMA;
     snap.synthetic = getOwn(raw, 'synthetic', false) === true;
     snap.generated_at = cleanText(getOwn(raw, 'generated_at', ''), 40);
+    snap.stale_hours = cleanStaleHours(getOwn(raw, 'staleThresholdHours', null));
+    var refMs = refTimeMs(snap);
 
     var rawGates = getOwn(raw, 'gates', null);
     if (isRecord(rawGates)) {
@@ -454,6 +486,29 @@
       var registered = getOwn(r, 'connection_registered', null);
       a.connection_registered = typeof registered === 'boolean' ? registered : null;
       a.note = cleanText(getOwn(r, 'note', ''), 160);
+      a.last_sent_date_only = getOwn(r, 'last_sent_date_only', false) === true;
+      var identity = cleanText(getOwn(r, 'identity_status', ''), 16);
+      a.identity = hasOwn(IDENTITY_LABELS, identity) ? identity : 'unlisted';
+      a.candidates = cleanList(getOwn(r, 'identity_candidates', null), 5, 80);
+      a.registry_rows = cleanCount(getOwn(r, 'registry_rows', 0), 0);
+      a.open_task_count = cleanCount(getOwn(r, 'open_task_count', null), null);
+      var rawCounts = getOwn(r, 'task_counts', null);
+      a.counts = null;
+      if (isRecord(rawCounts)) {
+        a.counts = Object.create(null);
+        ['OPEN', 'IN_PROGRESS', 'BLOCKED', 'DONE'].forEach(function (k) {
+          a.counts[k] = cleanCount(getOwn(rawCounts, k, 0), 0);
+        });
+      }
+      a.current = [];
+      sliceItems(getOwn(r, 'current_tasks', null), 3).forEach(function (c) {
+        if (!isRecord(c)) return;
+        var item = Object.create(null);
+        item.id = cleanId(getOwn(c, 'id', ''));
+        item.title = cleanText(getOwn(c, 'title', ''), 160);
+        item.status = cleanText(getOwn(c, 'status', ''), 24);
+        a.current.push(item);
+      });
       agents.push(a);
     });
     snap.agents = agents;
@@ -472,10 +527,15 @@
         t.owner = cleanId(getOwn(tr, 'owner', ''));
         t.status = cleanText(getOwn(tr, 'status', ''), 24);
         t.updated_at = cleanText(getOwn(tr, 'updated_at', ''), 40);
+        t.owner_raw = cleanId(getOwn(tr, 'owner_raw', ''));
+        t.duplicate_count = cleanCount(getOwn(tr, 'duplicate_count', 1), 1);
+        t.conflict_fields = cleanList(getOwn(tr, 'conflict_fields', null), 3, 16)
+          .filter(function (f) { return hasOwn(CONFLICT_LABELS, f); });
         tasks.push(t);
       }
     }
-    snap.tasks = sortNewestFirst(tasks, 'updated_at').slice(0, MAX_ITEMS.tasks);
+    markDuplicateTasks(tasks);
+    snap.tasks = sortNewestFirst(tasks, 'updated_at', refMs).slice(0, MAX_ITEMS.tasks);
 
     var messages = [];
     var rawMessages = getOwn(raw, 'messages', null);
@@ -487,14 +547,90 @@
         m.id = cleanId(getOwn(mr, 'id', ''));
         m.time = cleanText(getOwn(mr, 'time', ''), 40);
         m.sender = cleanId(getOwn(mr, 'sender', ''));
+        m.sender_raw = cleanId(getOwn(mr, 'sender_raw', ''));
         m.subject = cleanText(getOwn(mr, 'subject', ''), 160);
         m.text = cleanText(getOwn(mr, 'text', ''), 400);
         messages.push(m);
       }
     }
-    snap.messages = sortNewestFirst(messages, 'time').slice(0, MAX_ITEMS.messages);
+    snap.messages = sortNewestFirst(messages, 'time', refMs).slice(0, MAX_ITEMS.messages);
+
+    function mapSummary(key, fields) {
+      var out = [];
+      sliceItems(getOwn(raw, key, null), MAX_SUMMARY_ITEMS).forEach(function (r) {
+        if (!isRecord(r)) return;
+        var item = Object.create(null);
+        fields.forEach(function (f) { item[f] = cleanText(getOwn(r, f, ''), 200); });
+        item.words = cleanList(getOwn(r, 'verdict_words', null), 5, 16);
+        item.cost = cleanCount(getOwn(r, 'cost_krw', null), null);
+        out.push(item);
+      });
+      return out;
+    }
+    snap.reports = mapSummary('reports', ['id', 'time', 'author', 'title']);
+    snap.outputs = mapSummary('outputs', ['task_id', 'owner', 'status', 'ref', 'time']);
+    snap.approvals = mapSummary('approvals', ['id', 'source', 'requester', 'text', 'time']);
+    snap.totals = readTotals(getOwn(raw, 'aggregates', null));
 
     return snap;
+  }
+
+  // Rows that share a task id are never merged or dropped, only labelled. Snapshots
+  // written before duplicate_count existed are checked here as well.
+  function markDuplicateTasks(tasks) {
+    var groups = Object.create(null);
+    tasks.forEach(function (t) {
+      if (!t.id) return;
+      var key = 'id:' + t.id;
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(t);
+    });
+    Object.keys(groups).forEach(function (key) {
+      var group = groups[key];
+      if (group.length < 2) return;
+      [['status', 'status'], ['owner', 'owner'], ['content', 'title']].forEach(function (pair) {
+        var differs = group.some(function (t) { return t[pair[1]] !== group[0][pair[1]]; });
+        if (!differs) return;
+        group.forEach(function (t) {
+          if (t.conflict_fields.indexOf(pair[0]) < 0) t.conflict_fields.push(pair[0]);
+        });
+      });
+      group.forEach(function (t) { t.duplicate_count = Math.max(t.duplicate_count, group.length); });
+    });
+  }
+
+  // Full-sheet counts from the exporter. Missing values stay null so the screen can
+  // say "미확인" instead of showing a reassuring zero.
+  function readTotals(aggregates) {
+    var src = isRecord(aggregates) ? aggregates : {};
+    function section(name) {
+      var v = getOwn(src, name, null);
+      return isRecord(v) ? v : {};
+    }
+    function num(rec, key) { return cleanCount(getOwn(rec, key, null), null); }
+    var totals = Object.create(null);
+    var tasks = section('tasks');
+    var status = getOwn(tasks, 'byStatus', null);
+    status = isRecord(status) ? status : {};
+    totals.rows = num(tasks, 'total');
+    totals.unique = num(tasks, 'uniqueIds');
+    totals.stale = num(tasks, 'stale');
+    totals.duplicate_ids = num(tasks, 'duplicateIds');
+    totals.status_conflicts = num(tasks, 'statusConflicts');
+    totals.open = num(status, 'OPEN');
+    totals.in_progress = num(status, 'IN_PROGRESS');
+    totals.blocked = num(status, 'BLOCKED');
+    totals.done = num(status, 'DONE');
+    totals.other = num(status, 'OTHER');
+    totals.future_tasks = num(tasks, 'futureTime');
+    totals.future_messages = num(section('messages'), 'futureTime');
+    totals.approvals = num(section('approvals'), 'total');
+    totals.unresolved = num(section('identity'), 'unresolvedCount');
+    totals.omitted_agents = num(section('identity'), 'omittedAgents');
+    totals.cost_total = num(section('costs'), 'recordedTotalKrw');
+    totals.cost_rows = num(section('costs'), 'reportRows');
+    totals.cost_unknown = num(section('costs'), 'unknownRows');
+    return totals;
   }
 
   function parseSnapshotText(text) {
@@ -610,11 +746,46 @@
     return { byId: byId, byName: byName };
   }
 
+  // Show "이름 (id)" once; when the name is just the id written again, show it once.
+  function agentLabel(a) {
+    if (!a.name || a.name === a.id) return a.id || a.name || '이름 없음 AI';
+    if (!a.id || a.name.toLowerCase().indexOf(a.id.toLowerCase()) >= 0) return a.name;
+    return a.name + ' (' + a.id + ')';
+  }
+
+  function staleMs(snap) {
+    return snap.stale_hours * HOUR_MS;
+  }
+
+  function isStaleAge(age, snap) {
+    return !isNaN(age) && age >= 0 && age >= staleMs(snap);
+  }
+
+  function staleLabel(snap) {
+    var h = snap.stale_hours;
+    return h % 24 === 0 ? (h / 24) + '일' : h + '시간';
+  }
+
+  function elapsedLabel(ms) {
+    return ms >= 24 * HOUR_MS ? Math.floor(ms / (24 * HOUR_MS)) + '일' : Math.floor(ms / HOUR_MS) + '시간';
+  }
+
+  function rawNameNote(raw, resolved) {
+    return raw && raw !== resolved ? '시트 표기: ' + raw : '';
+  }
+
+  function timeLabel(value, refMs) {
+    var t = parseTime(value);
+    if (isNaN(t)) return value ? '시각 해석 불가 (' + value + ')' : '시각 미기록';
+    if (t > refMs) return '미래 시각 기록 (' + formatKst(t, true) + ' KST) · 집계 제외';
+    return formatAge(refMs - t) + ' (' + formatKst(t, true) + ' KST)';
+  }
+
   function labelForAgent(key, idx) {
     if (!key) return '';
     if (hasOwn(idx.byId, key)) {
       var a = idx.byId[key];
-      return a.name ? a.name + ' (' + a.id + ')' : a.id;
+      return agentLabel(a);
     }
     if (hasOwn(idx.byName, key)) return key;
     return key;
@@ -696,7 +867,7 @@
       addMetaRow(dl, '게이트', t.gate);
       addMetaRow(dl, '담당', labelForAgent(t.owner, idx));
       var ts = parseTime(t.updated_at);
-      addMetaRow(dl, '갱신', isNaN(ts) ? t.updated_at : (formatAge(refMs - ts) + ' (' + formatKst(ts, true) + ' KST)'));
+      addMetaRow(dl, '갱신', isNaN(ts) ? t.updated_at : timeLabel(t.updated_at, refMs));
       card.appendChild(dl);
       if (t.note) card.appendChild(el('p', 'meta-line', t.note));
       list.appendChild(card);
@@ -754,17 +925,40 @@
     snap.agents.forEach(function (a) {
       var li = el('li', 'card agent-card');
       var row = el('div', 'row-between');
-      row.appendChild(el('strong', null, a.name || a.id || '이름 없음 AI'));
+      row.appendChild(el('strong', null, agentLabel(a)));
       row.appendChild(el('span', 'badge ' + STATE_TONES[a.state], '업무 ' + STATE_LABELS[a.state]));
       li.appendChild(row);
+      if (IDENTITY_LABELS[a.identity]) {
+        li.appendChild(el('p', 'notice-line', IDENTITY_LABELS[a.identity] +
+          (a.candidates.length ? ' · 후보: ' + a.candidates.join(', ') : '') + ' · 자동으로 합치지 않음'));
+      }
+      if (a.registry_rows > 1) {
+        li.appendChild(el('p', 'notice-line', 'AGENTS에 같은 id가 ' + a.registry_rows + '행 있음 · 마지막 행을 표시'));
+      }
+      if (a.counts) {
+        var recorded = a.counts.OPEN + a.counts.IN_PROGRESS + a.counts.BLOCKED + a.counts.DONE;
+        li.appendChild(el('p', 'meta-line', '업무 기록: 완료 ' + a.counts.DONE + ' / ' + recorded + '행 · 진행 ' +
+          a.counts.IN_PROGRESS + ' · 대기 ' + a.counts.OPEN + ' · 막힘 ' + a.counts.BLOCKED));
+      }
+      if (a.current.length) {
+        var cur = el('ul', 'mini-list');
+        a.current.forEach(function (c) {
+          cur.appendChild(el('li', null, '[' + (c.status || '상태 없음') + '] ' + c.id + ' ' + c.title));
+        });
+        li.appendChild(cur);
+        if (a.open_task_count !== null && a.open_task_count > a.current.length) {
+          li.appendChild(el('p', 'meta-line', '외 미완료 ' + (a.open_task_count - a.current.length) + '건'));
+        }
+      }
       if (a.role) li.appendChild(el('p', 'meta-line', '역할: ' + a.role));
       var last = latestSentFor(a, snap);
       var lastText = isNaN(last)
         ? '마지막 발신 기록: 미확인'
-        : ('마지막 발신 기록: ' + formatAge(refMs - last) + ' (' + formatKst(last, true) + ' KST)');
+        : ('마지막 발신 기록: ' + formatAge(refMs - last) + ' (' + formatKst(last, true) + ' KST' +
+          (a.last_sent_date_only && last === parseTime(a.last_sent_at) ? ' · 날짜만 기록됨' : '') + ')');
       li.appendChild(el('p', 'meta-line', lastText));
-      if (!isNaN(last) && refMs - last > STALE_AFTER_MS) {
-        li.appendChild(el('p', 'meta-line', '발신 기록 72시간 초과 · 현재 활동 미확인'));
+      if (!isNaN(last) && isStaleAge(refMs - last, snap)) {
+        li.appendChild(el('p', 'notice-line', '발신 기록 ' + snap.stale_hours + '시간 이상 경과 · 현재 활동 미확인'));
       }
       var registered = a.connection_registered;
       var verified = parseTime(a.last_verified_at);
@@ -775,7 +969,7 @@
         (registered === true ? '예' : registered === false ? '아니오' : '미확인') +
         ' · 확인 시각: ' + verifiedText));
       if (a.note) li.appendChild(el('p', 'meta-line', a.note));
-      li.setAttribute('aria-label', (a.name || a.id || 'AI') + ' 업무 기록 ' + STATE_LABELS[a.state]);
+      li.setAttribute('aria-label', agentLabel(a) + ' 업무 기록 ' + STATE_LABELS[a.state]);
       list.appendChild(li);
     });
   }
@@ -787,18 +981,18 @@
     var snap = state.snapshot;
     if (!snap) {
       setText(summary, '');
-      list.appendChild(el('li', 'empty', '스냅샷을 불러오면 업무와 3일 이상 오래된 업무가 표시됩니다.'));
+      list.appendChild(el('li', 'empty', '스냅샷을 불러오면 업무와 오래된 업무가 표시됩니다.'));
       return;
     }
     var refMs = refTimeMs(snap);
     var idx = buildAgentIndex(snap);
     var items = snap.tasks.map(function (t) {
-      var ms = parseTime(t.updated_at);
+      var ms = usableTime(t.updated_at, refMs);
       return { task: t, ms: ms, age: isNaN(ms) ? NaN : refMs - ms };
     });
     items.sort(function (a, b) {
-      var aStale = !isNaN(a.age) && a.age >= STALE_AFTER_MS;
-      var bStale = !isNaN(b.age) && b.age >= STALE_AFTER_MS;
+      var aStale = isStaleAge(a.age, snap);
+      var bStale = isStaleAge(b.age, snap);
       if (aStale !== bStale) return aStale ? -1 : 1;
       var bv = isNaN(b.ms) ? -Infinity : b.ms;
       var av = isNaN(a.ms) ? -Infinity : a.ms;
@@ -807,27 +1001,38 @@
     });
     var staleCount = 0;
     items.forEach(function (it) {
-      if (!isNaN(it.age) && it.age >= STALE_AFTER_MS) staleCount += 1;
+      if (isStaleAge(it.age, snap)) staleCount += 1;
     });
-    setText(summary, '3일 이상 오래된 업무 ' + staleCount + '건 / 전체 ' + items.length + '건 (스냅샷 시각 기준)');
+    var label = staleLabel(snap);
+    setText(byId('taskHeading'), '업무 — ' + label + ' 이상 오래된 업무 강조');
+    var total = snap.totals.rows;
+    var shownNote = total !== null && total > items.length ? ' · 시트 전체 ' + total + '건 중 최근 ' + items.length + '건 표시' : '';
+    setText(summary, label + ' 이상 오래된 업무 ' + staleCount + '건 / 전체 ' + items.length + '건 (스냅샷 시각 기준)' + shownNote);
     if (!items.length) {
       list.appendChild(el('li', 'empty', '업무 데이터가 없습니다.'));
       return;
     }
     items.forEach(function (it) {
       var t = it.task;
-      var stale = !isNaN(it.age) && it.age >= STALE_AFTER_MS;
+      var stale = isStaleAge(it.age, snap);
       var li = el('li', 'card task-card' + (stale ? ' is-stale' : ''));
       var row = el('div', 'row-between');
       row.appendChild(el('strong', 'task-title', t.title || '(제목 없음) ' + t.id));
-      if (stale) row.appendChild(el('span', 'badge tone-danger', '3일+ · ' + Math.floor(it.age / 86400000) + '일 경과'));
+      if (stale) row.appendChild(el('span', 'badge tone-danger', label + '+ · ' + elapsedLabel(it.age) + ' 경과'));
       else row.appendChild(el('span', 'badge tone-neutral', t.status || '상태 없음'));
       li.appendChild(row);
+      if (t.duplicate_count > 1) {
+        var fields = t.conflict_fields.map(function (f) { return CONFLICT_LABELS[f]; });
+        li.appendChild(el('p', 'notice-line', '업무 ID 중복 ' + t.duplicate_count + '행' +
+          (fields.length ? ' · 서로 다름: ' + fields.join('·') : ' · 내용 동일') + ' · 원본 확인 필요'));
+      }
       var meta = [];
       if (t.id) meta.push(t.id);
       meta.push('담당: ' + (labelForAgent(t.owner, idx) || '미지정'));
       meta.push('상태: ' + (t.status || '미기록'));
-      meta.push('갱신: ' + (isNaN(it.age) ? '시각 불명' : formatAge(it.age) + ' (' + formatKst(it.ms, true) + ' KST)'));
+      var ownerNote = rawNameNote(t.owner_raw, t.owner);
+      if (ownerNote) meta.push(ownerNote);
+      meta.push('갱신: ' + timeLabel(t.updated_at, refMs));
       li.appendChild(el('p', 'meta-line', meta.join(' · ')));
       list.appendChild(li);
     });
@@ -842,8 +1047,9 @@
       return;
     }
     var idx = buildAgentIndex(snap);
+    var refMs = refTimeMs(snap);
     var items = snap.messages.map(function (m) {
-      return { msg: m, ms: parseTime(m.time) };
+      return { msg: m, ms: usableTime(m.time, refMs) };
     });
     items.sort(function (a, b) {
       var bv = isNaN(b.ms) ? -Infinity : b.ms;
@@ -861,15 +1067,110 @@
       var li = el('li', 'card message-card');
       var row = el('div', 'row-between');
       row.appendChild(el('strong', null, labelForAgent(m.sender, idx) || m.sender || '보낸이 미기록'));
-      row.appendChild(el('span', 'meta-line', isNaN(it.ms) ? (m.time || '시각 미기록') : formatKst(it.ms, true) + ' KST'));
+      row.appendChild(el('span', 'meta-line', isNaN(it.ms) ? timeLabel(m.time, refMs) : formatKst(it.ms, true) + ' KST'));
       li.appendChild(row);
+      var senderNote = rawNameNote(m.sender_raw, m.sender);
+      if (senderNote) li.appendChild(el('p', 'meta-line', senderNote));
       if (m.subject) li.appendChild(el('p', 'msg-subject', m.subject));
       if (m.text) li.appendChild(el('p', 'msg-text', m.text));
       list.appendChild(li);
     });
   }
 
+  function countText(value, unit) {
+    return value === null ? '미확인' : value + unit;
+  }
+
+  function addSummaryCard(parent, value, label, tone, target) {
+    var card = el('a', 'summary-card' + (tone ? ' ' + tone : ''));
+    card.setAttribute('href', '#' + target);
+    card.appendChild(el('span', 'num', value));
+    card.appendChild(el('span', 'lbl', label));
+    parent.appendChild(card);
+  }
+
+  function renderOverview() {
+    var grid = byId('overviewGrid');
+    var alerts = byId('overviewAlerts');
+    var note = byId('overviewNote');
+    clearNode(grid);
+    clearNode(alerts);
+    var snap = state.snapshot;
+    if (!snap) {
+      setText(note, '스냅샷을 불러오면 업무·승인·비용 요약이 표시됩니다.');
+      return;
+    }
+    var t = snap.totals;
+    addSummaryCard(grid, countText(t.approvals, '건'), '승인 필요', t.approvals ? 'tone-warn' : '', 'approvalSection');
+    addSummaryCard(grid, countText(t.in_progress, '건'), '진행 기록', '', 'taskSection');
+    addSummaryCard(grid, countText(t.open, '건'), '대기', '', 'taskSection');
+    addSummaryCard(grid, countText(t.blocked, '건'), '막힘', t.blocked ? 'tone-danger' : '', 'taskSection');
+    addSummaryCard(grid, countText(t.done, '건'), '완료 기록', '', 'taskSection');
+    var hasCost = t.cost_rows !== null && t.cost_rows > 0;
+    addSummaryCard(grid, hasCost ? countText(t.cost_total, '원') : '미확인', '기록된 비용',
+      hasCost && t.cost_total > 0 ? 'tone-danger' : '', 'reportSection');
+
+    var lines = [];
+    if (t.duplicate_ids) lines.push('업무 ID 중복 ' + t.duplicate_ids + '개 (상태 상충 ' + countText(t.status_conflicts, '개') + ') — 합치지 않고 표시만 함');
+    if (t.unresolved) lines.push('어느 AI인지 확정하지 못한 이름 ' + t.unresolved + '개');
+    if (t.future_tasks || t.future_messages) lines.push('미래 시각 기록: 업무 ' + (t.future_tasks || 0) + '건 · 메시지 ' + (t.future_messages || 0) + '건 — 활동·경과 집계에서 제외');
+    if (hasCost && t.cost_unknown) lines.push('비용 칸을 읽을 수 없는 보고 ' + t.cost_unknown + '건 — 0원으로 간주하지 않음');
+    if (t.omitted_agents) lines.push('표시 상한으로 숨긴 AI 이름 ' + t.omitted_agents + '개');
+    if (t.other) lines.push('표준 상태가 아닌 업무 ' + t.other + '건');
+    lines.forEach(function (line) { alerts.appendChild(el('li', null, line)); });
+    setText(note, t.rows === null
+      ? '이 스냅샷에는 전체 집계가 없습니다. 최신 변환기로 다시 만드세요.'
+      : '업무 ' + t.rows + '행 · 고유 ID ' + countText(t.unique, '개') + ' · 완료 기록 ' + countText(t.done, '행') +
+        '. 시트에 적힌 건수이며 추정 진행률이나 실시간 실행 상태가 아닙니다.');
+  }
+
+  function renderSummaryList(listId, items, emptyText, build) {
+    var list = byId(listId);
+    clearNode(list);
+    if (!state.snapshot) {
+      list.appendChild(el('li', 'empty', '스냅샷을 불러오면 표시됩니다.'));
+      return;
+    }
+    if (!items.length) {
+      list.appendChild(el('li', 'empty', emptyText));
+      return;
+    }
+    var idx = buildAgentIndex(state.snapshot);
+    var refMs = refTimeMs(state.snapshot);
+    items.forEach(function (item) {
+      var li = el('li', 'card');
+      build(li, item, idx, refMs);
+      list.appendChild(li);
+    });
+  }
+
+  function renderResults() {
+    var snap = state.snapshot;
+    renderSummaryList('approvalList', snap ? snap.approvals : [],
+      snap && snap.totals.approvals === null
+        ? '승인 요청 정보가 없는 스냅샷입니다(미확인).'
+        : '명시적으로 등록된 승인 요청이 없습니다. 메시지 본문의 승인 언급은 세지 않습니다.',
+      function (li, a, idx, refMs) {
+        li.appendChild(el('strong', null, a.text || a.id));
+        li.appendChild(el('p', 'meta-line', a.id + ' · 요청: ' + (labelForAgent(a.requester, idx) || '미기록') +
+          ' · ' + timeLabel(a.time, refMs)));
+      });
+    renderSummaryList('reportList', snap ? snap.reports : [], 'REPORT 입력이 없는 스냅샷입니다.', function (li, r, idx, refMs) {
+      li.appendChild(el('strong', null, r.title || r.id));
+      li.appendChild(el('p', 'meta-line', r.id + ' · ' + (labelForAgent(r.author, idx) || '작성자 미기록') + ' · ' + timeLabel(r.time, refMs)));
+      li.appendChild(el('p', 'meta-line', '본문에 나온 판정 단어: ' + (r.words.length ? r.words.join(', ') : '없음') +
+        ' · 비용 기록: ' + (r.cost === null ? '미확인' : r.cost + '원')));
+    });
+    renderSummaryList('outputList', snap ? snap.outputs : [], '결과물 위치가 기록된 업무가 없습니다.', function (li, o, idx, refMs) {
+      li.appendChild(el('strong', null, o.ref));
+      li.appendChild(el('p', 'meta-line', o.task_id + ' · ' + (labelForAgent(o.owner, idx) || '담당 미기록') +
+        ' · 업무 상태 ' + (o.status || '미기록') + ' · ' + timeLabel(o.time, refMs)));
+    });
+  }
+
   function renderAll() {
+    renderOverview();
+    renderResults();
     renderGates();
     renderTracks();
     renderAgents();
@@ -1005,7 +1306,7 @@
     select.appendChild(allOpt);
     agents.forEach(function (a) {
       if (!a.id) return;
-      var opt = el('option', null, (a.name || a.id) + ' (' + a.id + ')');
+      var opt = el('option', null, agentLabel(a));
       opt.value = a.id;
       select.appendChild(opt);
     });
@@ -1225,6 +1526,10 @@
     updateCommandFields();
     renderAll();
     updateRefreshLabels();
+    var embedded = byId('embeddedSnapshot');
+    if (embedded && embedded.textContent && embedded.textContent.trim()) {
+      if (loadSnapshotText(embedded.textContent, '페이지에 포함된 스냅샷').ok) byId('snapshotDetails').open = false;
+    }
 
     byId('commandType').addEventListener('change', function () {
       updateCommandFields();
@@ -1303,7 +1608,7 @@
 
   window.CommandCenterMobile = {
     REFRESH_INTERVAL_MS: REFRESH_INTERVAL_MS,
-    STALE_AFTER_MS: STALE_AFTER_MS,
+    STALE_AFTER_MS: DEFAULT_STALE_HOURS * HOUR_MS,
     SNAPSHOT_SCHEMA: SNAPSHOT_SCHEMA,
     parseSnapshotText: parseSnapshotText,
     scanSensitiveText: scanSensitiveText,

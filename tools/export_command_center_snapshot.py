@@ -31,6 +31,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +48,14 @@ MAX_INPUT_BYTES = 5 * 1024 * 1024
 MAX_SNAPSHOT_CHARS = 500000
 MAX_SNAPSHOT_BYTES = 1500000
 MAX_ITEMS = {"tracks": 20, "agents": 30, "tasks": 200, "messages": 200}
+# 관제 요약 목록(보고·결과물·승인 대기·중복 ID)의 상한. 전체 건수는 aggregates에 따로 남긴다.
+MAX_SUMMARY_ITEMS = 12
+MAX_CURRENT_TASKS = 3
+MAX_STALE_HOURS = 24 * 365
+# 승인 대기는 명시적으로 표시된 것만 센다. 본문 속 '승인' 언급으로 추측하지 않는다.
+APPROVAL_STATUSES = frozenset({"AWAITING_APPROVAL", "APPROVAL_REQUIRED", "PENDING_APPROVAL"})
+APPROVAL_REQUEST_TYPES = frozenset({"APPROVAL_REQUEST"})
+APPROVAL_CLOSE_TYPES = frozenset({"APPROVAL_GRANTED", "APPROVAL_DENIED", "APPROVAL_WITHDRAWN"})
 
 DANGEROUS_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 NOT_AGENT_IDS = frozenset({"", "all", "user", "none", "-"})
@@ -853,6 +862,25 @@ TASK_REQUIRED = (
 MESSAGE_REQUIRED = (("msg_id", ("msg_id", "id")),)
 
 
+def _time_status(dt: datetime | None, generated_dt: datetime) -> str:
+    """ok · unknown(해석 불가/없음) · future(스냅샷보다 미래). ok만 활동·경과 근거로 쓴다."""
+    if dt is None:
+        return "unknown"
+    return "future" if dt > generated_dt else "ok"
+
+
+def _stale_flag(dt: datetime | None, generated_dt: datetime, stale_delta: timedelta) -> bool | None:
+    """경과 판정은 여기 한 곳에서만 한다: 경과 >= 기준이면 True, 미확인·미래 시각이면 None."""
+    if _time_status(dt, generated_dt) != "ok":
+        return None
+    return (generated_dt - dt) >= stale_delta  # type: ignore[operator]
+
+
+def _is_date_only(value: Any) -> bool:
+    text = re.sub(r"\s*KST\s*$", "", _to_text(value).strip(), flags=re.IGNORECASE)
+    return re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", text) is not None
+
+
 def _map_tasks(
     rows: Sequence[Mapping[str, Any]],
     redactor: _Redactor,
@@ -872,11 +900,7 @@ def _map_tasks(
             ("updated_at", "updated", "last_updated", "modified_at", "created_at", "created", "timestamp", "time"),
         )
         updated_iso, updated_dt = normalize_timestamp(updated_raw, redactor)
-        is_stale: bool | None
-        if updated_dt is None:
-            is_stale = None
-        else:
-            is_stale = (generated_dt - updated_dt) > timedelta(hours=stale_hours)
+        time_status = _time_status(updated_dt, generated_dt)
         records.append(
             {
                 "id": redactor.text(raw_id, _LEN["id"]),
@@ -886,21 +910,29 @@ def _map_tasks(
                 "updated_at": updated_iso,
                 "research_id": redactor.text(_pick(row, ("research_id", "track", "project")), _LEN["id"]),
                 "task_type": redactor.text(_pick(row, ("task_type", "type")), _LEN["short"]),
-                "isStale": is_stale,
-                "_updated_dt": updated_dt,
+                "isStale": _stale_flag(updated_dt, generated_dt, timedelta(hours=stale_hours)),
+                "time_status": time_status,
+                "output_ref": redactor.text(_pick(row, ("output_ref", "output", "evidence")), _LEN["title"]),
+                # 미래·미확인 시각은 정렬과 트랙 최신시각의 근거로 쓰지 않는다.
+                "_updated_dt": updated_dt if time_status == "ok" else None,
+                "_raw_id": _to_text(raw_id).strip(),
                 "_from_ai": redactor.text(_pick(row, ("from_ai", "from", "requester")), _LEN["id"]),
             }
         )
     return records
 
 
-def _map_messages(rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> list[dict[str, Any]]:
+def _map_messages(
+    rows: Sequence[Mapping[str, Any]], redactor: _Redactor, generated_dt: datetime
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for index, row in enumerate(rows, start=2):
         raw_id = _pick(row, ("msg_id", "id"))
         if _to_text(raw_id).strip() == "":
             raise ExportError(f"MESSAGES {index}번째 행에 msg_id 값이 비어 있습니다.")
-        time_iso, time_dt = normalize_timestamp(_pick(row, ("created_at", "time", "timestamp", "created")), redactor)
+        time_raw = _pick(row, ("created_at", "time", "timestamp", "created"))
+        time_iso, time_dt = normalize_timestamp(time_raw, redactor)
+        time_status = _time_status(time_dt, generated_dt)
         msg_type = redactor.text(_pick(row, ("msg_type", "type")), _LEN["status"])
         target = redactor.text(_pick(row, ("target_id", "target", "to_ai")), _LEN["id"])
         subject_parts = []
@@ -915,7 +947,12 @@ def _map_messages(rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> lis
                 "sender": redactor.text(_pick(row, ("sender_id", "sender", "from_ai")), _LEN["id"]),
                 "subject": " ".join(subject_parts)[: _LEN["subject"]],
                 "text": redactor.text(_pick(row, ("content", "text", "message", "instruction")), _LEN["text"]),
-                "_time_dt": time_dt,
+                "time_status": time_status,
+                "_time_dt": time_dt if time_status == "ok" else None,
+                "_date_only": _is_date_only(time_raw),
+                "_msg_type": _to_text(_pick(row, ("msg_type", "type"))).strip().upper(),
+                "_raw_id": _to_text(raw_id).strip(),
+                "_raw_text": _to_text(_pick(row, ("content", "text", "message", "instruction"))),
             }
         )
     return records
@@ -928,20 +965,201 @@ def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redac
         if not agent_id:
             continue
         name = redactor.text(_pick(row, ("display_name", "name")), _LEN["name"]) or agent_id
-        role = redactor.text(_pick(row, ("role", "position")), _LEN["role"])
-        note = redactor.text(_pick(row, ("notes", "note")), _LEN["note"])
         verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at", "last_active_at")), redactor)
         registered_raw = _to_text(_pick(row, ("is_connected",))).strip().lower()
-        registered = {"true": True, "false": False}.get(registered_raw)
+        aliases = [
+            redactor.text(part, _LEN["name"])
+            for part in re.split(r"[|;,\n]", _to_text(_pick(row, ("aliases", "alias"))))
+            if part.strip()
+        ]
+        previous = index.get(agent_id)
         index[agent_id] = {
-            "connection_registered": registered,
+            "connection_registered": {"true": True, "false": False}.get(registered_raw),
             "name": name,
-            "role": role,
-            "note": note,
+            "role": redactor.text(_pick(row, ("role", "position")), _LEN["role"]),
+            "note": redactor.text(_pick(row, ("notes", "note")), _LEN["note"]),
             "last_verified_at": verified_iso,
-            "_verified_dt": verified_dt,  # type: ignore[dict-item]
+            "_verified_dt": verified_dt,
+            # 같은 id의 행이 여럿이면 마지막 행을 표시하되, 별칭 근거와 행 수는 모두 남긴다.
+            "_alias_sources": (previous["_alias_sources"] if previous else []) + [name, *aliases],
+            "_rows": (previous["_rows"] if previous else 0) + 1,
         }
     return index
+
+
+# ---------------------------------------------------------------------------
+# AI 식별: 등록표(AGENTS)에 적힌 이름과 유일하게 일치할 때만 같은 AI로 본다
+# ---------------------------------------------------------------------------
+
+
+def _alias_key(text: str) -> str:
+    """표기 차이(대소문자·전각·공백·하이픈)만 없앤 비교 키. 숫자 사이 구분자는 남긴다."""
+    folded = unicodedata.normalize("NFKC", text).casefold().strip()
+    folded = re.sub(r"(?<=\d)[\s\-_]+(?=\d)", "#", folded)
+    return re.sub(r"[\s\-_]+", "", folded)
+
+
+def _alias_parts(text: str) -> list[str]:
+    """'피클 3 (Pickle-3)' → ['피클 3', 'Pickle-3']. 괄호가 없으면 원문 하나."""
+    match = re.fullmatch(r"\s*([^()]+?)\s*\(([^()]+)\)\s*", unicodedata.normalize("NFKC", text))
+    return [match.group(1).strip(), match.group(2).strip()] if match else [text]
+
+
+class _AgentResolver:
+    """시트 표기 → 등록 id. 모호하거나 등록되지 않은 표기는 바꾸지 않고 미해결로 남긴다."""
+
+    def __init__(self, agent_index: Mapping[str, Mapping[str, Any]]):
+        self._ids = set(agent_index)
+        self._keys: dict[str, set[str]] = {}
+        for agent_id, entry in agent_index.items():
+            names = [agent_id]
+            for source in entry["_alias_sources"]:
+                names.append(source)
+                names.extend(_alias_parts(source))
+            for name in names:
+                key = _alias_key(name)
+                if key:
+                    self._keys.setdefault(key, set()).add(agent_id)
+
+    def _lookup(self, text: str) -> set[str]:
+        return self._keys.get(_alias_key(text), set())
+
+    def resolve(self, raw: str) -> str:
+        if not raw or raw in self._ids:
+            return raw
+        whole = self._lookup(raw)
+        if len(whole) == 1:
+            return next(iter(whole))
+        parts = _alias_parts(raw)
+        if not whole and len(parts) == 2:
+            found = [self._lookup(part) for part in parts]
+            if all(len(item) == 1 for item in found) and found[0] == found[1]:
+                return next(iter(found[0]))
+        return raw
+
+    def candidates(self, raw: str) -> list[str]:
+        """미해결 표기의 후보. 표시용일 뿐 병합 근거로 쓰지 않는다."""
+        exact = self._lookup(raw)
+        if exact:
+            return sorted(exact)
+        key = _alias_key(raw)
+        if len(key) < 2:
+            return []
+        return sorted({i for known, ids in self._keys.items() if known.startswith(key) for i in ids})
+
+
+def _mark_duplicate_tasks(tasks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """같은 업무 id의 행을 병합·삭제하지 않고 표시한다. 반환값은 중복 id 목록."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for task in tasks:
+        groups.setdefault(task["_raw_id"], []).append(task)
+    duplicates: list[dict[str, Any]] = []
+    for group in groups.values():
+        statuses = sorted({t["status"] for t in group})
+        fields = [
+            label
+            for label, values in (
+                ("status", {t["status"] for t in group}),
+                ("owner", {t["owner"] for t in group}),
+                ("content", {t["title"] for t in group}),
+            )
+            if len(values) > 1
+        ]
+        for task in group:
+            task["duplicate_count"] = len(group)
+            task["conflict_fields"] = fields
+            task["duplicate_statuses"] = statuses if len(group) > 1 else []
+        if len(group) > 1:
+            duplicates.append(
+                {"id": group[0]["id"], "rows": len(group), "statuses": statuses, "conflict_fields": fields}
+            )
+    return sorted(duplicates, key=lambda item: ("status" not in item["conflict_fields"], item["id"]))
+
+
+def _whole_krw(value: Any) -> int | None:
+    text = _to_text(value).strip().replace(",", "")
+    text = re.sub(r"\s*(?:원|KRW)$", "", text, flags=re.IGNORECASE)
+    return int(float(text)) if re.fullmatch(r"\d{1,12}(?:\.0+)?", text) else None
+
+
+_VERDICT_RE = re.compile(r"(?<![A-Za-z0-9_])(PASS|FAIL|BLOCKED|NO-GO|CONDITIONAL)(?![A-Za-z0-9_])")
+
+
+def _map_reports(
+    rows: Sequence[Mapping[str, Any]], redactor: _Redactor, generated_dt: datetime, resolver: _AgentResolver
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """REPORT 행 → 최근 보고 목록과 비용 기록 합계. 비용 칸이 숫자가 아니면 0원으로 치지 않는다."""
+    records: list[dict[str, Any]] = []
+    total = 0
+    nonzero = 0
+    unknown = 0
+    for row in rows:
+        costs = [_whole_krw(row.get("capital_spent_krw")), _whole_krw(row.get("api_cost_krw"))]
+        cost = None if None in costs else sum(costs)  # type: ignore[arg-type]
+        if cost is None:
+            unknown += 1
+        else:
+            total += cost
+            nonzero += cost > 0
+        time_iso, time_dt = normalize_timestamp(_pick(row, ("created_at", "time")), redactor)
+        time_status = _time_status(time_dt, generated_dt)
+        body = _to_text(_pick(row, ("key_findings", "content", "summary")))
+        title = redactor.text(_pick(row, ("period", "title")), _LEN["title"])
+        records.append(
+            {
+                "id": redactor.text(_pick(row, ("id", "report_id")), _LEN["id"]),
+                "time": time_iso,
+                "time_status": time_status,
+                "author": resolver.resolve(redactor.text(_pick(row, ("author_ai", "author")), _LEN["id"])),
+                "title": title,
+                "verdict_words": sorted(set(_VERDICT_RE.findall(title + " " + body))),
+                "cost_krw": cost,
+                "_time_dt": time_dt if time_status == "ok" else None,
+            }
+        )
+    records.sort(key=lambda r: r["_time_dt"].timestamp() if r["_time_dt"] else float("-inf"), reverse=True)
+    latest = [{k: v for k, v in r.items() if not k.startswith("_")} for r in records[:MAX_SUMMARY_ITEMS]]
+    return latest, {
+        "reportRows": len(records),
+        "recordedTotalKrw": total,
+        "nonzeroRows": nonzero,
+        "unknownRows": unknown,
+    }
+
+
+def _pending_approvals(
+    tasks: Sequence[Mapping[str, Any]], messages: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """명시적 승인 요청 중 닫히지 않은 것. 승인·거절은 user 발신 기록만, 철회는 요청자 본인만 인정한다."""
+    items = [
+        {"id": t["id"], "source": "TASK", "requester": t["owner"], "text": t["title"], "time": t["updated_at"]}
+        for t in tasks
+        if t["status"] in APPROVAL_STATUSES
+    ]
+    closers = [m for m in messages if m["_msg_type"] in APPROVAL_CLOSE_TYPES]
+
+    def closes(closer: Mapping[str, Any], request: Mapping[str, Any], token: re.Pattern[str]) -> bool:
+        # 원문 발신자로 비교한다. 별칭 해석으로 AI가 'user'가 되는 일이 없어야 한다.
+        by_user = closer["_raw_sender"].strip().lower() == "user"
+        own_withdrawal = closer["_msg_type"] == "APPROVAL_WITHDRAWN" and closer["sender"] == request["sender"]
+        return (by_user or own_withdrawal) and token.search(closer["_raw_text"]) is not None
+
+    for message in messages:
+        if message["_msg_type"] not in APPROVAL_REQUEST_TYPES:
+            continue
+        token = re.compile(r"(?<![A-Za-z0-9_\-])" + re.escape(message["_raw_id"]) + r"(?![A-Za-z0-9_\-])")
+        if any(closes(closer, message, token) for closer in closers):
+            continue
+        items.append(
+            {
+                "id": message["id"],
+                "source": "MESSAGES",
+                "requester": message["sender"],
+                "text": message["text"][: _LEN["note_long"]],
+                "time": message["time"],
+            }
+        )
+    return items
 
 
 def _slug(text: str) -> str:
@@ -962,6 +1180,7 @@ def build_snapshot(
     task_rows: Sequence[Mapping[str, Any]] | None = None,
     message_rows: Sequence[Mapping[str, Any]] | None = None,
     agent_rows: Sequence[Mapping[str, Any]] | None = None,
+    report_rows: Sequence[Mapping[str, Any]] | None = None,
     *,
     mode: str = "csv",
     generated_at: datetime | str | None = None,
@@ -976,12 +1195,15 @@ def build_snapshot(
     tasks_in = normalize_rows(task_rows)
     messages_in = normalize_rows(message_rows)
     agents_in = normalize_rows(agent_rows)
+    reports_in = normalize_rows(report_rows)
     if task_rows is None and message_rows is None:
         raise ExportError("변환할 TASK/MESSAGES 입력이 없습니다.")
     if not tasks_in and not messages_in:
         raise ExportError("변환할 TASK/MESSAGES 행이 없습니다.")
-    if stale_threshold_hours <= 0:
-        raise ExportError("staleThresholdHours는 양수여야 합니다.")
+    if isinstance(stale_threshold_hours, bool) or not isinstance(stale_threshold_hours, int):
+        raise ExportError("staleThresholdHours는 정수(시간)여야 합니다.")
+    if not 0 < stale_threshold_hours <= MAX_STALE_HOURS:
+        raise ExportError(f"staleThresholdHours는 양수여야 합니다(최대 {MAX_STALE_HOURS}시간).")
 
     if generated_at is None:
         generated_dt = datetime.now(KST).replace(microsecond=0)
@@ -1015,8 +1237,21 @@ def build_snapshot(
     }
 
     tasks_full = _map_tasks(tasks_in, redactor, generated_dt, stale_threshold_hours)
-    messages_full = _map_messages(messages_in, redactor)
+    messages_full = _map_messages(messages_in, redactor, generated_dt)
     agent_index = _agent_sheet_index(agents_in, redactor)
+    resolver = _AgentResolver(agent_index)
+    # 원문 표기는 *_raw에 남기고, 등록표와 유일하게 일치하는 표기만 등록 id로 읽는다.
+    for task in tasks_full:
+        task["owner_raw"] = task["owner"]
+        task["owner"] = resolver.resolve(task["owner"])
+        task["_from_ai"] = resolver.resolve(task["_from_ai"])
+    for message in messages_full:
+        message["_raw_sender"] = message["sender"]
+        message["sender_raw"] = message["sender"]
+        message["sender"] = resolver.resolve(message["sender"])
+    duplicate_tasks = _mark_duplicate_tasks(tasks_full)
+    reports_out, cost_summary = _map_reports(reports_in, redactor, generated_dt, resolver)
+    approvals = _pending_approvals(tasks_full, messages_full)
     stale_delta = timedelta(hours=stale_threshold_hours)
 
     # --- AI 목록: AGENTS 시트 + TASK(to_ai/from_ai) + MESSAGES(sender/target) ---
@@ -1038,39 +1273,65 @@ def build_snapshot(
     for agent_id in sorted(agent_ids):
         owned = [t for t in tasks_full if t["owner"] == agent_id]
         counts = {status: 0 for status in STATUS_ORDER}
+        settled = {status: 0 for status in STATUS_ORDER}
         for task in owned:
             if task["status"] in counts:
                 counts[task["status"]] += 1
+                # 같은 id에 상충 상태가 있으면 어느 쪽이 맞는지 모르므로 상태 판단에 쓰지 않는다.
+                if "status" not in task["conflict_fields"]:
+                    settled[task["status"]] += 1
+        current = sorted(
+            (t for t in owned if t["status"] in ("IN_PROGRESS", "BLOCKED", "OPEN")),
+            key=lambda t: (
+                ("IN_PROGRESS", "BLOCKED", "OPEN").index(t["status"]),
+                -(t["_updated_dt"].timestamp() if t["_updated_dt"] else float("-inf")),
+                t["id"],
+            ),
+        )
         sent = [m for m in messages_full if m["sender"] == agent_id]
         # A task can be created/updated by someone else. Neither assignment nor
         # a registry connection check proves that this agent actually sent anything.
         # Reject future timestamps relative to the captured snapshot as evidence.
-        sent_times = [m["_time_dt"] for m in sent
-                      if m["_time_dt"] is not None and m["_time_dt"] <= generated_dt]
-        last_dt = max(sent_times) if sent_times else None
+        # (_time_dt is already None for future and unparseable values.)
+        dated = [m for m in sent if m["_time_dt"] is not None]
+        last_message = max(dated, key=lambda m: m["_time_dt"]) if dated else None
+        last_dt = last_message["_time_dt"] if last_message else None
         sheet_entry = agent_index.get(agent_id)
         verified = sheet_entry.get("_verified_dt") if sheet_entry else None
         verified_iso = (verified.isoformat(timespec="seconds")
                         if verified is not None and verified <= generated_dt else "")
         last_sent_iso = last_dt.isoformat(timespec="seconds") if last_dt else ""
         registered = sheet_entry.get("connection_registered") if sheet_entry else None
-        is_stale_agent: bool | None = None if last_dt is None else (generated_dt - last_dt) > stale_delta
+        is_stale_agent: bool | None = _stale_flag(last_dt, generated_dt, stale_delta)
         stale_task_count = sum(1 for t in owned if t["isStale"] is True)
 
-        if counts["IN_PROGRESS"] > 0:
+        if settled["IN_PROGRESS"] > 0:
             state = "working"
-        elif counts["BLOCKED"] > 0:
+        elif settled["BLOCKED"] > 0:
             state = "blocked"
-        elif counts["OPEN"] > 0:
+        elif settled["OPEN"] > 0:
             state = "waiting"
-        elif counts["DONE"] > 0:
+        elif settled["DONE"] > 0:
             state = "waiting"
         else:
             state = "unknown"
 
+        unresolved = bool(agent_index) and sheet_entry is None
+        candidates = resolver.candidates(agent_id) if unresolved else []
         agents_out.append(
             {
                 "id": agent_id,
+                "identity_status": (
+                    "registered" if sheet_entry else "unlisted" if not agent_index
+                    else "ambiguous" if candidates else "unregistered"
+                ),
+                "identity_candidates": candidates[:5],
+                "registry_rows": sheet_entry["_rows"] if sheet_entry else 0,
+                "last_sent_date_only": bool(last_message and last_message["_date_only"]),
+                "current_tasks": [
+                    {"id": t["id"], "title": t["title"], "status": t["status"]} for t in current[:MAX_CURRENT_TASKS]
+                ],
+                "open_task_count": len(current),
                 "name": sheet_entry["name"] if sheet_entry else agent_id,
                 "role": sheet_entry["role"] if sheet_entry else "",
                 "state": state,
@@ -1097,9 +1358,18 @@ def build_snapshot(
         )
 
     # 앱(app.js)의 항목 상한과 맞춰 agents·aggregates.agents 모두 30명에서 자른다(같은 id 정렬 순서).
+    # 상한을 넘으면 등록된 AI를 먼저 남기고, 몇 명이 빠졌는지 identity.omittedAgents에 적는다.
     agent_limit = MAX_ITEMS["agents"]
-    agents_out = agents_out[:agent_limit]
-    agent_aggregates = agent_aggregates[:agent_limit]
+    unresolved_names = [
+        {"name": a["id"], "candidates": a["identity_candidates"]}
+        for a in agents_out if a["identity_status"] in ("ambiguous", "unregistered")
+    ]
+    omitted_agents = max(0, len(agents_out) - agent_limit)
+    kept_ids = {
+        a["id"] for a in sorted(agents_out, key=lambda a: (a["identity_status"] != "registered", a["id"]))[:agent_limit]
+    }
+    agents_out = [a for a in agents_out if a["id"] in kept_ids]
+    agent_aggregates = [a for a in agent_aggregates if a["id"] in kept_ids]
 
     # --- 트랙: TASK의 research_id별 상태 건수 집계 (브랜치·커밋은 시트에 없으므로 비움) ---
     track_groups: dict[str, list[dict[str, Any]]] = {}
@@ -1201,8 +1471,11 @@ def build_snapshot(
             other_status += 1
         if task["isStale"] is True:
             stale_tasks += 1
-        if task["isStale"] is None:
+        if task["time_status"] == "unknown":
             unknown_time_tasks += 1
+    future_tasks = sum(1 for t in tasks_full if t["time_status"] == "future")
+    status_conflicts = sum(1 for d in duplicate_tasks if "status" in d["conflict_fields"])
+    outputs = [t for t in ordered_tasks if t["output_ref"]]
     message_times = [m["_time_dt"] for m in messages_full if m["_time_dt"] is not None]
     last_message_dt = max(message_times) if message_times else None
 
@@ -1213,10 +1486,27 @@ def build_snapshot(
             "byStatus": {**by_status, "OTHER": other_status},
             "stale": stale_tasks,
             "unknownTime": unknown_time_tasks,
+            "futureTime": future_tasks,
+            # total·byStatus는 원본 행 수다. 고유 업무 수와 중복 id는 따로 센다.
+            "uniqueIds": len({t["_raw_id"] for t in tasks_full}),
+            "duplicateIds": len(duplicate_tasks),
+            "statusConflicts": status_conflicts,
         },
+        "identity": {
+            "registered": len(agent_index),
+            "unresolved": unresolved_names[:MAX_SUMMARY_ITEMS],
+            "unresolvedCount": len(unresolved_names),
+            "duplicateRegistryIds": sorted(i for i, e in agent_index.items() if e["_rows"] > 1)[:MAX_SUMMARY_ITEMS],
+            "omittedAgents": omitted_agents,
+        },
+        "outputs": {"total": len(outputs)},
+        "approvals": {"total": len(approvals)},
+        "costs": cost_summary,
         "agents": agent_aggregates,
         "messages": {
             "total": len(messages_full),
+            "unknownTime": sum(1 for m in messages_full if m["time_status"] == "unknown"),
+            "futureTime": sum(1 for m in messages_full if m["time_status"] == "future"),
             "lastMessageAt": last_message_dt.isoformat(timespec="seconds") if last_message_dt else None,
         },
     }
@@ -1234,6 +1524,7 @@ def build_snapshot(
             "tasks": len(tasks_in),
             "messages": len(messages_in),
             "agents": len(agents_in),
+            "reports": len(reports_in),
         },
     }
 
@@ -1250,6 +1541,13 @@ def build_snapshot(
         "agents": agents_out,
         "tasks": tasks_out,
         "messages": messages_out,
+        "duplicate_tasks": duplicate_tasks[:MAX_SUMMARY_ITEMS],
+        "reports": reports_out,
+        "outputs": [
+            {"task_id": t["id"], "owner": t["owner"], "status": t["status"], "ref": t["output_ref"], "time": t["updated_at"]}
+            for t in outputs[:MAX_SUMMARY_ITEMS]
+        ],
+        "approvals": approvals[:MAX_SUMMARY_ITEMS],
         "aggregates": aggregates,
     }
 
@@ -1531,6 +1829,7 @@ def export(
     tasks_path: str | os.PathLike[str] | None = None,
     messages_path: str | os.PathLike[str] | None = None,
     agents_path: str | os.PathLike[str] | None = None,
+    reports_path: str | os.PathLike[str] | None = None,
     mode: str = "auto",
     sample: bool = False,
     synthetic: bool = False,
@@ -1542,8 +1841,8 @@ def export(
     cost_krw: int = 0,
 ) -> dict[str, Any]:
     """파일(또는 --sample)을 읽어 스냅샷 딕셔너리를 만든다."""
-    if sample and (tasks_path or messages_path or agents_path):
-        raise ExportError("--sample 과 --tasks/--messages/--agents 는 함께 쓸 수 없습니다.")
+    if sample and (tasks_path or messages_path or agents_path or reports_path):
+        raise ExportError("--sample 과 --tasks/--messages/--agents/--reports 는 함께 쓸 수 없습니다.")
     if not sample and not (tasks_path or messages_path or agents_path):
         raise ExportError("--tasks/--messages 또는 --sample 중 하나 이상이 필요합니다.")
     if mode not in ("auto", "csv", "tsv", "json"):
@@ -1578,12 +1877,14 @@ def export(
     task_rows = _load_rows(tasks_path, mode) if tasks_path else []
     message_rows = _load_rows(messages_path, mode) if messages_path else []
     agent_rows = _load_rows(agents_path, mode) if agents_path else []
+    report_rows = _load_rows(reports_path, mode) if reports_path else []
     if not task_rows and not message_rows:
         raise ExportError("변환할 TASK/MESSAGES 행이 없습니다.")
     return build_snapshot(
         task_rows,
         message_rows,
         agent_rows,
+        report_rows,
         mode=mode,
         generated_at=generated_dt,
         synthetic=bool(synthetic),
@@ -1611,6 +1912,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tasks", metavar="PATH", help="TASK 시트를 내보낸 로컬 파일")
     parser.add_argument("--messages", metavar="PATH", help="MESSAGES 시트를 내보낸 로컬 파일")
     parser.add_argument("--agents", metavar="PATH", help="(선택) AGENTS 시트를 내보낸 로컬 파일")
+    parser.add_argument("--reports", metavar="PATH", help="(선택) REPORT 시트를 내보낸 로컬 파일(보고·비용 기록)")
+    parser.add_argument(
+        "--stale-hours", type=int, default=STALE_THRESHOLD_HOURS, metavar="N",
+        help=f"비활동 판정 기준 시간(기본 {STALE_THRESHOLD_HOURS}). 경과 >= N이면 오래됨",
+    )
     parser.add_argument(
         "--mode",
         choices=("auto", "csv", "tsv", "json"),
@@ -1637,6 +1943,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tasks_path=args.tasks,
             messages_path=args.messages,
             agents_path=args.agents,
+            reports_path=args.reports,
+            stale_threshold_hours=args.stale_hours,
             mode=args.mode,
             sample=bool(args.sample),
             synthetic=bool(args.synthetic),

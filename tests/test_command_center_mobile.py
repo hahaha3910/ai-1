@@ -394,12 +394,12 @@ class CommandCenterMobileStaticTests(unittest.TestCase):
         self.assertIn("\\u200B", self.js)
         self.assertIn("\\uFF01-\\uFF5E", self.js)
         # 4) 3-day boundary is inclusive (>= 72h).
-        self.assertIn("age >= STALE_AFTER_MS", self.js)
+        self.assertIn("age >= staleMs(snap)", self.js)
         self.assertNotIn("age > STALE_AFTER_MS", self.js)
         # 5) Sort newest-first before the MAX_ITEMS slice for tasks and messages.
         self.assertIn("function sortNewestFirst", self.js)
-        self.assertIn("sortNewestFirst(tasks, 'updated_at').slice(0, MAX_ITEMS.tasks)", self.js)
-        self.assertIn("sortNewestFirst(messages, 'time').slice(0, MAX_ITEMS.messages)", self.js)
+        self.assertIn("sortNewestFirst(tasks, 'updated_at', refMs).slice(0, MAX_ITEMS.tasks)", self.js)
+        self.assertIn("sortNewestFirst(messages, 'time', refMs).slice(0, MAX_ITEMS.messages)", self.js)
         # 6) Control characters stripped and same-minute suffix counter present.
         self.assertIn("\\u0000-\\u001F\\u007F", self.js)
         self.assertIn("function nextCommandSuffix", self.js)
@@ -598,7 +598,7 @@ class CommandCenterMobileBrowserTests(unittest.TestCase):
         self.assertIn("업무 진행", cards.nth(0).inner_text())
         self.assertIn("마지막 발신 기록: 미확인", cards.nth(0).inner_text())
         self.assertIn("연결 등록 기록: 예", cards.nth(0).inner_text())
-        self.assertIn("발신 기록 72시간 초과", cards.nth(1).inner_text())
+        self.assertIn("발신 기록 72시간 이상 경과", cards.nth(1).inner_text())
         self.assertIn("연결 등록 기록: 아니오", cards.nth(1).inner_text())
         self.assertIn("마지막 발신 기록: 2시간 전", cards.nth(2).inner_text())
         self.assertIn("연결 등록 기록: 미확인", cards.nth(2).inner_text())

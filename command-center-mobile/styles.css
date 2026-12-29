@@ -545,6 +545,98 @@ textarea::placeholder {
   opacity: 0;
 }
 
+.section-nav {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+
+.section-nav .shell {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.section-nav a {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 10px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+section {
+  scroll-margin-top: 52px;
+}
+
+#overviewGrid {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+a.summary-card {
+  display: block;
+  min-height: 44px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+a.summary-card.tone-warn {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+a.summary-card.tone-danger {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+a.summary-card[class*="tone-"] .lbl {
+  color: inherit;
+}
+
+.summary-card .num {
+  overflow-wrap: anywhere;
+}
+
+.alert-list,
+.mini-list {
+  margin: 6px 0;
+  padding-left: 20px;
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+
+.notice-line {
+  margin: 4px 0 0;
+  color: var(--warn-text);
+  font-size: 0.84rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.task-card.is-stale .notice-line {
+  color: var(--danger-text);
+}
+
+.sub-heading {
+  margin-top: 16px;
+}
+
+summary {
+  min-height: 44px;
+  padding: 10px 0;
+  color: var(--accent);
+  font-weight: 700;
+  cursor: pointer;
+}
+
 footer {
   color: var(--muted);
   font-size: 0.8rem;

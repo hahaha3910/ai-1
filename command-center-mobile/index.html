@@ -17,7 +17,7 @@
     <div class="shell">
       <div class="header-top">
         <h1>연구소 관제실 <span class="badge tone-neutral">모바일 오프라인 PoC</span></h1>
-        <p class="subtitle">로컬 스냅샷 읽기 위주 · 5분 자동 갱신 · 외부 요청 0 · 합성 샘플 전용</p>
+        <p class="subtitle">로컬 스냅샷 읽기 위주 · 5분 자동 갱신 · 외부 요청 0 · 시트 자동 연결 아님</p>
       </div>
       <div class="freshness">
         <span>마지막 갱신: <strong id="lastRefresh">없음</strong></span>
@@ -28,10 +28,36 @@
     </div>
   </header>
 
+  <nav class="section-nav" aria-label="바로가기">
+    <div class="shell">
+      <a href="#overviewSection">요약</a>
+      <a href="#approvalSection">승인</a>
+      <a href="#agentSection">AI</a>
+      <a href="#taskSection">업무</a>
+      <a href="#messageSection">메시지</a>
+      <a href="#reportSection">결과</a>
+      <a href="#commandSection">명령</a>
+    </div>
+  </nav>
+
   <main id="main" class="shell" tabindex="-1">
+
+    <section id="overviewSection" aria-labelledby="overviewHeading">
+      <h2 id="overviewHeading">한눈에 보기</h2>
+      <div id="overviewGrid" class="summary-grid"></div>
+      <ul id="overviewAlerts" class="alert-list"></ul>
+      <p id="overviewNote" class="hint"></p>
+    </section>
+
+    <section id="approvalSection" aria-labelledby="approvalHeading">
+      <h2 id="approvalHeading">내 승인이 필요한 항목</h2>
+      <ul id="approvalList" class="card-list"></ul>
+    </section>
 
     <section id="snapshotSection" aria-labelledby="snapshotHeading">
       <h2 id="snapshotHeading">로컬 스냅샷 불러오기</h2>
+      <details id="snapshotDetails" open>
+        <summary>스냅샷 넣기·바꾸기</summary>
       <p class="hint" id="snapshotHint">시트에서 따로 내려받아 정리한 JSON 스냅샷을 붙여넣거나 파일을 선택하세요. 이 화면은 어떤 데이터도 외부로 보내지 않습니다.</p>
       <div class="field">
         <label for="snapshotInput">스냅샷 JSON</label>
@@ -46,6 +72,7 @@
         <button type="button" id="snapshotLoadBtn" class="btn btn-primary">붙여넣은 JSON 불러오기</button>
         <button type="button" id="snapshotClearBtn" class="btn">입력창 비우기</button>
       </div>
+      </details>
       <p id="loadStatus" class="status-line" role="status" aria-live="polite"></p>
       <p id="snapshotMeta" class="hint"></p>
       <div id="blockedBanner" class="banner banner-danger" role="alert" hidden></div>
@@ -58,7 +85,7 @@
     </section>
 
     <section id="trackSection" aria-labelledby="trackHeading">
-      <h2 id="trackHeading">4대 트랙 현황</h2>
+      <h2 id="trackHeading">트랙 현황</h2>
       <p class="hint">추정 진행률은 표시하지 않습니다. 스냅샷에 적힌 상태·커밋·게이트만 보여 줍니다.</p>
       <div id="trackList" class="card-list"></div>
     </section>
@@ -71,7 +98,7 @@
     </section>
 
     <section id="taskSection" aria-labelledby="taskHeading">
-      <h2 id="taskHeading">업무 — 3일 이상 오래된 업무 강조</h2>
+      <h2 id="taskHeading">업무 — 오래된 업무 강조</h2>
       <p id="staleSummary" class="hint"></p>
       <ul id="taskList" class="card-list"></ul>
     </section>
@@ -79,6 +106,14 @@
     <section id="messageSection" aria-labelledby="messageHeading">
       <h2 id="messageHeading">최근 메시지</h2>
       <ul id="messageList" class="card-list"></ul>
+    </section>
+
+    <section id="reportSection" aria-labelledby="reportHeading">
+      <h2 id="reportHeading">테스트·검증 보고</h2>
+      <p class="hint">판정 단어는 보고 본문에서 찾은 글자일 뿐 최종 합격 여부가 아닙니다. 원문을 확인하세요.</p>
+      <ul id="reportList" class="card-list"></ul>
+      <h3 class="sub-heading">생성된 결과물</h3>
+      <ul id="outputList" class="card-list"></ul>
     </section>
 
     <section id="commandSection" aria-labelledby="commandHeading">
@@ -134,7 +169,7 @@
 
   <footer class="shell">
     <p>안전 가드: STOP=TRUE · origin/main 무변경 · 0원 · 외부 요청 0 (CSP connect-src 'none')</p>
-    <p>오프라인 PoC · 합성 샘플만 포함 · 실제 시트 쓰기·배포·결제 없음</p>
+    <p>오프라인 화면 · 실제 시트 쓰기·배포·결제 없음</p>
   </footer>
 
   <div id="refreshAnnounce" class="sr-only" role="status" aria-live="polite"></div>
