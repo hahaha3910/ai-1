@@ -28,11 +28,19 @@ python3 -m http.server 8765 --bind 127.0.0.1
 | 2 | HMW 문제정의 | who/need/insight → "HMW 문장 만들기" → 직접 수정 |
 | 3 | 아이디어 3개·가중 평가 | 평가 기준·가중치 표(추가/삭제), 아이디어 3개, 기준별 1~5점 → **가중 평가 계산**(Σ(가중치×점수) ÷ (Σ가중치×5) × 100, 순위·동점 처리·계산 내역 표시), 사용할 아이디어 선택 |
 | 4 | 유사 서비스·반론 | 유사 서비스/사례 표, 예상 반론과 대응 |
-| 5 | 요구사항·수용기준 | 요구사항마다 측정 가능한 수용기준 |
+| 5 | 요구사항·수용기준 | 요구사항마다 측정 가능한 수용기준 + **AI 직원별 업무 배정**(선택, 아래 참고) |
 | 6 | 시제품 | 합성 예제는 문제별 로컬 HTML 시제품(iframe 미리보기), 빈 프로젝트는 "간단 시제품 만들기"로 버튼·폼이 작동하는 단일 HTML 생성. HTML/MD 다운로드 |
 | 7 | 독립 검토(수동 인계) | 인계 명세 카드(역할·입력/출력·수용 테스트·승인) + 인계서 MD 다운로드, 검토 결과 입력(검토자·점수·PASS·결함 목록), 합성 문제는 **가상 검토자 실행**(QUALITY-02 루브릭 평가) |
 | 8 | 결함 수정 최대 3라운드 | 다음 버전 결함 선택(우선순위 critical→major→minor, 회차당 최대 3개) → "수정 적용" → 7단계에서 새 버전 검토 등록. **PASS 조기 종료**, **품질 악화·회귀 시 직전 최고 버전으로 롤백**, 기록 표. **승인 게이트**(승인자 이름 필수, STOP 시 거부), "예제 자동 완주", 승인된 최종본 HTML 다운로드 |
 | 9 | 내보내기 | 발표용 요약 MD/HTML, 편집 가능한 원본 MD, JSON 기록 내보내기(전체 상태), 백업·복구 안내 |
+
+### AI 직원별 업무 배정 (5단계 · 수동 협업 모드)
+
+- **AI를 자동으로 부르지 않습니다.** 행마다 담당·역할(개발/검증/연구/총괄)·할 일·연결 요구사항·상태(대기/진행/완료/실패/차단)·증거를 사람이 적고, "배정문 복사" 또는 "배정문 다운로드 (MD)"로 받은 글을 담당에게 직접 전달합니다. 최대 20행입니다.
+- **증거가 비어 있으면 완료로 바꿀 수 없습니다.** 불러온 JSON·저장본에 증거 없는 완료가 있으면 대기로 되돌리고 배너와 해당 행에 알립니다. 허용되지 않는 상태·역할, 없는 요구사항 연결, 20행·글자 수 초과는 파일 전체를 거부합니다. 증거의 내용이 진짜인지는 확인하지 않습니다.
+- 같은 요구사항에서 같은 담당이 개발과 검증을 모두 맡으면 경고합니다(차단하지 않음).
+- 배정은 `step5.assignments`에 저장되고 요약 MD/HTML(목록)·원본 MD(표)·JSON에 들어갑니다. 0건이면 내보내기 결과가 이전과 같습니다. 이 필드가 없는 이전 JSON도 열립니다.
+- 증거 링크에 32자 이상 이어진 영문·숫자(예: 문서 공유 링크)가 있으면 민감값 규칙에 걸려 저장이 막힙니다. 파일 이름이나 SHA-1(40자)·SHA-256(64자) 해시를 적으세요.
 
 ### 합성 예제 3종 (QUALITY-02 가상 문제 재사용)
 
@@ -68,6 +76,7 @@ projects/ai-rd-lab/studio-mvp-01/
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
 │   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 64항목 (공통 2 + skill 44 + adapter 18) · fixtures/ 픽스처
 │   ├── run_p2_security.js         # Deno: P2 4건 회귀 + P3 보강 39항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책·L-06/L-09 상한·RP-055 잔여)
+│   ├── run_assignments.js         # Deno·Node 공용: 업무 배정 핵심 로직 22항목
 │   ├── fixtures/muse1_skill_cards_draft_sample.json  # muse-1 스킬 카드 6종 스키마 호환 합성 픽스처(DRAFT·operational:false)
 │   ├── fixtures/muse1_skill_cards_v2_slot_1221.raw.json  # MUSE1-RP-031 skill_cards_v2_slot.json 추출 원본(22,269B, sha256 c6014a8d…, 무수정 보존)
 │   ├── fixtures/muse1_skill_cards_v2_slot_1221.json      # 통합 픽스처 — 원본 필드 유지 + syntheticOnly·effectVerified·bundleId·title 메타 보강
@@ -144,6 +153,9 @@ LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e
 # 3-1) (선택) 연동 슬롯 계약·P2 4건 회귀만 단독 실행 — Deno
 /workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_integrations.js
 /workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_p2_security.js
+
+# 3-2) 업무 배정 핵심 로직 — Node 또는 Deno (unittest·studio_check.py에는 아직 포함되지 않음)
+node projects/ai-rd-lab/studio-mvp-01/js_tests/run_assignments.js
 
 # 4) 기존 저장소 보안·단위 테스트 (회귀)
 python3 -m unittest tests.test_security -v
