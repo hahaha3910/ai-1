@@ -74,7 +74,7 @@ projects/ai-rd-lab/studio-mvp-01/
 ├── js_tests/
 │   ├── run_parity.js              # Deno: 패리티 시나리오 실행
 │   ├── run_synthetic.js           # Deno: 합성 문제 3종 완주/회귀 + STOP 주입·엔진 주입 검증
-│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 64항목 (공통 2 + skill 44 + adapter 18) · fixtures/ 픽스처
+│   ├── run_integrations.js        # Deno: 스킬 카드 6종·MOCK adapter 계약 66항목 · fixtures/ 픽스처
 │   ├── run_p2_security.js         # Deno: P2 4건 회귀 + P3 보강 39항목 (L-08 필터·L-03/L-04 타입·L-05 loop 승인/정책·L-06/L-09 상한·RP-055 잔여)
 │   ├── run_assignments.js         # Deno·Node 공용: 업무 배정 핵심 로직 22항목
 │   ├── fixtures/muse1_skill_cards_draft_sample.json  # muse-1 스킬 카드 6종 스키마 호환 합성 픽스처(DRAFT·operational:false)
@@ -154,7 +154,7 @@ LD_LIBRARY_PATH=<chromium libs> python3 projects/ai-rd-lab/studio-mvp-01/tools/e
 /workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_integrations.js
 /workspace/.local/bin/deno run --no-remote --allow-read projects/ai-rd-lab/studio-mvp-01/js_tests/run_p2_security.js
 
-# 3-2) 업무 배정 핵심 로직 — Node 또는 Deno (unittest·studio_check.py에는 아직 포함되지 않음)
+# 3-2) 업무 배정 핵심 로직 — Node 또는 Deno (unittest에 포함, studio_check.py에는 미포함)
 node projects/ai-rd-lab/studio-mvp-01/js_tests/run_assignments.js
 
 # 4) 기존 저장소 보안·단위 테스트 (회귀)
