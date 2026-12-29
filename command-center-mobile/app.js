@@ -679,6 +679,16 @@
     if (!isRecord(raw)) {
       return { ok: false, blocked: false, error: '스냅샷은 JSON 객체여야 합니다.' };
     }
+    // Escapes such as \u0040 hide a value from the raw-text scan, so scan the decoded text too.
+    findings = scanSensitiveText(JSON.stringify(raw));
+    if (findings.length > 0) {
+      return {
+        ok: false,
+        blocked: true,
+        error: '민감정보 의심 패턴 ' + findings.length + '건이 감지되어 불러오기를 차단했습니다.',
+        findings: findings
+      };
+    }
     if (getOwn(raw, 'schema', '') !== SNAPSHOT_SCHEMA) {
       return { ok: false, blocked: false, error: 'schema 값이 ' + SNAPSHOT_SCHEMA + ' 이어야 합니다.' };
     }
@@ -707,6 +717,7 @@
     var zone = (m[7] || 'KST').toUpperCase();
     if (zone === 'Z') offset = 0;
     else if (zone !== 'KST') {
+      if (Number(zone.slice(1, 3)) > 14 || Number(zone.slice(-2)) > 59) return NaN;
       offset = Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2));
       if (zone.charAt(0) === '-') offset = -offset;
     }
@@ -1372,7 +1383,7 @@
     allOpt.value = 'ALL';
     select.appendChild(allOpt);
     agents.forEach(function (a) {
-      if (!a.id) return;
+      if (!a.id || /^(all|user)$/i.test(a.id)) return;
       var opt = el('option', null, agentLabel(a));
       opt.value = a.id;
       select.appendChild(opt);
@@ -1426,13 +1437,14 @@
     if (!hasOwn(COMMAND_TYPES, type)) {
       return { ok: false, error: '명령 종류를 선택하세요.' };
     }
-    var target = cleanText(getOwn(src, 'target', 'ALL'), 40) || 'ALL';
+    var target = cleanText(getOwn(src, 'target', 'ALL'), 200) || 'ALL'; // longer than allowed, so an over-long id is rejected, not cut
     if (!/^[A-Za-z0-9][A-Za-z0-9._\-]{0,39}$/.test(target)) {
       return { ok: false, error: '대상(target_id)은 영문·숫자·._- 조합 40자 이하만 쓸 수 있습니다.' };
     }
     var detail = cleanText(getOwn(src, 'detail', ''), 400);
-    var mergeRef = cleanText(getOwn(src, 'mergeRef', ''), 120);
-    var assignee = cleanText(getOwn(src, 'assignee', ''), 60);
+    var mergeRef = cleanText(getOwn(src, 'mergeRef', ''), 200);
+    var assignee = cleanText(getOwn(src, 'assignee', ''), 200);
+    if (assignee.length > 60) return { ok: false, error: '담당 AI 이름은 60자 이하로 입력하세요.' };
 
     if (type === 'APPROVE_MERGE') {
       if (!mergeRef) return { ok: false, error: '브랜치@커밋을 입력하세요. 예: feat/example@b2cbefc' };

@@ -586,6 +586,12 @@ def _excel_serial_to_datetime(serial: float) -> datetime | None:
 
 
 def parse_datetime_text(text: str) -> datetime | None:
+    """시각 표기를 초 단위 KST로 읽는다. 화면에 적히는 정밀도로 판정해야 변환기와 앱이 같다."""
+    dt = _parse_exact(text)
+    return dt.replace(microsecond=0) if dt is not None else None
+
+
+def _parse_exact(text: str) -> datetime | None:
     """시트에서 온 여러 시각 표기를 인식해 KST aware datetime으로 돌려준다."""
     if not isinstance(text, str):
         return None
@@ -611,9 +617,8 @@ def parse_datetime_text(text: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
-    # 화면에 적히는 정밀도(초)로 판정해야 변환기와 앱의 경과 판정이 같다.
     try:
-        return dt.astimezone(KST).replace(microsecond=0)
+        return dt.astimezone(KST)
     except OverflowError:  # 0001년·9999년 끝처럼 시간대 변환이 불가능한 값
         return None
 
@@ -941,7 +946,7 @@ def _map_tasks(
                 # 상태 정규화가 구분자·대소문자를 바꾸면 번호·키 패턴이 풀리므로 마스킹이 먼저다.
                 "status": normalize_status(redactor.text(raw_status, _LEN["text"]))[: _LEN["status"]],
                 "updated_at": updated_iso,
-                "research_id": redactor.text(_pick(row, ("research_id", "track", "project")), _LEN["id"]),
+                "research_id": redactor.ident(_pick(row, ("research_id", "track", "project")), _LEN["id"]),
                 "task_type": redactor.text(_pick(row, ("task_type", "type")), _LEN["short"]),
                 "isStale": _stale_flag(updated_dt, generated_dt, timedelta(hours=stale_hours)),
                 "time_status": time_status,
@@ -949,6 +954,7 @@ def _map_tasks(
                 # 미래·미확인 시각은 정렬과 트랙 최신시각의 근거로 쓰지 않는다.
                 "_updated_dt": updated_dt if time_status == "ok" else None,
                 "_raw_id": _to_text(raw_id).strip(),
+                "_awaits_approval": _APPROVAL_STATUS_RE.match(_to_text(raw_status).strip()) is not None,
                 "_raw_title": _to_text(_pick(row, ("instruction", "title", "task", "content", "summary"))).strip(),
                 "_from_ai": redactor.ident(_pick(row, ("from_ai", "from", "requester")), _LEN["id"]),
             }
@@ -989,6 +995,8 @@ def _map_messages(
                 "time_status": time_status,
                 "_time_dt": time_dt if time_status == "ok" else None,
                 "_date_only": _is_date_only(time_raw),
+                "_exact_dt": (_parse_exact(time_raw) if isinstance(time_raw, str) else None) or time_dt,
+                "_row": index,
                 "_msg_type": _to_text(_pick(row, ("msg_type", "type"))).strip().upper(),
                 "_raw_id": _to_text(raw_id).strip(),
                 "_raw_text": _to_text(_pick(row, ("content", "text", "message", "instruction"))),
@@ -1001,10 +1009,10 @@ def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redac
     index: dict[str, dict[str, Any]] = {}
     for row in agent_rows:
         agent_id = redactor.ident(_pick(row, ("agent_id", "id")), _LEN["id"])
-        if not agent_id:
+        if not agent_id or not _is_agent_id(agent_id):  # 'ALL'·'user'는 AI 등록 id가 될 수 없다.
             continue
         name = redactor.text(_pick(row, ("display_name", "name")), _LEN["name"]) or agent_id
-        verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at", "last_active_at")), redactor)
+        verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at",)), redactor)
         registered_raw = _to_text(_pick(row, ("is_connected",))).strip().lower()
         aliases = [
             redactor.ident(part, _LEN["name"])
@@ -1130,16 +1138,24 @@ def _whole_krw(value: Any) -> int | None:
 _VERDICT_RE = re.compile(r"(?<![A-Za-z0-9_])(PASS|FAIL|BLOCKED|NO-GO|CONDITIONAL)(?![A-Za-z0-9_])")
 
 
+def _cost_cells(row: Mapping[str, Any]) -> list[int | None]:
+    return [_whole_krw(row.get("capital_spent_krw")), _whole_krw(row.get("api_cost_krw"))]
+
+
 def _report_cost(row: Mapping[str, Any]) -> int | None:
-    costs = [_whole_krw(row.get("capital_spent_krw")), _whole_krw(row.get("api_cost_krw"))]
+    costs = _cost_cells(row)
     return None if None in costs else sum(costs)  # type: ignore[arg-type]
+
+
+def _known_cost(rows: Sequence[Mapping[str, Any]]) -> int:
+    """읽을 수 있는 칸의 합. 같은 행의 다른 칸을 못 읽어도 확인된 지출은 빼지 않는다."""
+    return sum(cell for row in rows for cell in _cost_cells(row) if cell is not None)
 
 
 def _gate_cost(declared: int, report_rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, str]:
     """게이트 비용. 기록에 비용이 있으면 0원이라고 하지 않고, 못 읽은 칸이 있으면 미확인으로 둔다."""
-    costs = [_report_cost(row) for row in report_rows]
-    known = max(declared, sum(c for c in costs if c is not None))
-    unknown = costs.count(None)
+    known = max(declared, _known_cost(report_rows))
+    unknown = [_report_cost(row) for row in report_rows].count(None)
     if unknown:
         return (known or None), f"비용 확인분 {known}원 + 미확인 {unknown}건"
     return known, "0원" if known == 0 else f"비용 {known}원"
@@ -1150,16 +1166,14 @@ def _map_reports(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """REPORT 행 → 최근 보고 목록과 비용 기록 합계. 비용 칸이 숫자가 아니면 0원으로 치지 않는다."""
     records: list[dict[str, Any]] = []
-    total = 0
+    total = _known_cost(rows)
     nonzero = 0
     unknown = 0
     for row in rows:
         cost = _report_cost(row)
         if cost is None:
             unknown += 1
-        else:
-            total += cost
-            nonzero += cost > 0
+        nonzero += any(_cost_cells(row))
         time_iso, time_dt = normalize_timestamp(_pick(row, ("created_at", "time")), redactor)
         time_status = _time_status(time_dt, generated_dt)
         body = _to_text(_pick(row, ("key_findings", "content", "summary")))
@@ -1181,17 +1195,22 @@ def _map_reports(
     return latest, {
         "reportRows": len(records),
         # 읽을 수 있는 행이 하나도 없으면 0원이 아니라 미확인이다.
-        "recordedTotalKrw": total if len(records) > unknown else None,
+        "recordedTotalKrw": total if total or len(records) > unknown else None,
         "nonzeroRows": nonzero,
         "unknownRows": unknown,
     }
 
 
-# 'REQ-1'이 'REQ-1.1'·'REQ-1:retry'·'X/REQ-1'의 일부로 일치하지 않게 한다.
-_ID_START = r"(?<![A-Za-z0-9_\-])(?<![A-Za-z0-9][.:/#])"
-_ID_END = r"(?![A-Za-z0-9_\-]|[.:/#][A-Za-z0-9])"
-# 'AWAITING_APPROVAL (user)'처럼 주석이 붙은 상태도 승인 대기로 센다.
-_APPROVAL_STATUS_RE = re.compile(r"(?:" + "|".join(sorted(APPROVAL_STATUSES)) + r")(?=$|_?[^A-Z0-9_])")
+# 업무·요청 id 뒤에 한글 조사나 문장부호는 올 수 있지만, 'REQ-1.1'·'REQ-1+retry'·'X/REQ-1'처럼
+# 기호로 이어진 다른 id의 일부로는 일치하지 않게 한다.
+_WORD = r"[^\W가-힣ㄱ-ㆎ]"
+_ID_START = rf"(?<!{_WORD})(?<!-)(?<!{_WORD}[^\s\w,;])"
+_ID_END = rf"(?!{_WORD}|-)(?![^\s\w,;]+{_WORD})"
+# 'AWAITING_APPROVAL (user)'·'AWAITING_APPROVAL - USER'처럼 주석이 붙은 상태도 승인 대기로 센다.
+_APPROVAL_STATUS_RE = re.compile(
+    r"(?:" + "|".join(name.replace("_", r"[\s_\-]+") for name in sorted(APPROVAL_STATUSES)) + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 
 
 def _pending_approvals(
@@ -1205,22 +1224,26 @@ def _pending_approvals(
         {"id": t["id"], "source": "TASK", "requester": t["owner"], "text": t["title"], "time": t["updated_at"],
          "withdrawn_by_requester": False}
         for t in tasks
-        if _APPROVAL_STATUS_RE.match(t["status"])
+        if t["_awaits_approval"]
     ]
     closers = [m for m in messages if m["_msg_type"] in APPROVAL_CLOSE_TYPES and m["_time_dt"] is not None]
+
+    def order(message: Mapping[str, Any]) -> tuple[datetime, int]:
+        # 시각이 같으면 append-only 시트의 행 순서로 앞뒤를 정한다.
+        return message["_exact_dt"], message["_row"]
 
     def refers(closer: Mapping[str, Any], request: Mapping[str, Any], token: re.Pattern[str]) -> bool:
         # 옛 승인이나 미래 시각 승인이 같은 id의 새 요청을 닫지 못하게 시간 순서를 확인한다.
         return (
             request["_time_dt"] is not None
-            and closer["_time_dt"] >= request["_time_dt"]
-            and token.search(closer["_raw_text"]) is not None
+            and order(closer) > order(request)
+            and token.search(normalize_for_scan(closer["_raw_text"])) is not None
         )
 
     for message in messages:
         if message["_msg_type"] not in APPROVAL_REQUEST_TYPES:
             continue
-        token = re.compile(_ID_START + re.escape(message["_raw_id"]) + _ID_END)
+        token = re.compile(_ID_START + re.escape(normalize_for_scan(message["_raw_id"])) + _ID_END)
         related = [closer for closer in closers if refers(closer, message, token)]
         # 정규화·별칭 해석 전의 원문 발신자로 비교한다. AI가 'user'로 해석되는 일이 없어야 한다.
         if any(closer["_raw_sender"].lower() == "user" for closer in related):
@@ -1477,16 +1500,17 @@ def build_snapshot(
             tone = "ok"
         else:
             tone = "neutral"
-        track_id = "track-" + _slug(name)
+        track_id = ("track-" + _slug(name))[: _LEN["id"]]
         if track_id in used_track_ids:
-            track_id = f"{track_id}-{seq}"
+            suffix = f"-{seq}"
+            track_id = track_id[: _LEN["id"] - len(suffix)] + suffix
         used_track_ids.add(track_id)
         track_items.append(
             (
                 max_dt,
                 name,
                 {
-                    "id": track_id[: _LEN["id"]],
+                    "id": track_id,
                     "name": name[: _LEN["name"]],
                     "branch": "",
                     "commit": "",
@@ -1676,7 +1700,10 @@ def sample_rows(now: datetime | None = None) -> tuple[list[dict[str, str]], list
     base = (now or datetime.now(KST)).astimezone(KST).replace(microsecond=0)
 
     def ago(hours: float) -> str:
-        return (base - timedelta(hours=hours)).isoformat(timespec="seconds")
+        try:
+            return (base - timedelta(hours=hours)).isoformat(timespec="seconds")
+        except OverflowError:
+            raise ExportError("--now 시각이 표현할 수 있는 범위를 벗어났습니다.") from None
 
     agent_rows = [
         {"agent_id": "syn-agent-01", "display_name": "합성 AI A", "role": "주 연구 실행 · 코드 개발", "notes": "합성 샘플"},

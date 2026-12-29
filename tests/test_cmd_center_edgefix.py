@@ -196,15 +196,27 @@ class ApprovalAndCostTests(unittest.TestCase):
         for when in (ago(hours=2), ago(hours=-1), "", "모름"):
             with self.subTest(when=when):
                 self.assertEqual(self.pending(msg("G", sender_id="user", created_at=when, **grant)), ["REQ-1"])
-        for text in ("REQ-1.1 승인", "REQ-1:retry 승인", "X/REQ-1 승인"):
+        for text in ("REQ-1.1 승인", "REQ-1:retry 승인", "X/REQ-1 승인", "REQ-1+retry", "REQ-1/2", "REQ-1é"):
             with self.subTest(text=text):
                 self.assertEqual(self.pending(msg("G", sender_id="user", **{**grant, "content": text})), ["REQ-1"])
         self.assertEqual(self.pending(msg("G", sender_id="user", **{**grant, "content": "REQ-1. 승인"})), [])
+        self.assertEqual(self.pending(msg("G", sender_id="user", **{**grant, "content": "REQ-1을 승인"})), [])
+
+    def test_same_second_approval_uses_exact_time_then_row_order(self):
+        base = ago(hours=1)[:19]
+        grant = msg("G", sender_id="user", msg_type="APPROVAL_GRANTED", content="REQ-1")
+        request = msg("REQ-1", msg_type="APPROVAL_REQUEST")
+        def left(rows):
+            return len(build(None, rows)["approvals"])
+        early, late = base + ".100+09:00", base + ".900+09:00"
+        self.assertEqual(left([request | {"created_at": late}, grant | {"created_at": early}]), 1)
+        self.assertEqual(left([grant, request]), 1)
+        self.assertEqual(left([request, grant]), 0)
 
     def test_annotated_approval_status_is_listed(self):
         rows = [task(f"T{i}", status=s) for i, s in enumerate(
-            ("AWAITING APPROVAL", "awaiting_approval (user)", "APPROVAL_REQUIRED - 대기", "APPROVAL_REQUIRED_DONE", "OPEN"))]
-        self.assertEqual(sorted(a["id"] for a in build(rows)["approvals"]), ["T0", "T1", "T2"])
+            ("AWAITING APPROVAL", "awaiting_approval (user)", "APPROVAL_REQUIRED - 대기", "APPROVAL_REQUIRED_DONE", "OPEN", "AWAITING_APPROVAL - USER"))]
+        self.assertEqual(sorted(a["id"] for a in build(rows)["approvals"]), ["T0", "T1", "T2", "T5"])
 
     def test_gate_cost_never_contradicts_the_reports(self):
         def gate(*costs):
@@ -215,6 +227,10 @@ class ApprovalAndCostTests(unittest.TestCase):
         self.assertEqual(gate("5000", "0"), (5000, 5000))
         self.assertEqual(gate("미정"), (None, None))
         self.assertEqual(gate("0", "미정"), (None, 0))
+        partial = build([task("T")], None, reports=[{"id": "R", "capital_spent_krw": "50000", "api_cost_krw": ""}])
+        self.assertEqual(partial["gates"]["cost_krw"], 50000)
+        self.assertIn("비용 확인분 50000원 + 미확인 1건", partial["gates"]["note"])
+        self.assertEqual(partial["aggregates"]["costs"]["recordedTotalKrw"], 50000)
         for bad in ("1,,2원", "0,5", "1,2345"):
             self.assertIsNone(exporter._whole_krw(bad), bad)
         self.assertEqual(exporter._whole_krw("1,234,567원"), 1234567)
@@ -263,6 +279,16 @@ class PrivacyAndIdentityTests(unittest.TestCase):
         snap = build(None, [msg("M", sender_id="user")], [{"agent_id": "a", "display_name": "A", "aliases": "user;ALL"}])
         self.assertEqual(by_id(snap["agents"])["a"]["last_sent_at"], "")
         self.assertEqual(snap["messages"][0]["sender"], "user")
+
+    def test_registry_time_reserved_ids_and_track_ids(self):
+        snap = build([task("A", research_id="a" * 74 + "b"), task("B", research_id="a" * 74 + "c"),
+                      task("C", research_id="a@" + "example.com"), task("D", research_id="b@" + "example.com")], None,
+                     [{"agent_id": "old", "last_active_at": ago(hours=1)}, {"agent_id": "ALL", "display_name": "검증봇"}])
+        self.assertEqual(by_id(snap["agents"])["old"]["last_verified_at"], "")
+        self.assertNotIn("ALL", by_id(snap["agents"]))
+        self.assertEqual(len({t["id"] for t in snap["tracks"]}), 4)
+        with self.assertRaises(exporter.ExportError):
+            exporter.sample_rows(datetime(1, 1, 1, tzinfo=exporter.KST))
 
     def test_late_difference_and_extreme_dates(self):
         snap = build([task("X", instruction="가" * 200 + "1"), task("X", instruction="가" * 200 + "2")])

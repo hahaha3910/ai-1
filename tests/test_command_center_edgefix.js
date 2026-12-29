@@ -33,7 +33,9 @@ function load(snapshot) {
   const body = { schema: 'command-center-mobile.snapshot.v1', generated_at: '2026-12-22T01:00:00+09:00', ...snapshot };
   const result = context.window.CommandCenterMobile.loadSnapshotText(JSON.stringify(body), 'fixture');
   assert.equal(result.ok, true, result.error);
-  return id => document.getElementById(id);
+  const get = id => document.getElementById(id);
+  get.api = context.window.CommandCenterMobile;
+  return get;
 }
 const ago = s => new Date(Date.parse('2026-12-22T01:00:00+09:00') - s * 1000).toISOString();
 const H = 3600;
@@ -136,4 +138,12 @@ test('an unproven agent is not counted as in progress and a known name is not re
   const $ = load({ agents: [{ id: 'bot1', name: '봇', state: 'working' }], messages: [{ id: 'm', sender: 'bot1', sender_raw: '봇', time: ago(100 * H) }] });
   assert.match($('agentSummary').textContent, /0\s+진행\s+1\s+진행 기록 · 최근 발신 없음/);
   assert.doesNotMatch($('messageList').textContent, /시트 표기/);
+});
+test('escaped secrets, bad offsets and over-long targets are refused', () => {
+  const $ = load({ agents: [{ id: 'z', last_sent_at: '2026-12-21T10:00:00+99:99' }] });
+  assert.match($('agentList').textContent, /마지막 발신 기록: 미확인/);
+  const text = '{"schema":"command-center-mobile.snapshot.v1","tasks":[{"id":"T","title":"-----BEG\\u0049N PRIVATE ' + 'KEY-----"}]}';
+  assert.equal($.api.loadSnapshotText(text, 'x').blocked, true);
+  assert.equal($.api.buildCommand({ type: 'STATUS_CHECK', target: 'A'.repeat(41) }).ok, false);
+  assert.equal($.api.buildCommand({ type: 'STATUS_CHECK', target: 'A'.repeat(40) }).ok, true);
 });
