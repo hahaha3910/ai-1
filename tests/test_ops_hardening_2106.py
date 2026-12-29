@@ -455,7 +455,10 @@ class FlakyBatchBackend(MemorySheetsBackend):
             item = self.failures.pop(0)
             if item is not None:
                 raise item
-        return {range_: super().get_values(range_) for range_ in ranges}
+        # Before 3.12 (PEP 709) a comprehension has its own scope, where zero-argument
+        # super() raises TypeError; bind the parent method first so 3.11 works too.
+        read_one = super().get_values
+        return {range_: read_one(range_) for range_ in ranges}
 
 
 class BlockingReadBackend(MemorySheetsBackend):

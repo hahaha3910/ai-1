@@ -1170,13 +1170,16 @@ class PcAssistPocTests(unittest.TestCase):
         assert isinstance(session.revoked_at_ts, float)
 
         # dataclasses.replace() cannot drop the revocation cell or rewrite any session field.
-        with self.assertRaises(ValueError):
+        # 3.13 raises TypeError where 3.11/3.12 raise ValueError. The message check keeps this
+        # strict: the call must be refused because the field is protected, not for another reason.
+        replace_errors = (ValueError, TypeError)
+        with self.assertRaisesRegex(replace_errors, "init=False"):
             dataclasses.replace(session, _revocation={})
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(replace_errors, "init=False"):
             dataclasses.replace(session, _revocation={"revoked": False})
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(replace_errors, "init=False"):
             dataclasses.replace(session, consent_granted=True)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(replace_errors, "init=False"):
             dataclasses.replace(session, ttl_sec=1800)
         with self.assertRaises(TypeError):
             dataclasses.replace(session)
