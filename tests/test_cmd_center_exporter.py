@@ -863,9 +863,10 @@ class RedactionTests(unittest.TestCase):
 
         for name, value in secrets.items():
             self.assertNotIn(value, text, name)
-        self.assertEqual(snap["meta"]["redactedCount"], 10)
+        # 끝 표시가 없는 개인키는 칸의 끝까지 지우므로 뒤따르는 이메일·전화가 한 번에 가려진다(10 → 8).
+        self.assertEqual(snap["meta"]["redactedCount"], 8)
         rows_text = json.dumps([snap["tasks"], snap["messages"]], ensure_ascii=False)
-        self.assertEqual(rows_text.count("[REDACTED]"), 10)
+        self.assertEqual(rows_text.count("[REDACTED]"), 8)
         self.assertEqual(exporter.scan_sensitive_text(text), [])
         self.assertEqual(_app_scan(text), [])
 

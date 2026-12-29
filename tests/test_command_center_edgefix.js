@@ -99,3 +99,41 @@ test('an in-progress row without a recent send is not shown as running', () => {
   assert.deepEqual(badges.map(b => /최근 발신 없음/.test(b.textContent)), [true, true, false]);
   assert.deepEqual(badges.map(b => b.className), ['badge tone-neutral', 'badge tone-neutral', 'badge tone-ok']);
 });
+test('impossible dates are unknown and times without an offset are KST', () => {
+  const $ = load({ generated_at: '2026-03-03T00:00:00+09:00', agents: [
+    { id: 'bad', last_sent_at: '2026-02-30' }, { id: 'day', last_sent_at: '2026-03-02' }, { id: 'local', last_sent_at: '2026-03-02 23:00' }] });
+  const text = $('agentList').children.map(c => c.textContent);
+  assert.match(text[0], /마지막 발신 기록: 미확인/);
+  assert.match(text[1], /1일 전 \(03-02 00:00 KST/);
+  assert.match(text[2], /1시간 전/);
+});
+test('last send is found before the message cap in old snapshots', () => {
+  const messages = [{ id: 'old', sender: 'a', time: ago(50 * H) }];
+  for (let i = 0; i < 250; i++) messages.push({ id: 'n' + i, sender: 'b', time: ago(H) });
+  const $ = load({ agents: [{ id: 'a' }], messages });
+  assert.match($('agentList').textContent, /마지막 발신 기록: 2일 전/);
+});
+test('future messages are listed apart from recent ones', () => {
+  const $ = load({ messages: [{ id: 'f', sender: 'a', time: ago(-H), text: 'FUTURE' }, { id: 'n', sender: 'a', time: ago(H), text: 'NOW' }] });
+  const rows = $('messageList').children.map(c => c.textContent);
+  assert.match(rows[0], /NOW/);
+  assert.match(rows[1], /최근 메시지로 치지 않음/);
+  assert.match(rows[2], /FUTURE/);
+});
+test('unknown cost, hidden approvals, capped duplicates and unresolved names are visible', () => {
+  const $ = load({ gates: { stop: false, main_unchanged: false, cost_krw: null },
+    approvals: [{ id: 'R1', text: 'x', withdrawn_by_requester: true }],
+    duplicate_tasks: [{ id: 'DUP', rows: 2, statuses: ['DONE', 'OPEN'], conflict_fields: ['status'] }],
+    aggregates: { approvals: { total: 3 }, costs: { reportRows: 2, recordedTotalKrw: null, unknownRows: 2 },
+      identity: { unresolvedCount: 1, unresolved: [{ name: 'Alex', candidates: ['a1'] }] } } });
+  assert.match($('approvalList').textContent, /사용자 확인 전까지 표시[\s\S]*외 2건 더 있음/);
+  assert.match($('duplicateList').textContent, /DUP[\s\S]*상태: DONE \/ OPEN/);
+  assert.match($('unresolvedList').textContent, /Alex[\s\S]*후보: a1/);
+  assert.doesNotMatch($('overviewGrid').textContent, /0원/);
+  assert.doesNotMatch($('gatePills').textContent + $('gateNote').textContent, /STOP=TRUE|무변경|0원/);
+});
+test('an unproven agent is not counted as in progress and a known name is not repeated', () => {
+  const $ = load({ agents: [{ id: 'bot1', name: '봇', state: 'working' }], messages: [{ id: 'm', sender: 'bot1', sender_raw: '봇', time: ago(100 * H) }] });
+  assert.match($('agentSummary').textContent, /0\s+진행\s+1\s+진행 기록 · 최근 발신 없음/);
+  assert.doesNotMatch($('messageList').textContent, /시트 표기/);
+});

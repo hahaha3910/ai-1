@@ -553,16 +553,29 @@
         messages.push(m);
       }
     }
+    // Taken before the display cap, so a chatty AI cannot push another one's last send out.
+    snap.latest_sent = Object.create(null);
+    messages.forEach(function (m) {
+      var ms = usableTime(m.time, refMs);
+      var key = 'id:' + m.sender;
+      if (m.sender && !isNaN(ms) && !(snap.latest_sent[key] >= ms)) snap.latest_sent[key] = ms;
+    });
     snap.messages = sortNewestFirst(messages, 'time', refMs).slice(0, MAX_ITEMS.messages);
 
-    function mapSummary(key, fields) {
+    function mapSummary(key, fields, source) {
       var out = [];
-      sliceItems(getOwn(raw, key, null), MAX_SUMMARY_ITEMS).forEach(function (r) {
+      sliceItems(getOwn(source || raw, key, null), MAX_SUMMARY_ITEMS).forEach(function (r) {
         if (!isRecord(r)) return;
         var item = Object.create(null);
         fields.forEach(function (f) { item[f] = cleanText(getOwn(r, f, ''), 200); });
         item.words = cleanList(getOwn(r, 'verdict_words', null), 5, 16);
         item.cost = cleanCount(getOwn(r, 'cost_krw', null), null);
+        item.rows = cleanCount(getOwn(r, 'rows', null), null);
+        item.statuses = cleanList(getOwn(r, 'statuses', null), 6, 24);
+        item.candidates = cleanList(getOwn(r, 'candidates', null), 5, 80);
+        item.fields = cleanList(getOwn(r, 'conflict_fields', null), 3, 16)
+          .filter(function (f) { return hasOwn(CONFLICT_LABELS, f); });
+        item.withdrawn = getOwn(r, 'withdrawn_by_requester', false) === true;
         out.push(item);
       });
       return out;
@@ -570,6 +583,10 @@
     snap.reports = mapSummary('reports', ['id', 'time', 'author', 'title']);
     snap.outputs = mapSummary('outputs', ['task_id', 'owner', 'status', 'ref', 'time']);
     snap.approvals = mapSummary('approvals', ['id', 'source', 'requester', 'text', 'time']);
+    snap.duplicates = mapSummary('duplicate_tasks', ['id']);
+    var agg = getOwn(raw, 'aggregates', null);
+    var ident = isRecord(agg) ? getOwn(agg, 'identity', null) : null;
+    snap.unresolved = mapSummary('unresolved', ['name'], isRecord(ident) ? ident : Object.create(null));
     snap.totals = readTotals(getOwn(raw, 'aggregates', null));
 
     return snap;
@@ -678,10 +695,22 @@
     if (typeof value !== 'string') return NaN;
     var s = value.trim();
     if (!s) return NaN;
-    var iso = s.replace(/\s+KST$/i, '+09:00').replace(/^(\d{4}-\d{2}-\d{2})[ ]+(\d{2}:\d{2})/, '$1T$2');
-    var ms = Date.parse(iso);
-    if (!isNaN(ms)) return ms;
-    return Date.parse(s);
+    // Strict calendar check: Date.parse turns 2026-02-30 into March 2 and reads a time
+    // without an offset in the phone's own zone. The sheet and the exporter use KST.
+    var m = /^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T ]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?\s*(Z|KST|[+-]\d{2}:?\d{2})?$/i.exec(s);
+    if (!m) return NaN;
+    var h = Number(m[4] || 0), mi = Number(m[5] || 0), sec = Number(m[6] || 0);
+    var day = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    if (day.getUTCFullYear() !== Number(m[1]) || day.getUTCMonth() !== Number(m[2]) - 1 ||
+        day.getUTCDate() !== Number(m[3]) || h > 23 || mi > 59 || sec > 59) return NaN;
+    var offset = 9 * 60;
+    var zone = (m[7] || 'KST').toUpperCase();
+    if (zone === 'Z') offset = 0;
+    else if (zone !== 'KST') {
+      offset = Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2));
+      if (zone.charAt(0) === '-') offset = -offset;
+    }
+    return day.getTime() + ((h * 60 + mi - offset) * 60 + sec) * 1000;
   }
 
   function refTimeMs(snapshot) {
@@ -770,8 +799,9 @@
     return ms >= 24 * HOUR_MS ? Math.floor(ms / (24 * HOUR_MS)) + '일' : Math.floor(ms / HOUR_MS) + '시간';
   }
 
-  function rawNameNote(raw, resolved) {
-    return raw && raw !== resolved ? '시트 표기: ' + raw : '';
+  function rawNameNote(raw, resolved, idx) {
+    var known = idx && hasOwn(idx.byId, resolved) ? idx.byId[resolved].name : '';
+    return raw && raw !== resolved && raw !== known ? '시트 표기: ' + raw : '';
   }
 
   function timeLabel(value, refMs) {
@@ -817,7 +847,7 @@
     clearNode(container);
     var snap = state.snapshot;
     if (!snap || !snap.gates) {
-      setText(note, '스냅샷을 불러오면 안전 게이트(STOP=TRUE · origin/main 무변경 · 0원)가 표시됩니다.');
+      setText(note, '스냅샷을 불러오면 안전 게이트(STOP · origin/main · 비용) 값이 표시됩니다.');
       container.appendChild(el('p', 'empty', '게이트 정보 없음'));
       return;
     }
@@ -835,7 +865,7 @@
     else addPill(container, '비용 ' + g.cost_krw + '원', 'tone-warn');
 
     if (snap.synthetic) addPill(container, '합성 샘플', 'tone-warn');
-    setText(note, (g.note || '안전 가드: STOP=TRUE · origin/main 무변경 · 0원') + ' · 스냅샷 입력값(실시간 확인 아님)');
+    setText(note, (g.note || '게이트 설명 없음') + ' · 스냅샷 입력값(실시간 확인 아님)');
   }
 
   function renderTracks() {
@@ -879,16 +909,17 @@
     if (isNaN(refMs)) return NaN;
     var best = parseTime(agent.last_sent_at);
     if (best > refMs) best = NaN;
-    var msgs = snap.messages || [];
-    for (var i = 0; i < msgs.length; i++) {
-      var m = msgs[i];
-      // Match only the recorded identifier, not a potentially ambiguous display name.
-      if (m.sender === agent.id && agent.id) {
-        var t = parseTime(m.time);
-        if (!isNaN(t) && t <= refMs && (isNaN(best) || t > best)) best = t;
-      }
-    }
+    // Match only the recorded identifier, not a potentially ambiguous display name.
+    var seen = agent.id ? snap.latest_sent['id:' + agent.id] : undefined;
+    if (seen !== undefined && seen <= refMs && (isNaN(best) || seen > best)) best = seen;
     return best;
+  }
+
+  // An IN_PROGRESS row alone is not evidence that the AI is running.
+  function isUnproven(agent, snap) {
+    if (agent.state !== 'working') return false;
+    var last = latestSentFor(agent, snap);
+    return isNaN(last) || isStaleAge(refTimeMs(snap) - last, snap);
   }
 
   function renderAgents() {
@@ -906,11 +937,12 @@
     counts.working = 0;
     counts.blocked = 0;
     counts.unknown = 0;
+    counts.unproven = 0;
     snap.agents.forEach(function (a) {
-      counts[a.state] += 1;
+      counts[isUnproven(a, snap) ? 'unproven' : a.state] += 1;
     });
-    [['waiting', '대기'], ['working', '진행'], ['blocked', '막힘'], ['unknown', '미확인']].forEach(function (pair) {
-      if (pair[0] === 'unknown' && counts.unknown === 0) return;
+    [['waiting', '대기'], ['working', '진행'], ['unproven', '진행 기록 · 최근 발신 없음'], ['blocked', '막힘'], ['unknown', '미확인']].forEach(function (pair) {
+      if ((pair[0] === 'unknown' || pair[0] === 'unproven') && counts[pair[0]] === 0) return;
       var card = el('div', 'summary-card');
       card.appendChild(el('span', 'num', counts[pair[0]]));
       card.appendChild(el('span', 'lbl', pair[1]));
@@ -927,8 +959,7 @@
       var row = el('div', 'row-between');
       row.appendChild(el('strong', null, agentLabel(a)));
       var last = latestSentFor(a, snap);
-      // An IN_PROGRESS row alone is not evidence that the AI is running.
-      var unproven = a.state === 'working' && (isNaN(last) || isStaleAge(refMs - last, snap));
+      var unproven = isUnproven(a, snap);
       row.appendChild(el('span', 'badge ' + (unproven ? 'tone-neutral' : STATE_TONES[a.state]),
         '업무 ' + STATE_LABELS[a.state] + (unproven ? ' 기록 · 최근 발신 없음' : ' 기록')));
       li.appendChild(row);
@@ -972,7 +1003,7 @@
         (registered === true ? '예' : registered === false ? '아니오' : '미확인') +
         ' · 확인 시각: ' + verifiedText));
       if (a.note) li.appendChild(el('p', 'meta-line', a.note));
-      li.setAttribute('aria-label', agentLabel(a) + ' 업무 기록 ' + STATE_LABELS[a.state]);
+      li.setAttribute('aria-label', agentLabel(a) + ' 업무 기록 ' + STATE_LABELS[a.state] + (unproven ? ', 최근 발신 없음' : ''));
       list.appendChild(li);
     });
   }
@@ -1033,7 +1064,7 @@
       if (t.id) meta.push(t.id);
       meta.push('담당: ' + (labelForAgent(t.owner, idx) || '미지정'));
       meta.push('상태: ' + (t.status || '미기록'));
-      var ownerNote = rawNameNote(t.owner_raw, t.owner);
+      var ownerNote = rawNameNote(t.owner_raw, t.owner, idx);
       if (ownerNote) meta.push(ownerNote);
       meta.push('갱신: ' + timeLabel(t.updated_at, refMs));
       li.appendChild(el('p', 'meta-line', meta.join(' · ')));
@@ -1060,19 +1091,29 @@
       if (bv === av) return 0;
       return bv > av ? 1 : -1;
     });
-    var shown = items.slice(0, MESSAGE_LIMIT);
-    if (!shown.length) {
+    var dated = items.filter(function (it) { return !isNaN(it.ms); });
+    var undated = items.filter(function (it) { return isNaN(it.ms); });
+    var shown = dated.slice(0, MESSAGE_LIMIT);
+    if (!items.length) {
       list.appendChild(el('li', 'empty', '메시지 데이터가 없습니다.'));
       return;
     }
+    if (undated.length) {
+      shown.push(null);
+      shown = shown.concat(undated.slice(0, MESSAGE_LIMIT));
+    }
     shown.forEach(function (it) {
+      if (!it) {
+        list.appendChild(el('li', 'notice-line', '시각이 미래이거나 확인되지 않은 메시지 ' + undated.length + '건 — 최근 메시지로 치지 않음'));
+        return;
+      }
       var m = it.msg;
       var li = el('li', 'card message-card');
       var row = el('div', 'row-between');
       row.appendChild(el('strong', null, labelForAgent(m.sender, idx) || m.sender || '보낸이 미기록'));
       row.appendChild(el('span', 'meta-line', isNaN(it.ms) ? timeLabel(m.time, refMs) : formatKst(it.ms, true) + ' KST'));
       li.appendChild(row);
-      var senderNote = rawNameNote(m.sender_raw, m.sender);
+      var senderNote = rawNameNote(m.sender_raw, m.sender, idx);
       if (senderNote) li.appendChild(el('p', 'meta-line', senderNote));
       if (m.subject) li.appendChild(el('p', 'msg-subject', m.subject));
       if (m.text) li.appendChild(el('p', 'msg-text', m.text));
@@ -1110,7 +1151,8 @@
     addSummaryCard(grid, countText(t.blocked, '건'), '막힘', t.blocked ? 'tone-danger' : '', 'taskSection');
     addSummaryCard(grid, countText(t.done, '건'), '완료 기록', '', 'taskSection');
     var hasCost = t.cost_rows !== null && t.cost_rows > 0;
-    addSummaryCard(grid, hasCost ? countText(t.cost_total, '원') : '미확인', '기록된 비용',
+    addSummaryCard(grid, hasCost ? countText(t.cost_total, '원') : '미확인',
+      '기록된 비용' + (hasCost && t.cost_unknown ? ' (미확인 ' + t.cost_unknown + '건 별도)' : ''),
       hasCost && t.cost_total > 0 ? 'tone-danger' : '', 'reportSection');
 
     var lines = [];
@@ -1147,17 +1189,39 @@
     });
   }
 
+  function renderIntegrity(snap) {
+    var box = byId('integrityDetails');
+    var count = snap ? snap.duplicates.length + snap.unresolved.length : 0;
+    box.hidden = count === 0;
+    renderSummaryList('duplicateList', snap ? snap.duplicates : [], '중복된 업무 ID가 없습니다.', function (li, d) {
+      li.appendChild(el('strong', null, d.id));
+      li.appendChild(el('p', 'meta-line', countText(d.rows, '행') + ' · ' + (d.fields.length
+        ? '서로 다름: ' + d.fields.map(function (f) { return CONFLICT_LABELS[f]; }).join('·') : '내용 동일') +
+        (d.statuses.length ? ' · 상태: ' + d.statuses.join(' / ') : '')));
+    });
+    renderSummaryList('unresolvedList', snap ? snap.unresolved : [], '확정하지 못한 이름이 없습니다.', function (li, u) {
+      li.appendChild(el('strong', null, u.name));
+      li.appendChild(el('p', 'meta-line', u.candidates.length ? '후보: ' + u.candidates.join(', ') : '등록표에 후보 없음'));
+    });
+  }
+
   function renderResults() {
     var snap = state.snapshot;
+    renderIntegrity(snap);
     renderSummaryList('approvalList', snap ? snap.approvals : [],
       snap && snap.totals.approvals === null
         ? '승인 요청 정보가 없는 스냅샷입니다(미확인).'
         : '명시적으로 등록된 승인 요청이 없습니다. 메시지 본문의 승인 언급은 세지 않습니다.',
       function (li, a, idx, refMs) {
         li.appendChild(el('strong', null, a.text || a.id));
+        if (a.withdrawn) li.appendChild(el('p', 'notice-line', '요청자가 철회했다고 기록함 · 사용자 확인 전까지 표시'));
         li.appendChild(el('p', 'meta-line', a.id + ' · 요청: ' + (labelForAgent(a.requester, idx) || '미기록') +
           ' · ' + timeLabel(a.time, refMs)));
       });
+    if (snap && snap.totals.approvals !== null && snap.totals.approvals > snap.approvals.length) {
+      byId('approvalList').appendChild(el('li', 'notice-line', '외 ' + (snap.totals.approvals - snap.approvals.length) +
+        '건 더 있음 — 시트에서 확인하세요.'));
+    }
     renderSummaryList('reportList', snap ? snap.reports : [], 'REPORT 입력이 없는 스냅샷입니다.', function (li, r, idx, refMs) {
       li.appendChild(el('strong', null, r.title || r.id));
       li.appendChild(el('p', 'meta-line', r.id + ' · ' + (labelForAgent(r.author, idx) || '작성자 미기록') + ' · ' + timeLabel(r.time, refMs)));

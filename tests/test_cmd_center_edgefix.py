@@ -180,10 +180,44 @@ class ApprovalAndCostTests(unittest.TestCase):
                 msg("G", sender_id="Sneaky", msg_type="APPROVAL_GRANTED", content="REQ-1")]
         self.assertEqual(len(build(None, rows, agents)["approvals"]), 1)
 
-    def test_requester_can_only_withdraw_its_own_request(self):
+    def test_withdrawal_is_shown_but_only_the_user_removes_the_request(self):
         withdraw = {"msg_type": "APPROVAL_WITHDRAWN", "content": "REQ-1 철회"}
-        self.assertEqual(self.pending(msg("W", sender_id="pickle-1", **withdraw)), ["REQ-1"])
-        self.assertEqual(self.pending(msg("W", **withdraw)), [])
+        request = msg("REQ-1", msg_type="APPROVAL_REQUEST")
+        own = build(None, [request, msg("W", **withdraw)])["approvals"]
+        other = build(None, [request, msg("W", sender_id="pickle-1", **withdraw)])["approvals"]
+        self.assertEqual([a["withdrawn_by_requester"] for a in own + other], [True, False])
+        self.assertEqual(self.pending(msg("W", sender_id="user", **withdraw)), [])
+
+    def test_lookalike_user_old_future_and_partial_ids_do_not_close(self):
+        grant = {"msg_type": "APPROVAL_GRANTED", "content": "REQ-1 승인"}
+        for sender in ("ｕｓｅｒ", "ＵＳＥＲ", "us\u200ber"):
+            with self.subTest(sender=ascii(sender)):
+                self.assertEqual(self.pending(msg("G", sender_id=sender, **grant)), ["REQ-1"])
+        for when in (ago(hours=2), ago(hours=-1), "", "모름"):
+            with self.subTest(when=when):
+                self.assertEqual(self.pending(msg("G", sender_id="user", created_at=when, **grant)), ["REQ-1"])
+        for text in ("REQ-1.1 승인", "REQ-1:retry 승인", "X/REQ-1 승인"):
+            with self.subTest(text=text):
+                self.assertEqual(self.pending(msg("G", sender_id="user", **{**grant, "content": text})), ["REQ-1"])
+        self.assertEqual(self.pending(msg("G", sender_id="user", **{**grant, "content": "REQ-1. 승인"})), [])
+
+    def test_annotated_approval_status_is_listed(self):
+        rows = [task(f"T{i}", status=s) for i, s in enumerate(
+            ("AWAITING APPROVAL", "awaiting_approval (user)", "APPROVAL_REQUIRED - 대기", "APPROVAL_REQUIRED_DONE", "OPEN"))]
+        self.assertEqual(sorted(a["id"] for a in build(rows)["approvals"]), ["T0", "T1", "T2"])
+
+    def test_gate_cost_never_contradicts_the_reports(self):
+        def gate(*costs):
+            reports = [{"id": f"R{i}", "capital_spent_krw": c, "api_cost_krw": "0"} for i, c in enumerate(costs)]
+            snap = build([task("T")], None, reports=reports)
+            return snap["gates"]["cost_krw"], snap["aggregates"]["costs"]["recordedTotalKrw"]
+        self.assertEqual(gate("0"), (0, 0))
+        self.assertEqual(gate("5000", "0"), (5000, 5000))
+        self.assertEqual(gate("미정"), (None, None))
+        self.assertEqual(gate("0", "미정"), (None, 0))
+        for bad in ("1,,2원", "0,5", "1,2345"):
+            self.assertIsNone(exporter._whole_krw(bad), bad)
+        self.assertEqual(exporter._whole_krw("1,234,567원"), 1234567)
 
     def test_non_numeric_cost_is_unknown_not_zero(self):
         reports = [
@@ -200,6 +234,47 @@ class ApprovalAndCostTests(unittest.TestCase):
         self.assertIsNone(snap["reports"][1]["cost_krw"])
 
 
+class PrivacyAndIdentityTests(unittest.TestCase):
+    def test_status_is_masked_before_it_is_normalized(self):
+        for raw in ("010-1234-" + "5678", "010 1234 " + "5678", "sk-" + "abcdefgh12345678", "Bearer " + "SYNTHabcdefgh12345678"):
+            with self.subTest(raw=raw[:4]):
+                self.assertEqual(build([task("T", status=raw)])["tasks"][0]["status"], "[REDACTED]")
+        self.assertEqual(build([task("T", status="DONE (2/3)")])["tasks"][0]["status"], "DONE")
+
+    def test_private_key_body_is_removed(self):
+        body = "QUJDREVGR0hJSktMTU5P" + "UA=="
+        head, tail = "-----BEGIN PRIVATE " + "KEY-----", "-----END PRIVATE " + "KEY-----"
+        for text in (f"{head} {body} {tail} 뒤", f"{head}\n{body}", f"{body} {tail}"):
+            with self.subTest(text=text[:12]):
+                self.assertNotIn(body, json.dumps(build([task("T", instruction=text)])))
+
+    def test_masked_or_truncated_ids_stay_separate(self):
+        long_id = "x-" * 45
+        names = ["a@" + "example.com", "b@" + "example.com", long_id + "1", long_id + "2"]
+        snap = build([task(f"T{i}", to_ai=n) for i, n in enumerate(names)], [msg("M", sender_id=names[0])], agents=[])
+        self.assertEqual(len(snap["agents"]), 4)
+        self.assertEqual(sum(1 for a in snap["agents"] if a["last_sent_at"]), 1)
+        ids = ["task-" + w + "-20261229-collaboration-" + "00012" for w in ("alpha", "beta")]
+        self.assertEqual(len({t["id"] for t in build([task(i) for i in ids])["tasks"]}), 2)
+        again = build([task(ids[0]), task(ids[0], status="DONE")])
+        self.assertEqual({t["duplicate_count"] for t in again["tasks"]}, {2})
+
+    def test_reserved_names_cannot_be_an_alias(self):
+        snap = build(None, [msg("M", sender_id="user")], [{"agent_id": "a", "display_name": "A", "aliases": "user;ALL"}])
+        self.assertEqual(by_id(snap["agents"])["a"]["last_sent_at"], "")
+        self.assertEqual(snap["messages"][0]["sender"], "user")
+
+    def test_late_difference_and_extreme_dates(self):
+        snap = build([task("X", instruction="가" * 200 + "1"), task("X", instruction="가" * 200 + "2")])
+        self.assertEqual(snap["duplicate_tasks"][0]["conflict_fields"], ["content"])
+        for when in ("9999-12-31T23:59:59+00:00", "0001-01-01T00:00:00+14:00", "2026-02-30"):
+            self.assertEqual(build([task("T", created_at=when)])["tasks"][0]["time_status"], "unknown", when)
+
+    def test_fraction_of_a_second_does_not_split_exporter_and_app(self):
+        when = (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S") + ".500+09:00"
+        self.assertIs(build([task("T", created_at=when)], stale_threshold_hours=1)["tasks"][0]["isStale"], True)
+
+
 class SinglePageTests(unittest.TestCase):
     def snapshot(self, text="합성"):
         return exporter.serialize_snapshot(exporter.build_snapshot([task("T", instruction=text)], None, generated_at=NOW))
@@ -211,6 +286,11 @@ class SinglePageTests(unittest.TestCase):
         self.assertNotIn('src="app.js"', html)
         self.assertIn("connect-src 'none'", html)
         self.assertNotIn("unsafe-inline", html)
+
+    def test_escaped_secret_is_found_after_decoding(self):
+        bad = self.snapshot().replace("합성", "a\\u0040" + "example.com")
+        with self.assertRaises(exporter.ExportError):
+            page.build_page(bad)
 
     def test_refuses_repo_paths_bad_schema_and_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:

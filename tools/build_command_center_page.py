@@ -41,7 +41,9 @@ def build_page(snapshot_text: str) -> str:
         raise exporter.ExportError("스냅샷이 올바른 JSON이 아닙니다.") from None
     if not isinstance(snapshot, dict) or snapshot.get("schema") != exporter.SCHEMA_ID:
         raise exporter.ExportError(f"schema 값이 {exporter.SCHEMA_ID} 이어야 합니다.")
-    if exporter.scan_sensitive_text(snapshot_text):
+    # \u0040 같은 이스케이프를 푼 값이 페이지에 들어가므로 원문과 푼 값을 모두 검사한다.
+    decoded = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    if exporter.scan_sensitive_text(snapshot_text) or exporter.scan_sensitive_text(decoded):
         raise exporter.ExportError("스냅샷에 민감정보 의심 패턴이 있어 중단했습니다.")
 
     html = (APP_DIR / "index.html").read_text(encoding="utf-8")
@@ -54,7 +56,7 @@ def build_page(snapshot_text: str) -> str:
     html = _replace_once(html, CSS_TAG, f"<style>{css}</style>")
     html = _replace_once(html, JS_TAG, "")
     # '<'를 \u003c로 바꾸면 데이터 안의 </script>나 <!-- 가 태그로 해석되지 않는다.
-    data = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    data = decoded.replace("<", "\\u003c")
     tail = f'<script type="application/json" id="embeddedSnapshot">{data}</script>\n<script>{js}</script>\n</body>'
     return _replace_once(html, "</body>", tail)
 

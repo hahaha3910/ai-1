@@ -59,6 +59,7 @@ APPROVAL_CLOSE_TYPES = frozenset({"APPROVAL_GRANTED", "APPROVAL_DENIED", "APPROV
 
 DANGEROUS_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 NOT_AGENT_IDS = frozenset({"", "all", "user", "none", "-"})
+RESERVED_SENDERS = frozenset({"user", "all"})
 STATUS_ORDER = ("OPEN", "IN_PROGRESS", "BLOCKED", "DONE")
 UNASSIGNED_TRACK = "UNASSIGNED"
 MIN_TOKEN_ENTROPY = 3.0
@@ -528,17 +529,44 @@ def scan_sensitive_text(text: str) -> list[dict[str, Any]]:
     return findings
 
 
+_KEY_LABEL = r"(?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----"
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN " + _KEY_LABEL + r".*?(?:-----END " + _KEY_LABEL + r"|\Z)", re.DOTALL | _ASCII_CI
+)
+_PRIVATE_KEY_TAIL_RE = re.compile(r"\A.*-----END " + _KEY_LABEL, re.DOTALL | _ASCII_CI)
+
+
+def _drop_private_key_blocks(text: str) -> tuple[str, int]:
+    """개인키는 머리말만이 아니라 본문까지 지운다. 한쪽 표시가 없으면 칸의 끝(처음)까지 지운다."""
+    if "-----" not in normalize_for_scan(text):
+        return text, 0
+    text, blocks = _PRIVATE_KEY_BLOCK_RE.subn(REDACTED, normalize_for_scan(text))
+    text, tails = _PRIVATE_KEY_TAIL_RE.subn(REDACTED, text)
+    return text, blocks + tails
+
+
 class _Redactor:
     """필드 정리 + 민감정보 마스킹 + 개수 누적."""
 
     def __init__(self) -> None:
         self.count = 0
+        self._idents: dict[str, int] = {}
 
     def text(self, value: Any, max_len: int = 500) -> str:
-        redacted, n = redact_text(value)
-        self.count += n
+        source, blocks = _drop_private_key_blocks(_to_text(value))
+        redacted, n = redact_text(source)
+        self.count += n + blocks
         collapsed = re.sub(r"\s+", " ", redacted).strip()
         return collapsed[:max_len]
+
+    def ident(self, value: Any, max_len: int) -> str:
+        """식별자용. 마스킹·절단으로 서로 다른 원문이 같은 이름이 되면 번호를 붙여 구분한다."""
+        full = self.text(value, MAX_INPUT_BYTES)
+        if REDACTED not in full and len(full) <= max_len:
+            return full
+        key = normalize_for_scan(_to_text(value)).strip()
+        suffix = f" #{self._idents.setdefault(key, len(self._idents) + 1)}"
+        return full[: max_len - len(suffix)] + suffix
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +611,11 @@ def parse_datetime_text(text: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
-    return dt.astimezone(KST)
+    # 화면에 적히는 정밀도(초)로 판정해야 변환기와 앱의 경과 판정이 같다.
+    try:
+        return dt.astimezone(KST).replace(microsecond=0)
+    except OverflowError:  # 0001년·9999년 끝처럼 시간대 변환이 불가능한 값
+        return None
 
 
 def normalize_timestamp(value: Any, redactor: _Redactor | None = None) -> tuple[str, datetime | None]:
@@ -903,10 +935,11 @@ def _map_tasks(
         time_status = _time_status(updated_dt, generated_dt)
         records.append(
             {
-                "id": redactor.text(raw_id, _LEN["id"]),
+                "id": redactor.ident(raw_id, _LEN["id"]),
                 "title": redactor.text(_pick(row, ("instruction", "title", "task", "content", "summary")), _LEN["title"]),
-                "owner": redactor.text(_pick(row, ("to_ai", "owner", "assignee", "target")), _LEN["id"]),
-                "status": redactor.text(normalize_status(raw_status), _LEN["status"]),
+                "owner": redactor.ident(_pick(row, ("to_ai", "owner", "assignee", "target")), _LEN["id"]),
+                # 상태 정규화가 구분자·대소문자를 바꾸면 번호·키 패턴이 풀리므로 마스킹이 먼저다.
+                "status": normalize_status(redactor.text(raw_status, _LEN["text"]))[: _LEN["status"]],
                 "updated_at": updated_iso,
                 "research_id": redactor.text(_pick(row, ("research_id", "track", "project")), _LEN["id"]),
                 "task_type": redactor.text(_pick(row, ("task_type", "type")), _LEN["short"]),
@@ -916,7 +949,8 @@ def _map_tasks(
                 # 미래·미확인 시각은 정렬과 트랙 최신시각의 근거로 쓰지 않는다.
                 "_updated_dt": updated_dt if time_status == "ok" else None,
                 "_raw_id": _to_text(raw_id).strip(),
-                "_from_ai": redactor.text(_pick(row, ("from_ai", "from", "requester")), _LEN["id"]),
+                "_raw_title": _to_text(_pick(row, ("instruction", "title", "task", "content", "summary"))).strip(),
+                "_from_ai": redactor.ident(_pick(row, ("from_ai", "from", "requester")), _LEN["id"]),
             }
         )
     return records
@@ -934,7 +968,11 @@ def _map_messages(
         time_iso, time_dt = normalize_timestamp(time_raw, redactor)
         time_status = _time_status(time_dt, generated_dt)
         msg_type = redactor.text(_pick(row, ("msg_type", "type")), _LEN["status"])
-        target = redactor.text(_pick(row, ("target_id", "target", "to_ai")), _LEN["id"])
+        target = redactor.ident(_pick(row, ("target_id", "target", "to_ai")), _LEN["id"])
+        raw_sender = _to_text(_pick(row, ("sender_id", "sender", "from_ai"))).strip()
+        sender = redactor.ident(raw_sender, _LEN["id"])
+        if sender.lower() in RESERVED_SENDERS and raw_sender.lower() != sender.lower():
+            sender = f"{sender} (유사 표기)"  # 전각·숨은 문자로 쓴 'user'를 진짜 user로 보이게 하지 않는다.
         subject_parts = []
         if msg_type:
             subject_parts.append(f"[{msg_type}]")
@@ -942,9 +980,10 @@ def _map_messages(
             subject_parts.append(f"→ {target}")
         records.append(
             {
-                "id": redactor.text(raw_id, _LEN["id"]),
+                "id": redactor.ident(raw_id, _LEN["id"]),
                 "time": time_iso,
-                "sender": redactor.text(_pick(row, ("sender_id", "sender", "from_ai")), _LEN["id"]),
+                "sender": sender,
+                "_raw_sender": raw_sender,
                 "subject": " ".join(subject_parts)[: _LEN["subject"]],
                 "text": redactor.text(_pick(row, ("content", "text", "message", "instruction")), _LEN["text"]),
                 "time_status": time_status,
@@ -961,14 +1000,14 @@ def _map_messages(
 def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redactor) -> dict[str, dict[str, Any]]:
     index: dict[str, dict[str, Any]] = {}
     for row in agent_rows:
-        agent_id = redactor.text(_pick(row, ("agent_id", "id")), _LEN["id"])
+        agent_id = redactor.ident(_pick(row, ("agent_id", "id")), _LEN["id"])
         if not agent_id:
             continue
         name = redactor.text(_pick(row, ("display_name", "name")), _LEN["name"]) or agent_id
         verified_iso, verified_dt = normalize_timestamp(_pick(row, ("last_verified_at", "last_active_at")), redactor)
         registered_raw = _to_text(_pick(row, ("is_connected",))).strip().lower()
         aliases = [
-            redactor.text(part, _LEN["name"])
+            redactor.ident(part, _LEN["name"])
             for part in re.split(r"[|;,\n]", _to_text(_pick(row, ("aliases", "alias"))))
             if part.strip()
         ]
@@ -981,7 +1020,7 @@ def _agent_sheet_index(agent_rows: Sequence[Mapping[str, Any]], redactor: _Redac
             "last_verified_at": verified_iso,
             "_verified_dt": verified_dt,
             # 같은 id의 행이 여럿이면 마지막 행을 표시하되, 별칭 근거와 행 수는 모두 남긴다.
-            "_alias_sources": (previous["_alias_sources"] if previous else []) + [name, *aliases],
+            "_alias_sources": (previous["_alias_sources"] if previous else []) + [redactor.ident(_pick(row, ("display_name", "name")), _LEN["name"]), *aliases],
             "_rows": (previous["_rows"] if previous else 0) + 1,
         }
     return index
@@ -1018,14 +1057,19 @@ class _AgentResolver:
                 names.extend(_alias_parts(source))
             for name in names:
                 key = _alias_key(name)
-                if key:
+                # 'user'·'ALL' 같은 예약 이름은 누구의 별칭도 될 수 없다.
+                if key and not self._reserved(name):
                     self._keys.setdefault(key, set()).add(agent_id)
+
+    @staticmethod
+    def _reserved(text: str) -> bool:
+        return _alias_key(text) in {_alias_key(name) for name in NOT_AGENT_IDS}
 
     def _lookup(self, text: str) -> set[str]:
         return self._keys.get(_alias_key(text), set())
 
     def resolve(self, raw: str) -> str:
-        if not raw or raw in self._ids:
+        if not raw or raw in self._ids or self._reserved(raw):
             return raw
         whole = self._lookup(raw)
         if len(whole) == 1:
@@ -1043,7 +1087,7 @@ class _AgentResolver:
         if exact:
             return sorted(exact)
         key = _alias_key(raw)
-        if len(key) < 2:
+        if len(key) < 2 or REDACTED in raw:
             return []
         return sorted({i for known, ids in self._keys.items() if known.startswith(key) for i in ids})
 
@@ -1061,7 +1105,7 @@ def _mark_duplicate_tasks(tasks: Sequence[dict[str, Any]]) -> list[dict[str, Any
             for label, values in (
                 ("status", {t["status"] for t in group}),
                 ("owner", {t["owner"] for t in group}),
-                ("content", {t["title"] for t in group}),
+                ("content", {t["_raw_title"] for t in group}),
             )
             if len(values) > 1
         ]
@@ -1077,12 +1121,28 @@ def _mark_duplicate_tasks(tasks: Sequence[dict[str, Any]]) -> list[dict[str, Any
 
 
 def _whole_krw(value: Any) -> int | None:
-    text = _to_text(value).strip().replace(",", "")
-    text = re.sub(r"\s*(?:원|KRW)$", "", text, flags=re.IGNORECASE)
-    return int(float(text)) if re.fullmatch(r"\d{1,12}(?:\.0+)?", text) else None
+    text = re.sub(r"\s*(?:원|KRW)$", "", _to_text(value).strip(), flags=re.IGNORECASE)
+    if not re.fullmatch(r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.0+)?", text):
+        return None
+    return int(text.split(".")[0].replace(",", ""))
 
 
 _VERDICT_RE = re.compile(r"(?<![A-Za-z0-9_])(PASS|FAIL|BLOCKED|NO-GO|CONDITIONAL)(?![A-Za-z0-9_])")
+
+
+def _report_cost(row: Mapping[str, Any]) -> int | None:
+    costs = [_whole_krw(row.get("capital_spent_krw")), _whole_krw(row.get("api_cost_krw"))]
+    return None if None in costs else sum(costs)  # type: ignore[arg-type]
+
+
+def _gate_cost(declared: int, report_rows: Sequence[Mapping[str, Any]]) -> tuple[int | None, str]:
+    """게이트 비용. 기록에 비용이 있으면 0원이라고 하지 않고, 못 읽은 칸이 있으면 미확인으로 둔다."""
+    costs = [_report_cost(row) for row in report_rows]
+    known = max(declared, sum(c for c in costs if c is not None))
+    unknown = costs.count(None)
+    if unknown:
+        return (known or None), f"비용 확인분 {known}원 + 미확인 {unknown}건"
+    return known, "0원" if known == 0 else f"비용 {known}원"
 
 
 def _map_reports(
@@ -1094,8 +1154,7 @@ def _map_reports(
     nonzero = 0
     unknown = 0
     for row in rows:
-        costs = [_whole_krw(row.get("capital_spent_krw")), _whole_krw(row.get("api_cost_krw"))]
-        cost = None if None in costs else sum(costs)  # type: ignore[arg-type]
+        cost = _report_cost(row)
         if cost is None:
             unknown += 1
         else:
@@ -1110,7 +1169,7 @@ def _map_reports(
                 "id": redactor.text(_pick(row, ("id", "report_id")), _LEN["id"]),
                 "time": time_iso,
                 "time_status": time_status,
-                "author": resolver.resolve(redactor.text(_pick(row, ("author_ai", "author")), _LEN["id"])),
+                "author": resolver.resolve(redactor.ident(_pick(row, ("author_ai", "author")), _LEN["id"])),
                 "title": title,
                 "verdict_words": sorted(set(_VERDICT_RE.findall(title + " " + body))),
                 "cost_krw": cost,
@@ -1121,34 +1180,50 @@ def _map_reports(
     latest = [{k: v for k, v in r.items() if not k.startswith("_")} for r in records[:MAX_SUMMARY_ITEMS]]
     return latest, {
         "reportRows": len(records),
-        "recordedTotalKrw": total,
+        # 읽을 수 있는 행이 하나도 없으면 0원이 아니라 미확인이다.
+        "recordedTotalKrw": total if len(records) > unknown else None,
         "nonzeroRows": nonzero,
         "unknownRows": unknown,
     }
 
 
+# 'REQ-1'이 'REQ-1.1'·'REQ-1:retry'·'X/REQ-1'의 일부로 일치하지 않게 한다.
+_ID_START = r"(?<![A-Za-z0-9_\-])(?<![A-Za-z0-9][.:/#])"
+_ID_END = r"(?![A-Za-z0-9_\-]|[.:/#][A-Za-z0-9])"
+# 'AWAITING_APPROVAL (user)'처럼 주석이 붙은 상태도 승인 대기로 센다.
+_APPROVAL_STATUS_RE = re.compile(r"(?:" + "|".join(sorted(APPROVAL_STATUSES)) + r")(?=$|_?[^A-Z0-9_])")
+
+
 def _pending_approvals(
     tasks: Sequence[Mapping[str, Any]], messages: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
-    """명시적 승인 요청 중 닫히지 않은 것. 승인·거절은 user 발신 기록만, 철회는 요청자 본인만 인정한다."""
-    items = [
-        {"id": t["id"], "source": "TASK", "requester": t["owner"], "text": t["title"], "time": t["updated_at"]}
-        for t in tasks
-        if t["status"] in APPROVAL_STATUSES
-    ]
-    closers = [m for m in messages if m["_msg_type"] in APPROVAL_CLOSE_TYPES]
+    """명시적 승인 요청 중 닫히지 않은 것. 요청 뒤에 온 user 발신 기록만 닫을 수 있다.
 
-    def closes(closer: Mapping[str, Any], request: Mapping[str, Any], token: re.Pattern[str]) -> bool:
-        # 원문 발신자로 비교한다. 별칭 해석으로 AI가 'user'가 되는 일이 없어야 한다.
-        by_user = closer["_raw_sender"].strip().lower() == "user"
-        own_withdrawal = closer["_msg_type"] == "APPROVAL_WITHDRAWN" and closer["sender"] == request["sender"]
-        return (by_user or own_withdrawal) and token.search(closer["_raw_text"]) is not None
+    요청자 본인의 철회도 화면에서 지우지 않고 표시만 한다(사용자가 확인하기 전까지 남는다).
+    """
+    items = [
+        {"id": t["id"], "source": "TASK", "requester": t["owner"], "text": t["title"], "time": t["updated_at"],
+         "withdrawn_by_requester": False}
+        for t in tasks
+        if _APPROVAL_STATUS_RE.match(t["status"])
+    ]
+    closers = [m for m in messages if m["_msg_type"] in APPROVAL_CLOSE_TYPES and m["_time_dt"] is not None]
+
+    def refers(closer: Mapping[str, Any], request: Mapping[str, Any], token: re.Pattern[str]) -> bool:
+        # 옛 승인이나 미래 시각 승인이 같은 id의 새 요청을 닫지 못하게 시간 순서를 확인한다.
+        return (
+            request["_time_dt"] is not None
+            and closer["_time_dt"] >= request["_time_dt"]
+            and token.search(closer["_raw_text"]) is not None
+        )
 
     for message in messages:
         if message["_msg_type"] not in APPROVAL_REQUEST_TYPES:
             continue
-        token = re.compile(r"(?<![A-Za-z0-9_\-])" + re.escape(message["_raw_id"]) + r"(?![A-Za-z0-9_\-])")
-        if any(closes(closer, message, token) for closer in closers):
+        token = re.compile(_ID_START + re.escape(message["_raw_id"]) + _ID_END)
+        related = [closer for closer in closers if refers(closer, message, token)]
+        # 정규화·별칭 해석 전의 원문 발신자로 비교한다. AI가 'user'로 해석되는 일이 없어야 한다.
+        if any(closer["_raw_sender"].lower() == "user" for closer in related):
             continue
         items.append(
             {
@@ -1157,6 +1232,9 @@ def _pending_approvals(
                 "requester": message["sender"],
                 "text": message["text"][: _LEN["note_long"]],
                 "time": message["time"],
+                "withdrawn_by_requester": any(
+                    c["_msg_type"] == "APPROVAL_WITHDRAWN" and c["sender"] == message["sender"] for c in related
+                ),
             }
         )
     return items
@@ -1226,13 +1304,13 @@ def build_snapshot(
     origin_clean = redactor.text(origin_main, _LEN["origin"])
     stop_txt = "STOP=TRUE" if stop else "STOP=FALSE"
     main_txt = "origin/main 무변경" if main_unchanged else "origin/main 변경 감지"
-    cost_txt = "0원" if cost_krw == 0 else f"비용 {cost_krw}원"
+    gate_cost, cost_txt = _gate_cost(int(cost_krw), reports_in)
     prefix = "합성 샘플" if synthetic else "로컬 파일 오프라인 변환"
     gates = {
         "stop": bool(stop),
         "main_unchanged": bool(main_unchanged),
         "origin_main": origin_clean,
-        "cost_krw": int(cost_krw),
+        "cost_krw": gate_cost,
         "note": f"{prefix} · {stop_txt} · {main_txt}({origin_clean}) · {cost_txt} · 외부 요청 0",
     }
 
@@ -1246,7 +1324,6 @@ def build_snapshot(
         task["owner"] = resolver.resolve(task["owner"])
         task["_from_ai"] = resolver.resolve(task["_from_ai"])
     for message in messages_full:
-        message["_raw_sender"] = message["sender"]
         message["sender_raw"] = message["sender"]
         message["sender"] = resolver.resolve(message["sender"])
     duplicate_tasks = _mark_duplicate_tasks(tasks_full)
