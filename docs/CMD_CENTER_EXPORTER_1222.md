@@ -195,10 +195,9 @@ text = exporter.serialize_snapshot(snapshot)                  # 최종 민감정
 - **마지막 발신 기록(12/24 변경)**: 해당 AI가 보낸 MESSAGES의 유효한 `created_at` 중 스냅샷 시각 이하의 최댓값. TASK 배정/수정 및 AGENTS 등록은 발신 증거가 아니다. 발신 기록이 없으면 미확인(null 또는 빈 문자열).
 - `agents[].last_sent_at` / `aggregates.agents[].lastSentAt`으로 명시하며 기존 `last_active_at` / `lastActivityAt`도 이제 발신 기록만 가리킨다.
 - `last_verified_at` / `lastVerifiedAt`과 `connection_registered` / `connectionRegistered`는 AGENTS에 기록된 확인 시각·연결 등록 여부이다. 현재 연결 또는 실행을 보장하지 않는다. 미래 확인 시각은 미확인.
-- AI `state`는 기존 TASK 상태 집계이며 실제 활동 여부가 아니다. AI `isStale`은 마지막 발신 기록 기준(72시간 초과)이며 기록 없음은 null이다.
-- **72시간+ 경과(`isStale`)**: `generated_at - updated_at > 72시간`이면 `true`. 정확히 72시간은
-  신선(`false`)으로 본다(앱의 `age > 3일`과 같은 경계). 시각을 해석할 수 없으면 `null`.
-  `aggregates.tasks.stale`·`unknownTime`·`staleTaskCount`는 그 결과에서 다시 센 값이다.
+- AI `state`는 기존 TASK 상태 집계이며 실제 활동 여부가 아니다. AI `isStale`은 마지막 발신 기록 기준(설정한 기준 이상, 기본 72시간)이며 기록 없음은 null이다.
+- **경과(`isStale`)**: `generated_at - updated_at >= 기준`이면 `true`. 기준은 `--stale-hours`(기본 72)이고 앱도 같은 규칙을 쓴다.
+  미래·해석 불가 시각은 `null`이며 활동 근거로 쓰지 않는다.
 - **트랙**: TASK를 `research_id`로 묶어 상태 건수만 적는다(`OPEN n · IN_PROGRESS n · BLOCKED n ·
   DONE n`). `status_tone`은 `BLOCKED`가 있으면 `danger`, `OPEN`·`IN_PROGRESS`가 있으면 `warn`,
   `DONE`만 있으면 `ok`, 없으면 `neutral`. 담당(`owner`)은 그 트랙에서 과제가 가장 많은 AI.
@@ -276,6 +275,19 @@ python3 -m unittest tests.test_security -v
 병합 트리의 `command-center-mobile/app.js` sha256이 `14cff743…`(a612e1c)일 때만 실행되고, 그 외에는 통과한
 자체 정적 규칙 테스트로 회귀를 막는다.
 
+## 12/29 보강 (GPT-LAB-1229-EDGEFIX)
+
+| 항목 | 동작 |
+|---|---|
+| 보고 입력 | `--reports PATH`. 최근 보고, 비용 합계, 읽지 못한 비용 건수를 만든다. 못 읽은 칸이 있으면 게이트 비용은 `null`(미확인) |
+| 중복 업무 | 병합·삭제하지 않는다. `duplicate_count`, `conflict_fields`(status·owner·content), `duplicate_tasks` |
+| 이름 확인 | `identity_status`(registered·ambiguous·unregistered·unlisted), `identity_candidates`, 원문은 `owner_raw`·`sender_raw` |
+| 가려진 식별자 | 마스킹이나 길이 제한으로 같아진 이름은 ` #번호`를 붙여 구분한다 |
+| 승인 | `APPROVAL_REQUEST` 메시지와 승인 대기 상태만 센다. 요청 뒤에 온, 발신자 원문이 `user`인 승인·거절·철회만 닫는다 |
+| 한 파일 화면 | `python tools/build_command_center_page.py --snapshot S.json --out 저장소밖.html`. 연구소 기록이 들어가므로 저장소 안에는 쓰지 않는다 |
+
+테스트: `python -m unittest tests.test_cmd_center_edgefix`, `node --test tests/test_command_center_edgefix.js`
+
 ## 한계
 
 - **오프라인 로컬 파일 변환 전용**이다. 시트·Apps Script·브리지·워커에 직접 연결하지 않고,
@@ -284,7 +296,9 @@ python3 -m unittest tests.test_security -v
 - 변환은 1회성이다. 관제실 앱의 5분 갱신은 메모리에 있는 스냅샷 텍스트를 다시 파싱할 뿐이며,
   새 스냅샷을 만들려면 이 스크립트를 다시 실행해야 한다.
 - TASK 시트에 없는 브랜치·커밋·게이트 세부는 비워 둔다. 추정 진행률·점수·예측은 만들지 않는다.
-- AI id는 시트에 적힌 문자열 그대로 쓴다(대소문자 별칭을 합치지 않는다).
+- AI 이름은 AGENTS 등록표와 유일하게 일치할 때만 등록 id로 읽는다. 모호하거나 없는 이름은 합치지 않고 후보만 표시한다.
+- 마스킹 규칙은 앱과 같은 범위다. 지역번호 전화, 대표번호, 해외 번호, 주민등록번호 모양, `password=값`, 한글 주소 이메일은 아직 잡지 못한다.
+- 발신자 이름은 시트에 적힌 글자다. 누군가 `user`라고 직접 적는 사칭은 이 도구만으로 구별할 수 없다.
 - 항목 상한(`tracks` 20 · `agents` 30 · `tasks` 200 · `messages` 200)과 필드 길이 상한이 모두
   적용된 정상 경로에서는 출력이 앱 입력 상한(500,000자 / 1.5MB) 아래로 유지된다. 스냅샷 크기
   검사는 직접 만든 스냅샷 등에 대비한 방어선으로 남는다.

@@ -2,6 +2,9 @@
 
 > **버전 번호 통합 메모 (2026-12-22, 5대 격리 트랙 main 병합 리허설)**: 각 격리 브랜치가 독립적으로 매긴 0.7.10~0.7.20 번호가 겹쳐(0.7.10·0.7.11·0.7.12·0.7.14 각 2회) 병합 순서대로 고유 번호를 다시 매겼다 — bridge `0.7.10`~`0.7.12`(변동 없음) · QUALITY-04 구 `0.7.14`→`0.7.13`, 구 `0.7.16`~`0.7.20`→`0.7.14`~`0.7.18` · Studio 구 `0.7.10`~`0.7.14`→`0.7.19`~`0.7.23`. 코드 상수(`CLI_VERSION` `0.7.12`·`0.7.13`)와 기존 설계 문서의 구 번호 표기는 원문 유지다.
 
+## Unreleased
+- 관제센터 활동 증거·경계 보강(GPT-LAB-1229-EDGEFIX): 배정과 실제 발신 분리, 경과 기준 통일(`>=`, 설정값 반영), 이름·업무 ID 중복 표시, 미래·미확인 시각 제외, 승인 요청은 사용자만 닫음, 못 읽은 비용은 미확인, 한 파일 화면 생성기 추가. 상세: `docs/CMD_CENTER_EXPORTER_1222.md`. main 병합·배포는 별도 승인.
+
 ## 0.7.23
 - STUDIO-MVP-01×04 격리 통합(`feat/studio-mvp-int-1221`, `4e3874e` 기준에 `2fdab09`를 `--no-ff` 병합 `26c21a3`·충돌 0) — `lab/studio_mvp04`(MOCK adapter·policy·CLI·slot_sync)와 `projects/ai-rd-lab/studio-mvp-01`(연동 슬롯) 통합 정렬, MUSE1-RP-031 `skill_cards_v2_slot.json` 통합 픽스처 편입, 비차단 메모 3건 보완, 누락 동적 수용 검증 실측. **0원 · `STOP=TRUE` 불변 · `origin/main@0bddb7a` 무변경 · 실PC/외부 전송/배포 0 · TASK 상태 무수정.**
   - **통합**: `2fdab09`(STUDIO-MVP-04 4커밋 708b51f→769b2dc→4da6deb→2fdab09, 10파일 +7,864줄)를 `4e3874e` 기반 브랜치에 병합. `lab/studio_mvp04/{contracts,policy,mock_adapters,cli,slot_sync}.py`·`tests/test_studio_mvp04_{mock,cli}.py`·`docs/STUDIO_MVP_04_MOCK_CONTRACT.md`·CHANGELOG 0.7.19~0.7.22 유입. 기존 `studio_integrations.js` 슬롯 계약 상수·게이트/전이 의미론 무변경(`slot_sync` 30/30).
