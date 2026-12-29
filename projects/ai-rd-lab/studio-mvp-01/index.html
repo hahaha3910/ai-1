@@ -147,6 +147,20 @@
     <p id="s5-req-empty" class="empty-state">아직 요구사항이 없습니다.</p>
     <p><button type="button" id="s5-req-add" class="btn ghost small">요구사항 추가</button></p>
     <div id="s5-errors" class="errors" role="alert" tabindex="-1"></div>
+    <section id="s5-assignments" class="card" aria-labelledby="h-s5-asg">
+      <h3 id="h-s5-asg">AI 직원별 업무 배정</h3>
+      <p id="s5-asg-manual" class="asg-manual">이 화면은 AI를 자동으로 부르지 않습니다. 배정문을 복사해 직접 전달하세요 (수동 협업 모드)</p>
+      <p class="hint">상태와 증거는 사람이 직접 기록한 값입니다. 증거가 있어야 완료로 바꿀 수 있습니다. 배정은 선택 사항입니다.</p>
+      <div id="s5-asg-warnings" role="status"></div>
+      <div id="s5-asg-body" class="req-list"></div>
+      <p id="s5-asg-empty" class="empty-state">아직 배정한 업무가 없습니다.</p>
+      <p class="row"><button type="button" id="s5-asg-add" class="btn ghost small">업무 배정 추가</button> <span id="s5-asg-count" class="muted"></span></p>
+      <div id="s5-asg-errors" class="errors" role="alert" tabindex="-1"></div>
+      <div id="s5-asg-preview-box" hidden>
+        <h4 id="s5-asg-preview-title">배정문</h4>
+        <pre id="s5-asg-preview" class="summary-preview" tabindex="0" aria-labelledby="s5-asg-preview-title"></pre>
+      </div>
+    </section>
     <div class="nav-row"><button type="button" class="btn ghost" data-prev="4">← 이전</button><button type="button" class="btn next" data-next="6">다음: 시제품 →</button></div>
   </section>
 

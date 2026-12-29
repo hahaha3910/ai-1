@@ -654,25 +654,222 @@
         var head = mk('div', 'req-head');
         head.appendChild(mk('strong', null, '요구사항 ' + (idx + 1)));
         var del = mk('button', 'btn ghost small', '삭제'); del.type = 'button';
-        del.addEventListener('click', function () { project.step5.requirements.splice(idx, 1); renderStep5(); touch(); renderStepper(); });
+        del.addEventListener('click', function () { var unlinked = C.removeRequirement(project, idx); renderStep5(); touch(); renderStepper(); if (unlinked) { toast('요구사항을 지워 업무 배정 ' + unlinked + '건의 연결을 해제했습니다.'); } });
         head.appendChild(del);
         card.appendChild(head);
         var l1 = mk('label', null, '요구사항'); l1.setAttribute('for', 's5-req-text-' + idx);
         card.appendChild(l1);
         var t1 = document.createElement('input'); t1.type = 'text'; t1.id = 's5-req-text-' + idx; t1.maxLength = 500; t1.value = item.text || '';
-        t1.addEventListener('input', function () { item.text = clampText(t1.value, 500); touch(); });
+        t1.addEventListener('input', function () { item.text = clampText(t1.value, 500); refreshAssignmentReqLabels(); touch(); });
         card.appendChild(t1);
         var l2 = mk('label', null, '수용기준 (측정 가능하게)'); l2.setAttribute('for', 's5-req-acc-' + idx);
         l2.style.marginTop = '8px';
         card.appendChild(l2);
         var t2 = document.createElement('textarea'); t2.id = 's5-req-acc-' + idx; t2.rows = 2; t2.maxLength = 500; t2.value = item.acceptance || '';
-        t2.addEventListener('input', function () { item.acceptance = clampText(t2.value, 500); touch(); });
+        t2.addEventListener('input', function () { item.acceptance = clampText(t2.value, 500); hideAssignmentPreview(); touch(); });
         card.appendChild(t2);
         wrap.appendChild(card);
       })(i);
     }
     byId('s5-req-empty').hidden = reqs.length > 0;
+    renderAssignments();
     if (!ui.showErrors[5]) { err('s5-errors', ''); } else { err('s5-errors', stepErrors(5)); }
+  }
+
+  // AI 직원별 업무 배정 — 수동 협업 모드. AI 호출은 없고 규칙은 StudioCore가 강제한다.
+  var CUSTOM_OWNER = 'custom:';
+  function assignmentReqLabel(no) {
+    var r = project.step5.requirements[no - 1];
+    var text = (r && r.text) || '(내용 없음)';
+    return '요구사항 ' + no + ' — ' + (text.length > 40 ? text.slice(0, 40) + '…' : text);
+  }
+  function refreshAssignmentReqLabels() {
+    var opts = document.querySelectorAll('#s5-asg-body option[data-req-no]');
+    for (var i = 0; i < opts.length; i++) { opts[i].textContent = assignmentReqLabel(Number(opts[i].value)); }
+    hideAssignmentPreview();
+  }
+  function hideAssignmentPreview() {
+    byId('s5-asg-preview-box').hidden = true;
+    byId('s5-asg-preview').textContent = '';
+  }
+  function renderAssignmentWarnings() {
+    var box = byId('s5-asg-warnings');
+    clear(box);
+    C.findSelfReviewWarnings(project).forEach(function (w) { box.appendChild(mk('p', 'warn-text', '경고: ' + w.message)); });
+  }
+  function assignmentOptions(sel, list, current) {
+    list.forEach(function (x) {
+      var o = mk('option', null, x.label); o.value = x.code; o.selected = x.code === current;
+      sel.appendChild(o);
+    });
+  }
+  function assignmentCell(grid, id, label, control) {
+    var cell = mk('div');
+    var lab = mk('label', null, label); lab.setAttribute('for', id);
+    control.id = id;
+    cell.appendChild(lab); cell.appendChild(control);
+    grid.appendChild(cell);
+    return cell;
+  }
+  function renderAssignments() {
+    var body = byId('s5-asg-body');
+    var list = project.step5.assignments;
+    clear(body);
+    err('s5-asg-errors', '');
+    hideAssignmentPreview();
+    byId('s5-asg-empty').hidden = list.length > 0;
+    byId('s5-asg-count').textContent = '배정 ' + list.length + ' / ' + C.MAX_ASSIGNMENTS;
+    for (var i = 0; i < list.length; i++) { body.appendChild(assignmentCard(i)); }
+    renderAssignmentWarnings();
+  }
+  function assignmentCard(idx) {
+    var row = project.step5.assignments[idx];
+    var pre = 's5-asg-' + idx + '-';
+    var errId = pre + 'errors';
+    var card = mk('div', 'req-item asg-item');
+    var head = mk('div', 'req-head');
+    head.appendChild(mk('strong', null, '배정 ' + (idx + 1)));
+    var del = mk('button', 'btn ghost small', '삭제'); del.type = 'button'; del.id = pre + 'delete';
+    del.setAttribute('aria-label', '배정 ' + (idx + 1) + ' 삭제');
+    del.addEventListener('click', function () {
+      try { C.removeAssignment(project, idx); } catch (e) { err(errId, e.message); return; }
+      renderAssignments(); touch();
+    });
+    head.appendChild(del);
+    card.appendChild(head);
+
+    // 규칙에 어긋나면 안내만 보이고 값은 바뀌지 않는다. 성공하면 true.
+    function change(field, value) {
+      try {
+        var res = C.setAssignmentField(project, idx, field, value);
+        statusSel.value = row.status;
+        recheck.hidden = !row.recheckRequired;
+        err(errId, res.statusReverted ? '증거를 지워 상태를 완료에서 대기로 되돌렸습니다.' : '');
+        hideAssignmentPreview();
+        renderAssignmentWarnings();
+        touch();
+        return true;
+      } catch (e) {
+        err(errId, e.message || String(e));
+        return false;
+      }
+    }
+
+    var grid = mk('div', 'asg-grid');
+    var ownerSel = document.createElement('select');
+    var none = mk('option', null, '담당을 고르세요'); none.value = ''; ownerSel.appendChild(none);
+    var isPreset = false;
+    C.ASSIGNMENT_OWNERS.forEach(function (o) {
+      var opt = mk('option', null, o.name + ' — ' + o.duty); opt.value = o.name;
+      if (o.name === row.owner) { opt.selected = true; isPreset = true; }
+      ownerSel.appendChild(opt);
+    });
+    var customOpt = mk('option', null, '직접 입력'); customOpt.value = CUSTOM_OWNER; ownerSel.appendChild(customOpt);
+    var ownerCell = assignmentCell(grid, pre + 'owner', '담당', ownerSel);
+    var ownerIn = document.createElement('input');
+    ownerIn.type = 'text'; ownerIn.id = pre + 'owner-custom'; ownerIn.maxLength = C.ASSIGNMENT_TEXT_LIMITS.owner;
+    ownerIn.autocomplete = 'off'; ownerIn.placeholder = '담당 이름'; ownerIn.className = 'asg-custom';
+    ownerIn.setAttribute('aria-label', '배정 ' + (idx + 1) + ' 담당 직접 입력');
+    if (row.owner && !isPreset) { customOpt.selected = true; ownerIn.value = row.owner; } else { ownerIn.hidden = true; }
+    ownerIn.addEventListener('input', function () { change('owner', ownerIn.value); });
+    ownerCell.appendChild(ownerIn);
+
+    var roleSel = document.createElement('select');
+    assignmentOptions(roleSel, C.ASSIGNMENT_ROLES, row.role);
+    roleSel.addEventListener('change', function () { if (!change('role', roleSel.value)) { roleSel.value = row.role; } });
+    assignmentCell(grid, pre + 'role', '역할', roleSel);
+    ownerSel.addEventListener('change', function () {
+      var custom = ownerSel.value === CUSTOM_OWNER;
+      ownerIn.hidden = !custom;
+      ownerIn.value = '';
+      change('owner', custom ? '' : ownerSel.value);
+      C.ASSIGNMENT_OWNERS.forEach(function (o) {
+        if (o.name === ownerSel.value && change('role', o.role)) { roleSel.value = o.role; }
+      });
+      if (custom) { ownerIn.focus(); }
+    });
+
+    var reqSel = document.createElement('select');
+    var noReq = mk('option', null, '연결 안 함'); noReq.value = '0'; reqSel.appendChild(noReq);
+    for (var r = 1; r <= project.step5.requirements.length; r++) {
+      var ro = mk('option', null, assignmentReqLabel(r)); ro.value = String(r); ro.setAttribute('data-req-no', '1');
+      ro.selected = row.requirementNo === r;
+      reqSel.appendChild(ro);
+    }
+    reqSel.addEventListener('change', function () { if (!change('requirementNo', Number(reqSel.value))) { reqSel.value = String(row.requirementNo); } });
+    assignmentCell(grid, pre + 'req', '연결할 요구사항 (선택)', reqSel);
+
+    var statusSel = document.createElement('select');
+    assignmentOptions(statusSel, C.ASSIGNMENT_STATUSES, row.status);
+    statusSel.addEventListener('change', function () { if (!change('status', statusSel.value)) { statusSel.value = row.status; } });
+    assignmentCell(grid, pre + 'status', '상태', statusSel);
+
+    var taskIn = document.createElement('textarea');
+    taskIn.rows = 2; taskIn.maxLength = C.ASSIGNMENT_TEXT_LIMITS.task; taskIn.value = row.task;
+    taskIn.addEventListener('input', function () { change('task', taskIn.value); });
+    assignmentCell(grid, pre + 'task', '할 일', taskIn).className = 'asg-wide';
+
+    var evIn = document.createElement('textarea');
+    evIn.rows = 2; evIn.maxLength = C.ASSIGNMENT_TEXT_LIMITS.evidence; evIn.value = row.evidence;
+    evIn.placeholder = '파일 이름, SHA-256 해시 또는 링크';
+    evIn.addEventListener('input', function () { change('evidence', evIn.value); });
+    assignmentCell(grid, pre + 'evidence', '증거 (완료하려면 필수)', evIn).className = 'asg-wide';
+    card.appendChild(grid);
+
+    var recheck = mk('p', 'warn-text', '불러온 기록에 증거가 없어 완료를 대기로 되돌렸습니다. 증거를 적은 뒤 다시 완료로 바꾸세요.');
+    recheck.id = pre + 'recheck';
+    recheck.hidden = !row.recheckRequired;
+    card.appendChild(recheck);
+    var errBox = mk('div', 'errors'); errBox.id = errId; errBox.setAttribute('role', 'alert');
+    card.appendChild(errBox);
+
+    var actions = mk('div', 'row');
+    var copyBtn = mk('button', 'btn small', '배정문 복사'); copyBtn.type = 'button'; copyBtn.id = pre + 'copy';
+    copyBtn.addEventListener('click', function () { exportAssignment(idx, errId, true); });
+    var dlBtn = mk('button', 'btn ghost small', '배정문 다운로드 (MD)'); dlBtn.type = 'button'; dlBtn.id = pre + 'download';
+    dlBtn.addEventListener('click', function () { exportAssignment(idx, errId, false); });
+    actions.appendChild(copyBtn); actions.appendChild(dlBtn);
+    card.appendChild(actions);
+    return card;
+  }
+  function copyText(text) {
+    function legacyCopy() {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      return ok;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, legacyCopy);
+    }
+    return Promise.resolve(legacyCopy());
+  }
+  function exportAssignment(idx, errId, copy) {
+    err(errId, '');
+    if (!guardExport(errId)) { return; }
+    var md;
+    try { md = C.buildAssignmentMd(project, idx); } catch (e) { err(errId, e.message || String(e)); return; }
+    byId('s5-asg-preview-title').textContent = '배정 ' + (idx + 1) + ' 배정문';
+    byId('s5-asg-preview').textContent = md;
+    byId('s5-asg-preview-box').hidden = false;
+    if (!copy) {
+      downloadBlob('studio-mvp-01-assignment-' + (idx + 1) + '-' + tsStamp() + '.md', md, 'text/markdown;charset=utf-8');
+      toast('배정문(MD)을 내보냈습니다. 담당에게 직접 전달하세요.');
+      return;
+    }
+    copyText(md).then(function (ok) {
+      if (ok) { toast('배정문을 복사했습니다. 담당에게 직접 붙여 넣어 전달하세요.'); }
+      else { err(errId, '자동 복사가 막혔습니다. 아래 배정문을 직접 선택해 복사하세요.'); }
+    });
+  }
+  // 불러온 데이터에서 신뢰하지 않고 되돌린 항목을 사용자에게 알린다.
+  function assignmentRecheckNotice() {
+    var nos = C.assignmentRecheckNumbers(project);
+    return nos.length ? '증거 없이 완료로 적힌 업무 배정(' + nos.join(', ') + '번)을 대기로 되돌렸습니다 — 5단계에서 증거를 적고 다시 완료로 바꾸세요.' : '';
   }
 
   // ------------------------------------------------------------------
@@ -1496,6 +1693,7 @@
     p.step3.chosenIdeaId = 'i' + (res.winnerIndex + 1);
     p.step4 = JSON.parse(JSON.stringify(sc.step4));
     p.step5 = JSON.parse(JSON.stringify(sc.step5));
+    p.step5.assignments = [];
     p.step6.problemId = problemId;
     p.step6.features = [];
     p.step6.artifactKey = '';
@@ -1594,8 +1792,10 @@
         setStep(1);
         setBanner('');
         var recheck = !!(project.step8 && project.step8.loop && project.step8.loop.recheckRequired);
-        if (recheck) {
-          var notice = '가져온 프로젝트의 승인 상태는 신뢰하지 않아 승인 대기로 되돌렸습니다 — 8단계에서 승인자 이름을 다시 적어 승인 게이트를 재확인하세요.';
+        var asgNotice = assignmentRecheckNotice();
+        if (recheck || asgNotice) {
+          var notice = !recheck ? '' : '가져온 프로젝트의 승인 상태는 신뢰하지 않아 승인 대기로 되돌렸습니다 — 8단계에서 승인자 이름을 다시 적어 승인 게이트를 재확인하세요.';
+          notice = [notice, asgNotice].filter(Boolean).join(' / ');
           setBanner(notice, 'info');
           toast('JSON에서 프로젝트를 복구했습니다. ' + notice);
         } else {
@@ -1713,7 +1913,9 @@
         slot.bundle = parsed.bundle;
         slot.bundleSource = '가져온 파일 ' + (file.name || '');
         renderSlotSkillCards();
-        slotStatus('가져옴 · ' + SI.DRAFT_LABEL + ' — 운영 승격 불가 · 외부 호출 0건');
+        var warns = (parsed.validation && parsed.validation.warnings) || [];
+        slotStatus('가져옴 · ' + SI.DRAFT_LABEL + ' — 운영 승격 불가 · 외부 호출 0건' +
+          (warns.length ? ' · 확인 필요 ' + warns.length + '건: ' + warns.join(' ') : ''));
       } catch (e) {
         slotErr('스킬 카드 번들 가져오기 실패: ' + (e && e.message ? e.message : String(e)));
       }
@@ -1934,6 +2136,12 @@
       renderStep5(); touch();
     });
 
+    byId('s5-asg-add').addEventListener('click', function () {
+      try { C.addAssignment(project); } catch (e) { err('s5-asg-errors', e.message || String(e)); return; }
+      renderAssignments(); touch();
+      byId('s5-asg-' + (project.step5.assignments.length - 1) + '-owner').focus();
+    });
+
     // 6단계
     byId('s6c-field-add').addEventListener('click', function () {
       ui.customFields.push({ label: '', type: 'text', required: false, optionsText: '' });
@@ -1993,6 +2201,7 @@
         if (project.step8 && project.step8.loop && project.step8.loop.recheckRequired) {
           initNotice = '저장된 초안의 승인 상태는 신뢰하지 않아 승인 대기로 되돌렸습니다 — 8단계에서 승인자 이름을 다시 적어 승인 게이트를 재확인하세요.';
         }
+        initNotice = [initNotice, assignmentRecheckNotice()].filter(Boolean).join(' / ');
         ui.customFields = ((project.step6.custom && project.step6.custom.fields) || []).map(function (f) {
           return { label: f.label || '', type: f.type || 'text', required: !!f.required, optionsText: (f.options || []).join(', ') };
         });

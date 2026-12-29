@@ -21,6 +21,7 @@
     similar: 100,
     objections: 100,
     requirements: 200,
+    assignments: 20,
     customFields: 20,
     reviews: 100,
     defects: 100,
@@ -63,6 +64,30 @@
     long: 4000,
     statement: 1000
   };
+
+  // AI 직원별 업무 배정(5단계) — 후보는 이름 제안일 뿐이며 직접 입력도 가능하다.
+  var ASSIGNMENT_OWNERS = [
+    { name: 'GPT', duty: '총괄·교차검토', role: 'lead' },
+    { name: 'Claude Code', duty: '개발', role: 'dev' },
+    { name: '피클1', duty: '개발·통합', role: 'dev' },
+    { name: '피클2', duty: '기능 검증', role: 'verify' },
+    { name: '피클3', duty: '보안 검증', role: 'verify' },
+    { name: '뮤즈1', duty: '스킬 연구', role: 'research' }
+  ];
+  var ASSIGNMENT_ROLES = [
+    { code: 'dev', label: '개발' },
+    { code: 'verify', label: '검증' },
+    { code: 'research', label: '연구' },
+    { code: 'lead', label: '총괄' }
+  ];
+  var ASSIGNMENT_STATUSES = [
+    { code: 'waiting', label: '대기' },
+    { code: 'active', label: '진행' },
+    { code: 'done', label: '완료' },
+    { code: 'failed', label: '실패' },
+    { code: 'blocked', label: '차단' }
+  ];
+  var ASSIGNMENT_TEXT_LIMITS = { owner: LIMITS.short, task: LIMITS.medium, evidence: LIMITS.medium };
 
   // ---------------------------------------------------------------------
   // 오류 타입
@@ -745,7 +770,7 @@
         result: null
       },
       step4: { similar: [], objections: [] },
-      step5: { requirements: [] },
+      step5: { requirements: [], assignments: [] },
       step6: {
         problemId: '',
         features: [],
@@ -899,6 +924,7 @@
         ['text', 'acceptance'].forEach(function (k) { checkStringField(reqItem, k, 'step5.requirements[' + rq + ']'); });
       }
     }
+    validateAssignmentsShape(p.step5);
     // step6
     checkStringField(p.step6, 'problemId', 'step6');
     checkStringField(p.step6, 'artifactKey', 'step6');
@@ -1238,7 +1264,10 @@
       similar: normalizeNamedObjects(src.step4.similar, ['name', 'what', 'difference']),
       objections: normalizeNamedObjects(src.step4.objections, ['objection', 'response'])
     };
-    out.step5 = { requirements: normalizeNamedObjects(src.step5.requirements, ['text', 'acceptance']) };
+    out.step5 = {
+      requirements: normalizeNamedObjects(src.step5.requirements, ['text', 'acceptance']),
+      assignments: normalizeAssignments(src.step5.assignments)
+    };
     // step6
     var customSrc = isPlainObject(src.step6.custom) ? src.step6.custom : {};
     var customFields = [];
@@ -1321,6 +1350,239 @@
     out.step8 = { loop: loopOut, pendingFix: pfOut, versionArtifacts: vaOut };
     out.step9 = { lastExportAt: fillString(src.step9, 'lastExportAt') };
     return out;
+  }
+
+  // ---------------------------------------------------------------------
+  // AI 직원별 업무 배정 (5단계 안의 수동 협업 모드)
+  // AI를 호출하지 않는다. 사람이 배정문을 복사해 전달하고, 상태·증거도 사람이 기록한다.
+  // 요구사항에는 id가 없으므로 순번(requirementNo, 0=연결 없음)으로 연결하고 삭제 시 함께 옮긴다.
+  // ---------------------------------------------------------------------
+  function isBlankEvidence(value) { return normalizeSensitiveText(value).trim() === ''; }
+  function assignmentsOf(project) {
+    var s5 = project && project.step5;
+    return (s5 && Array.isArray(s5.assignments)) ? s5.assignments : [];
+  }
+  function requirementsOf(project) { return (project.step5 && project.step5.requirements) || []; }
+  function labelOf(list, code) {
+    for (var i = 0; i < list.length; i++) { if (list[i].code === code) { return list[i].label; } }
+    return '';
+  }
+  function assignmentStatusLabel(code) { return labelOf(ASSIGNMENT_STATUSES, code); }
+  function assignmentRoleLabel(code) { return labelOf(ASSIGNMENT_ROLES, code); }
+  function assertAssignmentsEditable(project) {
+    if (project.stop === true) { throw new StudioError('STOP_ACTIVE', 'STOP이 켜져 있어 업무 배정을 바꿀 수 없습니다.'); }
+  }
+  function getAssignment(project, index) {
+    var list = assignmentsOf(project);
+    if (typeof index !== 'number' || !list[index]) { throw new StudioError('INVALID_ASSIGNMENT', '업무 배정을 찾을 수 없습니다.'); }
+    return list[index];
+  }
+
+  function validateAssignmentsShape(step5) {
+    var list = step5.assignments;
+    checkObjectArray(list, 'step5.assignments', IMPORT_LIMITS.assignments);
+    if (!Array.isArray(list)) { return; }
+    var reqCount = Array.isArray(step5.requirements) ? step5.requirements.length : 0;
+    for (var i = 0; i < list.length; i++) {
+      var row = list[i];
+      var path = 'step5.assignments[' + i + ']';
+      ['owner', 'role', 'task', 'status', 'evidence'].forEach(function (k) {
+        checkStringField(row, k, path);
+        var max = ASSIGNMENT_TEXT_LIMITS[k];
+        if (max && typeof row[k] === 'string' && row[k].length > max) { shapeError(path + '.' + k, '최대 ' + max + '자까지입니다.'); }
+      });
+      if (!isMissing(row.role) && !labelOf(ASSIGNMENT_ROLES, row.role)) { shapeError(path + '.role', '허용되지 않는 역할입니다.'); }
+      if (!isMissing(row.status) && !labelOf(ASSIGNMENT_STATUSES, row.status)) { shapeError(path + '.status', '허용되지 않는 상태입니다.'); }
+      if (!isMissing(row.recheckRequired) && typeof row.recheckRequired !== 'boolean') { shapeError(path + '.recheckRequired', '불리언이어야 합니다.'); }
+      var no = row.requirementNo;
+      if (!isMissing(no) && (typeof no !== 'number' || Math.floor(no) !== no || no < 0 || no > reqCount)) {
+        shapeError(path + '.requirementNo', '연결한 요구사항이 없습니다.');
+      }
+    }
+  }
+
+  // 증거 없는 완료는 신뢰하지 않는다 — 대기로 되돌리고 recheckRequired로 알린다(불러온 승인 처리와 같은 방식).
+  function normalizeAssignments(input) {
+    var out = [];
+    if (!Array.isArray(input)) { return out; }
+    for (var i = 0; i < input.length; i++) {
+      var src = input[i];
+      var row = {
+        owner: sanitizeText(fillString(src, 'owner'), ASSIGNMENT_TEXT_LIMITS.owner),
+        role: fillString(src, 'role', 'dev'),
+        task: sanitizeText(fillString(src, 'task'), ASSIGNMENT_TEXT_LIMITS.task),
+        requirementNo: typeof src.requirementNo === 'number' ? src.requirementNo : 0,
+        status: fillString(src, 'status', 'waiting'),
+        evidence: sanitizeText(fillString(src, 'evidence'), ASSIGNMENT_TEXT_LIMITS.evidence),
+        recheckRequired: false
+      };
+      if (isBlankEvidence(row.evidence)) {
+        if (row.status === 'done') {
+          row.status = 'waiting';
+          row.recheckRequired = true;
+        } else if (row.status === 'waiting') {
+          row.recheckRequired = src.recheckRequired === true;
+        }
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  function assignmentRecheckNumbers(project) {
+    var out = [];
+    assignmentsOf(project).forEach(function (row, i) { if (row.recheckRequired === true) { out.push(i + 1); } });
+    return out;
+  }
+
+  function addAssignment(project) {
+    assertAssignmentsEditable(project);
+    if (!Array.isArray(project.step5.assignments)) { project.step5.assignments = []; }
+    if (project.step5.assignments.length >= IMPORT_LIMITS.assignments) {
+      throw new StudioError('LIMIT_EXCEEDED', '업무 배정은 최대 ' + IMPORT_LIMITS.assignments + '개까지입니다.');
+    }
+    var row = { owner: '', role: 'dev', task: '', requirementNo: 0, status: 'waiting', evidence: '', recheckRequired: false };
+    project.step5.assignments.push(row);
+    return row;
+  }
+
+  function removeAssignment(project, index) {
+    assertAssignmentsEditable(project);
+    getAssignment(project, index);
+    project.step5.assignments.splice(index, 1);
+  }
+
+  // 한 칸을 바꾼다. 거부할 때는 예외를 던지고 행을 바꾸지 않는다.
+  // 반환 statusReverted=true: 완료 상태에서 증거를 지워 대기로 되돌렸다는 뜻.
+  function setAssignmentField(project, index, field, value) {
+    assertAssignmentsEditable(project);
+    var row = getAssignment(project, index);
+    var statusReverted = false;
+    if (field === 'owner' || field === 'task' || field === 'evidence') {
+      // 입력 중인 값이므로 앞뒤 공백은 남기고 제어문자·길이만 정리한다.
+      row[field] = String(isMissing(value) ? '' : value).replace(/\r\n?/g, '\n')
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').slice(0, ASSIGNMENT_TEXT_LIMITS[field]);
+      if (field === 'evidence') {
+        if (!isBlankEvidence(row.evidence)) {
+          row.recheckRequired = false;
+        } else if (row.status === 'done') {
+          row.status = 'waiting';
+          statusReverted = true;
+        }
+      }
+    } else if (field === 'role') {
+      if (!labelOf(ASSIGNMENT_ROLES, value)) { throw new StudioError('INVALID_ASSIGNMENT', '허용되지 않는 역할입니다.'); }
+      row.role = value;
+    } else if (field === 'status') {
+      if (!labelOf(ASSIGNMENT_STATUSES, value)) { throw new StudioError('INVALID_ASSIGNMENT', '허용되지 않는 상태입니다.'); }
+      if (value === 'done' && isBlankEvidence(row.evidence)) {
+        throw new StudioError('EVIDENCE_REQUIRED', '증거(파일·해시·링크)를 적어야 완료로 바꿀 수 있습니다.');
+      }
+      row.status = value;
+      row.recheckRequired = false;
+    } else if (field === 'requirementNo') {
+      if (typeof value !== 'number' || Math.floor(value) !== value || value < 0 || value > requirementsOf(project).length) {
+        throw new StudioError('INVALID_ASSIGNMENT', '연결할 요구사항이 없습니다.');
+      }
+      row.requirementNo = value;
+    } else {
+      throw new StudioError('INVALID_ASSIGNMENT', '바꿀 수 없는 항목입니다.');
+    }
+    return { statusReverted: statusReverted };
+  }
+
+  // 요구사항을 지우면서 배정 연결 순번을 맞춘다. 반환: 연결이 풀린 배정 수.
+  function removeRequirement(project, index) {
+    requirementsOf(project).splice(index, 1);
+    var no = index + 1;
+    var unlinked = 0;
+    assignmentsOf(project).forEach(function (row) {
+      if (row.requirementNo === no) { row.requirementNo = 0; unlinked += 1; }
+      else if (row.requirementNo > no) { row.requirementNo -= 1; }
+    });
+    return unlinked;
+  }
+
+  // 같은 요구사항에서 같은 담당이 개발과 검증을 모두 맡으면 경고한다(차단하지 않음).
+  // 이름은 전각·비가시 문자·공백·대소문자 차이를 무시하고 비교한다.
+  function findSelfReviewWarnings(project) {
+    var groups = Object.create(null);
+    var order = [];
+    assignmentsOf(project).forEach(function (row) {
+      var who = normalizeSensitiveText(row.owner).replace(/\s+/g, '').toLowerCase();
+      if (!who || !row.requirementNo || (row.role !== 'dev' && row.role !== 'verify')) { return; }
+      var key = row.requirementNo + ':' + who;
+      if (!groups[key]) {
+        groups[key] = { owner: sanitizeText(row.owner, ASSIGNMENT_TEXT_LIMITS.owner), requirementNo: row.requirementNo, dev: false, verify: false };
+        order.push(key);
+      }
+      groups[key][row.role] = true;
+    });
+    return order.map(function (k) { return groups[k]; }).filter(function (g) { return g.dev && g.verify; }).map(function (g) {
+      return {
+        owner: g.owner,
+        requirementNo: g.requirementNo,
+        message: '요구사항 ' + g.requirementNo + ': "' + g.owner + '"이(가) 개발과 검증을 모두 맡았습니다. 만든 사람과 검증하는 사람을 다르게 정해 주세요.'
+      };
+    });
+  }
+
+  function oneLine(value) { return sanitizeText(value).replace(/\s*\n\s*/g, ' '); }
+  function asQuote(value) { return sanitizeText(value).split('\n').map(function (x) { return '> ' + x; }).join('\n'); }
+
+  // 담당 AI에게 사람이 직접 전달하는 배정문. 여러 줄 입력은 인용으로 넣어 제한 조항과 섞이지 않게 한다.
+  function buildAssignmentMd(project, index) {
+    var row = getAssignment(project, index);
+    var owner = oneLine(row.owner);
+    if (!owner) { throw new StudioError('INVALID_ASSIGNMENT', '담당을 정해야 배정문을 만들 수 있습니다.'); }
+    if (!sanitizeText(row.task)) { throw new StudioError('INVALID_ASSIGNMENT', '할 일을 적어야 배정문을 만들 수 있습니다.'); }
+    var req = row.requirementNo ? requirementsOf(project)[row.requirementNo - 1] : null;
+    var L = [];
+    L.push('# 업무 배정문 — ' + owner + ' (' + assignmentRoleLabel(row.role) + ')');
+    L.push('');
+    L.push('> 수동 협업 모드: Studio는 AI를 자동으로 부르지 않습니다. 사람이 이 글을 복사해 담당에게 직접 전달합니다.');
+    L.push('');
+    L.push('- 배정 번호: ' + (index + 1));
+    L.push('- 담당: ' + owner);
+    L.push('- 역할: ' + assignmentRoleLabel(row.role));
+    L.push('- 현재 상태(사람이 기록): ' + assignmentStatusLabel(row.status));
+    L.push('');
+    L.push('## 주제');
+    L.push(asQuote(project.step1.topic || '(미작성)'));
+    L.push('');
+    L.push('## 문제정의 (HMW)');
+    L.push(asQuote(project.step2.statement || '(미작성)'));
+    L.push('');
+    L.push('## 할 일');
+    L.push(asQuote(row.task));
+    L.push('');
+    L.push('## 연결 요구사항과 수용기준');
+    if (req) {
+      L.push('요구사항 ' + row.requirementNo + ':');
+      L.push(asQuote(req.text || '(미작성)'));
+      L.push('');
+      L.push('수용기준:');
+      L.push(asQuote(req.acceptance || '(미작성)'));
+    } else {
+      L.push('- 연결된 요구사항이 없습니다. 완료 기준을 배정한 사람에게 먼저 확인하세요.');
+    }
+    L.push('');
+    L.push('## 증거 제출');
+    L.push('- 결과와 함께 파일 이름, 해시(SHA-256) 또는 링크 중 하나 이상을 제출하세요. 증거가 없으면 완료로 기록하지 않습니다.');
+    L.push('- 실행한 명령과 실제 결과(PASS/FAIL/BLOCKED)를 그대로 적으세요. 실행하지 않은 것은 통과로 적지 마세요.');
+    if (row.role === 'verify') { L.push('- 검증 담당은 자신이 만든 결과물을 검증하지 않습니다. 직접 만든 것이면 배정한 사람에게 알리세요.'); }
+    if (!isBlankEvidence(row.evidence)) {
+      L.push('');
+      L.push('지금까지 기록된 증거:');
+      L.push(asQuote(row.evidence));
+    }
+    L.push('');
+    L.push('## 제한');
+    L.push('- STOP=TRUE 유지: 운영 실행, 실제 PC 자동 조작, main 병합, 배포를 하지 않습니다.');
+    L.push('- 추가 비용 0원: 유료 API와 결제를 쓰지 않고, 승인 없이 설치하거나 권한을 넓히지 않습니다.');
+    L.push('- 합성(가상) 데이터만 사용하고 개인정보와 API 키를 넣지 않습니다.');
+    L.push('- 막히면 우회하지 말고 BLOCKED와 필요한 조치를 보고합니다.');
+    return L.join('\n') + '\n';
   }
 
   function validateStep(project, stepNo) {
@@ -1592,6 +1854,37 @@
   // ---------------------------------------------------------------------
   function mdCell(s) { return String(s === null || s === undefined ? '' : s).replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' '); }
 
+  // 배정이 0건이면 빈 배열을 돌려줘 기존 문서 출력이 그대로 유지된다.
+  function assignmentTableLines(project) {
+    var list = assignmentsOf(project);
+    if (list.length === 0) { return []; }
+    // 역슬래시 뒤의 | 가 칸을 나누지 않도록 역슬래시를 먼저 두 배로 만든다.
+    function cell(v) { return mdCell(oneLine(v).replace(/\\+(?=\|)/g, '$&$&')) || '-'; }
+    var L = ['', '### AI 직원별 업무 배정 (수동 협업 · 상태와 증거는 사람이 기록)',
+      '| 번호 | 담당 | 역할 | 할 일 | 요구사항 | 상태 | 증거 |', '|---|---|---|---|---|---|---|'];
+    list.forEach(function (row, i) {
+      L.push('| ' + (i + 1) + ' | ' + cell(row.owner) + ' | ' + assignmentRoleLabel(row.role) + ' | ' + cell(row.task) + ' | ' +
+        (row.requirementNo || '-') + ' | ' + assignmentStatusLabel(row.status) + ' | ' + cell(row.evidence) + ' |');
+    });
+    var warnings = findSelfReviewWarnings(project);
+    if (warnings.length) { L.push(''); }
+    warnings.forEach(function (w) { L.push('- 경고: ' + w.message); });
+    return L;
+  }
+  function assignmentSummaryLines(project) {
+    var list = assignmentsOf(project);
+    if (list.length === 0) { return []; }
+    var L = ['## AI 직원별 업무 배정 (수동 협업)'];
+    list.forEach(function (row) {
+      L.push('- [' + assignmentStatusLabel(row.status) + '] ' + (oneLine(row.owner) || '(담당 미정)') + ' (' + assignmentRoleLabel(row.role) + ') — ' +
+        (oneLine(row.task) || '(할 일 미작성)') + (row.requirementNo ? ' · 요구사항 ' + row.requirementNo : '') +
+        ' · 증거: ' + (oneLine(row.evidence) || '없음'));
+    });
+    findSelfReviewWarnings(project).forEach(function (w) { L.push('- 경고: ' + w.message); });
+    L.push('');
+    return L;
+  }
+
   function exportStatusLabel(project) {
     var loop = project.step8 && project.step8.loop;
     if (!loop) { return '작성 중 (반복 개선 미시작)'; }
@@ -1658,6 +1951,7 @@
       L.push((r + 1) + '. 요구사항: ' + reqs[r].text);
       L.push('   - 수용기준: ' + reqs[r].acceptance);
     }
+    L = L.concat(assignmentTableLines(p));
     L.push('');
     L.push('## 6. 시제품');
     L.push('- 문제 ID: ' + (p.step6.problemId || 'custom(사용자 정의)'));
@@ -1757,6 +2051,7 @@
     var reqs = p.step5.requirements || [];
     for (var r = 0; r < reqs.length; r++) { L.push((r + 1) + '. ' + reqs[r].text + ' — ' + reqs[r].acceptance); }
     L.push('');
+    L = L.concat(assignmentSummaryLines(p));
     L.push('## 시제품과 검증');
     L.push('- 시제품: 로컬 단일 HTML (' + ((p.step6.artifact && p.step6.artifact.html || '').length) + '자), 버튼·폼 동작 포함');
     if (loop) {
@@ -1814,6 +2109,16 @@
 
   // JSON 기록 — 승인 전에는 approved=false/status 그대로 남아 fail-closed를 드러낸다.
   // 편집 가능한 원본 Markdown(buildSourceMd)은 sourceMd(원문)와 sourceMdRef(참조 요약)로 함께 기록한다.
+  // 배정이 0건이면 project.step5.assignments 키를 빼서 기존 JSON 기록과 같은 모양을 유지한다.
+  function projectForRecord(project) {
+    if (assignmentsOf(project).length > 0 || !project.step5 || project.step5.assignments === undefined) { return project; }
+    var copy = {};
+    Object.keys(project).forEach(function (k) { copy[k] = project[k]; });
+    copy.step5 = {};
+    Object.keys(project.step5).forEach(function (k) { if (k !== 'assignments') { copy.step5[k] = project.step5[k]; } });
+    return copy;
+  }
+
   function buildRecord(project) {
     var loop = project.step8.loop;
     var finalArtifact = null;
@@ -1854,7 +2159,7 @@
         lines: sourceMd.split('\n').length
       },
       sourceMd: sourceMd,
-      project: project
+      project: projectForRecord(project)
     };
   }
 
@@ -1874,6 +2179,11 @@
     STEPS: STEPS,
     LIMITS: LIMITS,
     FIELD_TYPES: FIELD_TYPES,
+    MAX_ASSIGNMENTS: IMPORT_LIMITS.assignments,
+    ASSIGNMENT_OWNERS: ASSIGNMENT_OWNERS,
+    ASSIGNMENT_ROLES: ASSIGNMENT_ROLES,
+    ASSIGNMENT_STATUSES: ASSIGNMENT_STATUSES,
+    ASSIGNMENT_TEXT_LIMITS: ASSIGNMENT_TEXT_LIMITS,
     StudioError: StudioError,
     ApprovalRequiredError: ApprovalRequiredError,
     InvalidTransitionError: InvalidTransitionError,
@@ -1894,6 +2204,13 @@
     createEmptyProject: createEmptyProject,
     validateProjectShape: validateProjectShape,
     normalizeProject: normalizeProject,
+    addAssignment: addAssignment,
+    removeAssignment: removeAssignment,
+    setAssignmentField: setAssignmentField,
+    removeRequirement: removeRequirement,
+    assignmentRecheckNumbers: assignmentRecheckNumbers,
+    findSelfReviewWarnings: findSelfReviewWarnings,
+    buildAssignmentMd: buildAssignmentMd,
     validateStep: validateStep,
     stepStatusList: stepStatusList,
     normalizeCustomConfig: normalizeCustomConfig,

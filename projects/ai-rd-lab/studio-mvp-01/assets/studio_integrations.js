@@ -283,6 +283,13 @@
       var source = textOf(card.source).slice(0, TEXT_LIMITS.meta);
       var license = textOf(card.license).slice(0, TEXT_LIMITS.meta);
       var overlapNote = textOf(pickAliasField(card, 'overlap_note', ['overlapNote'])).slice(0, TEXT_LIMITS.meta);
+      // 형식은 통과해도 내용이 비면 품질을 판단할 수 없다 — 거부하지 않고 드러낸다.
+      var lacking = [];
+      if (!version) { lacking.push('버전'); }
+      if (!source) { lacking.push('출처'); }
+      if (!license) { lacking.push('라이선스'); }
+      if (!checklist.length) { lacking.push('체크리스트'); }
+      if (lacking.length) { warnings.push('[' + id + '] ' + lacking.join('·') + '이(가) 비어 있습니다.'); }
       if (steps) {
         for (var s = 0; s < steps.length; s++) {
           if (stepCoverage[steps[s]]) { warnings.push(steps[s] + '단계에 스킬 카드가 2장 이상 연결됩니다(첫 카드 사용).'); }
@@ -478,8 +485,10 @@
             cur.steps = parts.map(function (x) { return /^\d+$/.test(x) ? Number(x) : x; });
           } else if (key === 'prompt') {
             cur.prompt = val;
-          } else if (key === 'outputFormat') {
-            cur.outputFormat = val;
+          } else if (key === 'outputFormat' || key === 'version' || key === 'source' || key === 'license' || key === 'overlapNote') {
+            cur[key] = val;
+          } else if (key === 'dependencies') {
+            cur.dependencies = val.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
           }
         }
       }
@@ -494,6 +503,8 @@
         bundleId: meta.bundleId || 'imported-md-draft',
         title: meta.title || '가져온 스킬 카드 번들',
         author: meta.author || '',
+        version: meta.version || '',
+        note: meta.note || '',
         status: meta.status || 'DRAFT',
         syntheticOnly: meta.syntheticOnly === 'false' ? false : true,
         cards: cards
@@ -547,6 +558,8 @@
     L.push('- bundleId: ' + b.bundleId);
     L.push('- title: ' + flattenLine(b.title));
     L.push('- author: ' + flattenLine(b.author));
+    if (b.version) { L.push('- version: ' + flattenLine(b.version)); }
+    if (b.note) { L.push('- note: ' + flattenLine(b.note)); }
     L.push('- status: DRAFT');
     L.push('- syntheticOnly: true');
     L.push('');
@@ -556,6 +569,8 @@
       L.push('- steps: ' + c.steps.join(','));
       L.push('- prompt: ' + flattenLine(c.prompt));
       L.push('- outputFormat: ' + flattenLine(c.outputFormat));
+      ['version', 'source', 'license', 'overlapNote'].forEach(function (k) { if (c[k]) { L.push('- ' + k + ': ' + flattenLine(c[k])); } });
+      if (c.dependencies.length) { L.push('- dependencies: ' + c.dependencies.map(flattenLine).join(', ')); }
       L.push('### 질문');
       if (c.questions.length) { for (var q = 0; q < c.questions.length; q++) { L.push('- ' + flattenLine(c.questions[q])); } } else { L.push('- (없음)'); }
       L.push('### 체크리스트');

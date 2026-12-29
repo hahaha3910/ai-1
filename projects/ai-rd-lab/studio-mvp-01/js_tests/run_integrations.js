@@ -551,6 +551,19 @@ check('adapter_transition_unknown_tool_state',
   SI.transitionAdapterState('nope', 'UNCONNECTED', 'AUTH_REQUIRED', { stop: false }).code === 'UNKNOWN_TOOL' &&
   SI.transitionAdapterState('higgsfield', 'UNCONNECTED', 'CONNECTED', { stop: false }).code === 'INVALID_STATE');
 
+check('skill_md_roundtrip_keeps_provenance', (() => {
+  const back = SI.parseSkillCardBundleText(SI.exportSkillCardBundleMd(slotValidated.bundle), 'md');
+  if (!back.ok || back.validation.warnings.length || back.bundle.version !== slotValidated.bundle.version) { return false; }
+  return back.bundle.cards.every((c, i) => ['version', 'source', 'license', 'overlapNote'].every((k) => c[k] === slotValidated.bundle.cards[i][k]) &&
+    JSON.stringify(c.dependencies) === JSON.stringify(slotValidated.bundle.cards[i].dependencies));
+})());
+check('skill_empty_card_is_warned_not_silent', (() => {
+  const b = clone(slotDoc);
+  Object.assign(b.cards[0], { version: '', source: '', license: '', acceptance: [], checklist: [] });
+  const w = SI.validateSkillCardBundle(b);
+  return w.ok === true && w.warnings.length === 1 && ['버전', '출처', '라이선스', '체크리스트'].every((t) => w.warnings[0].includes(t));
+})());
+
 // ---------------------------------------------------------------------
 const failed = checks.filter((c) => !c.ok);
 const groupOf = (name) => name.startsWith('skill_') ? 'skill' : (name.startsWith('adapter_') ? 'adapter' : 'contract');

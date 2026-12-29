@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -364,6 +365,21 @@ class P2StaticContractTests(unittest.TestCase):
             "scan_sensitive_depth_limit_fail_closed",
         ):
             self.assertIn(token, runner, token)
+
+
+@unittest.skipUnless(studio_check.find_deno() or shutil.which("node"), "deno·node 없음 — BLOCKED(skip)")
+class AssignmentsJsTests(unittest.TestCase):
+    """AI 직원별 업무 배정 규칙 — Deno 또는 Node로 실제 실행."""
+
+    def test_assignment_runner_all_pass(self):
+        deno = studio_check.find_deno()
+        script = str(PROJECT_ROOT / "js_tests" / "run_assignments.js")
+        cmd = [deno, "run", "--no-remote", "--allow-read", script] if deno else [shutil.which("node"), script]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-800:] + proc.stderr[-800:])
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["failed"], 0)
+        self.assertGreaterEqual(res["passed"], 22)
 
 
 @unittest.skipUnless(studio_check.find_deno(), "deno 없음 — JS 실행 테스트 BLOCKED(skip)")
