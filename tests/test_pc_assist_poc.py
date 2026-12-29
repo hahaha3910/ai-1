@@ -1218,9 +1218,9 @@ class PcAssistPocTests(unittest.TestCase):
         # An expired session cannot be extended in place via replace().
         expiring = _base_session(selected_window_title="창", ttl_sec=60)
         assert compare_synthetic_snapshots(expiring, snap, snap, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex((ValueError, TypeError), "init=False"):
             dataclasses.replace(expiring, ttl_sec=1800)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex((ValueError, TypeError), "init=False"):
             dataclasses.replace(expiring, created_at_ts=1059.0)
         assert compare_synthetic_snapshots(expiring, snap, snap, now_ts=1060.0)["reason"] == "SESSION_EXPIRED"
 
