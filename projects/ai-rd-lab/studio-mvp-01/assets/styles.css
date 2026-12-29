@@ -16,6 +16,9 @@ code { background: #e8eef5; padding: 1px 5px; border-radius: 4px; font-size: .9e
 .skip { position: absolute; left: -9999px; top: 0; background: #1f6feb; color: #fff; padding: 8px 12px; z-index: 50; }
 .skip:focus { left: 8px; }
 :focus-visible { outline: 3px solid #0b3d91; outline-offset: 2px; }
+/* 어두운 헤더에서는 밝은 초점 테두리로 대비를 확보한다. */
+.app-header :focus-visible { outline-color: #ffd866; }
+main:focus { outline: none; }
 
 .app-header { background: #103b4a; color: #eaf4f8; padding: 18px 0 14px; }
 .app-header h1 { margin: 2px 0 6px; font-size: 1.45rem; }

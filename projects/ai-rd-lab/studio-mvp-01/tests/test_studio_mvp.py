@@ -584,5 +584,41 @@ class HandoffAndDocsTests(unittest.TestCase):
             self.assertIs(doc.get("syntheticOnly"), True, str(p))
 
 
+class AccessibilityMarkupTests(unittest.TestCase):
+    """STUDIO-UI-POLISH-1222 — 키보드·ARIA 정적 회귀 검사."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (PROJECT_ROOT / "index.html").read_text(encoding="utf-8")
+        cls.app = (PROJECT_ROOT / "assets" / "studio_app.js").read_text(encoding="utf-8")
+
+    def test_focus_targets_are_programmatically_focusable(self):
+        self.assertIn('<main id="main" class="wrap" tabindex="-1">', self.html)
+        for n in range(1, 10):
+            self.assertIn(f'<h2 id="h-step{n}" tabindex="-1">', self.html)
+            self.assertIn(f'<div id="s{n}-errors" class="errors" role="alert" tabindex="-1">', self.html)
+
+    def test_scrollable_previews_are_keyboard_reachable(self):
+        for pid in ("s9-summary-md", "slot-skill-output"):
+            self.assertRegex(self.html, rf'<pre id="{pid}"[^>]*tabindex="0" role="region" aria-label="[^"]+"')
+
+    def test_stepper_help_is_inside_header_landmark(self):
+        self.assertLess(self.html.index('id="stepper-help"'), self.html.index("</header>"))
+
+    def test_aria_id_references_resolve(self):
+        import re
+        ids = re.findall(r'\sid="([^"]+)"', self.html)
+        self.assertEqual(len(ids), len(set(ids)))
+        refs = re.findall(r'\s(?:for|aria-labelledby|aria-describedby)="([^"]+)"', self.html)
+        for ref in refs:
+            for one in ref.split():
+                self.assertIn(one, ids)
+
+    def test_keyboard_and_focus_wiring_present(self):
+        for needle in ("addEventListener('keydown', onStepperKeydown)", "goStep(target)",
+                       "'click', rememberDelete, true", "'click', restoreDeleteFocus"):
+            self.assertIn(needle, self.app)
+
+
 if __name__ == "__main__":
     unittest.main()
