@@ -373,10 +373,19 @@
 
   /* ---------- Snapshot sanitizing (whitelist -> null-prototype) ---------- */
 
+  // Masking only the header would leave the key body readable, so drop the whole block.
+  function dropPrivateKeyBlocks(s) {
+    var norm = normalizeForScan(s);
+    if (norm.indexOf('-----') < 0) return s;
+    return norm
+      .replace(/-----BEGIN (?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END (?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----|$)/gi, '[개인키 가림]')
+      .replace(/^[\s\S]*-----END (?:PGP PRIVATE KEY BLOCK|[A-Za-z ]*PRIVATE KEY)-----/i, '[개인키 가림]');
+  }
+
   function cleanText(value, maxLen) {
     if (typeof value !== 'string' && typeof value !== 'number') return '';
     var s = String(value).replace(CONTROL_CHAR_RE, ' ');
-    s = redactSensitive(s).replace(/\s+/g, ' ').trim();
+    s = redactSensitive(dropPrivateKeyBlocks(s)).replace(/\s+/g, ' ').trim();
     return s.slice(0, maxLen || 500);
   }
 
@@ -491,6 +500,7 @@
       a.identity = hasOwn(IDENTITY_LABELS, identity) ? identity : 'unlisted';
       a.candidates = cleanList(getOwn(r, 'identity_candidates', null), 5, 80);
       a.registry_rows = cleanCount(getOwn(r, 'registry_rows', 0), 0);
+      a.other_count = cleanCount(getOwn(r, 'other_status_count', 0), 0);
       a.open_task_count = cleanCount(getOwn(r, 'open_task_count', null), null);
       var rawCounts = getOwn(r, 'task_counts', null);
       a.counts = null;
@@ -680,7 +690,13 @@
       return { ok: false, blocked: false, error: '스냅샷은 JSON 객체여야 합니다.' };
     }
     // Escapes such as \u0040 hide a value from the raw-text scan, so scan the decoded text too.
-    findings = scanSensitiveText(JSON.stringify(raw));
+    var decoded;
+    try {
+      decoded = JSON.stringify(raw);
+    } catch (err) {
+      return { ok: false, blocked: false, error: '스냅샷 구조가 너무 깊어 검사할 수 없습니다.' };
+    }
+    findings = scanSensitiveText(decoded);
     if (findings.length > 0) {
       return {
         ok: false,
@@ -717,8 +733,8 @@
     var zone = (m[7] || 'KST').toUpperCase();
     if (zone === 'Z') offset = 0;
     else if (zone !== 'KST') {
-      if (Number(zone.slice(1, 3)) > 14 || Number(zone.slice(-2)) > 59) return NaN;
       offset = Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2));
+      if (offset > 14 * 60 || Number(zone.slice(-2)) > 59) return NaN;
       if (zone.charAt(0) === '-') offset = -offset;
     }
     return day.getTime() + ((h * 60 + mi - offset) * 60 + sec) * 1000;
@@ -982,9 +998,9 @@
         li.appendChild(el('p', 'notice-line', 'AGENTS에 같은 id가 ' + a.registry_rows + '행 있음 · 마지막 행을 표시'));
       }
       if (a.counts) {
-        var recorded = a.counts.OPEN + a.counts.IN_PROGRESS + a.counts.BLOCKED + a.counts.DONE;
+        var recorded = a.counts.OPEN + a.counts.IN_PROGRESS + a.counts.BLOCKED + a.counts.DONE + a.other_count;
         li.appendChild(el('p', 'meta-line', '업무 기록: 완료 ' + a.counts.DONE + ' / ' + recorded + '행 · 진행 ' +
-          a.counts.IN_PROGRESS + ' · 대기 ' + a.counts.OPEN + ' · 막힘 ' + a.counts.BLOCKED));
+          a.counts.IN_PROGRESS + ' · 대기 ' + a.counts.OPEN + ' · 막힘 ' + a.counts.BLOCKED + (a.other_count ? ' · 기타(승인 대기 등) ' + a.other_count : '')));
       }
       if (a.current.length) {
         var cur = el('ul', 'mini-list');
@@ -1375,7 +1391,7 @@
     if (!select) return;
     var snap = state.snapshot;
     var agents = snap ? snap.agents : [];
-    var sig = agents.map(function (a) { return a.id; }).join('|');
+    var sig = 'ids:' + agents.map(function (a) { return a.id; }).join('|');
     if (sig === state.targetSignature && select.options.length > 0) return;
     var current = select.value || 'ALL';
     clearNode(select);

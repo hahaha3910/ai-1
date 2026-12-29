@@ -574,6 +574,15 @@ class _Redactor:
 # ---------------------------------------------------------------------------
 
 
+def _exact_time(value: Any) -> datetime | None:
+    """초 아래까지 살린 시각. 승인과 요청의 앞뒤를 가릴 때만 쓴다."""
+    raw = _to_text(value).strip()
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]{5}(?:\.[0-9]+)?", raw):
+        return _parse_exact(raw)
+    serial = float(raw)
+    return datetime(1899, 12, 30, tzinfo=KST) + timedelta(days=serial) if 20000 <= serial < 80000 else None
+
+
 def _excel_serial_to_datetime(serial: float) -> datetime | None:
     if not (20000 <= serial < 80000):
         return None
@@ -617,6 +626,8 @@ def _parse_exact(text: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
+    if abs(dt.utcoffset() or timedelta()) > timedelta(hours=14):  # 실제로 없는 시간대
+        return None
     try:
         return dt.astimezone(KST)
     except OverflowError:  # 0001년·9999년 끝처럼 시간대 변환이 불가능한 값
@@ -927,7 +938,7 @@ def _map_tasks(
     records: list[dict[str, Any]] = []
     for index, row in enumerate(rows, start=2):
         raw_id = _pick(row, ("id", "task_id"))
-        if _to_text(raw_id).strip() == "":
+        if normalize_for_scan(_to_text(raw_id)).strip() == "":  # 숨은 문자만 있는 id도 빈 id다
             raise ExportError(f"TASK {index}번째 행에 id 값이 비어 있습니다.")
         raw_status = _pick(row, ("status", "state"))
         if _to_text(raw_status).strip() == "":
@@ -968,7 +979,7 @@ def _map_messages(
     records: list[dict[str, Any]] = []
     for index, row in enumerate(rows, start=2):
         raw_id = _pick(row, ("msg_id", "id"))
-        if _to_text(raw_id).strip() == "":
+        if normalize_for_scan(_to_text(raw_id)).strip() == "":  # 숨은 문자만 있는 id도 빈 id다
             raise ExportError(f"MESSAGES {index}번째 행에 msg_id 값이 비어 있습니다.")
         time_raw = _pick(row, ("created_at", "time", "timestamp", "created"))
         time_iso, time_dt = normalize_timestamp(time_raw, redactor)
@@ -995,7 +1006,7 @@ def _map_messages(
                 "time_status": time_status,
                 "_time_dt": time_dt if time_status == "ok" else None,
                 "_date_only": _is_date_only(time_raw),
-                "_exact_dt": (_parse_exact(time_raw) if isinstance(time_raw, str) else None) or time_dt,
+                "_exact_dt": _exact_time(time_raw) or time_dt,
                 "_row": index,
                 "_msg_type": _to_text(_pick(row, ("msg_type", "type"))).strip().upper(),
                 "_raw_id": _to_text(raw_id).strip(),
@@ -1381,9 +1392,9 @@ def build_snapshot(
                 if "status" not in task["conflict_fields"]:
                     settled[task["status"]] += 1
         current = sorted(
-            (t for t in owned if t["status"] in ("IN_PROGRESS", "BLOCKED", "OPEN")),
+            (t for t in owned if t["status"] != "DONE"),
             key=lambda t: (
-                ("IN_PROGRESS", "BLOCKED", "OPEN").index(t["status"]),
+                {"IN_PROGRESS": 0, "BLOCKED": 1, "OPEN": 3}.get(t["status"], 2),  # 2: 승인 대기 등 비표준 상태
                 -(t["_updated_dt"].timestamp() if t["_updated_dt"] else float("-inf")),
                 t["id"],
             ),
@@ -1432,6 +1443,7 @@ def build_snapshot(
                     {"id": t["id"], "title": t["title"], "status": t["status"]} for t in current[:MAX_CURRENT_TASKS]
                 ],
                 "open_task_count": len(current),
+                "other_status_count": len(owned) - sum(counts.values()),
                 "name": sheet_entry["name"] if sheet_entry else agent_id,
                 "role": sheet_entry["role"] if sheet_entry else "",
                 "state": state,
@@ -1501,9 +1513,11 @@ def build_snapshot(
         else:
             tone = "neutral"
         track_id = ("track-" + _slug(name))[: _LEN["id"]]
-        if track_id in used_track_ids:
-            suffix = f"-{seq}"
-            track_id = track_id[: _LEN["id"] - len(suffix)] + suffix
+        base_id, attempt = track_id, seq
+        while track_id in used_track_ids:
+            suffix = f"-{attempt}"
+            track_id = base_id[: _LEN["id"] - len(suffix)] + suffix
+            attempt += 1
         used_track_ids.add(track_id)
         track_items.append(
             (

@@ -147,3 +147,19 @@ test('escaped secrets, bad offsets and over-long targets are refused', () => {
   assert.equal($.api.buildCommand({ type: 'STATUS_CHECK', target: 'A'.repeat(41) }).ok, false);
   assert.equal($.api.buildCommand({ type: 'STATUS_CHECK', target: 'A'.repeat(40) }).ok, true);
 });
+test('a key body never reaches the command text and a vanished target is reset', () => {
+  const $ = load({ agents: [{ id: 'A' }] });
+  const head = '-----BEGIN PRIVATE ' + 'KEY-----', tail = '-----END PRIVATE ' + 'KEY-----';
+  const made = $.api.buildCommand({ type: 'CUSTOM', target: 'ALL', detail: head + '\nQUJDREVGRw==\n' + tail + ' 끝' });
+  assert.equal(made.ok, true);
+  assert.doesNotMatch(made.jsonLine + made.tsvLine, /QUJDREVGRw/);
+  assert.match(made.row.content, /끝/);
+  $('commandTarget').value = 'A';
+  $.api.loadSnapshotText(JSON.stringify({ schema: 'command-center-mobile.snapshot.v1', agents: [] }), 'x');
+  assert.equal($('commandTarget').value, 'ALL');
+});
+test('a very deeply nested snapshot never throws', () => {
+  const $ = load({});
+  const text = '{"schema":"command-center-mobile.snapshot.v1","x":' + '['.repeat(200000) + ']'.repeat(200000) + '}';
+  assert.doesNotThrow(() => $.api.loadSnapshotText(text, 'x')); // newer engines accept it, older ones refuse
+});

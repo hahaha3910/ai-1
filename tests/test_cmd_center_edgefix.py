@@ -213,6 +213,15 @@ class ApprovalAndCostTests(unittest.TestCase):
         self.assertEqual(left([grant, request]), 1)
         self.assertEqual(left([request, grant]), 0)
 
+    def test_hidden_character_id_is_an_empty_id(self):
+        with self.assertRaises(exporter.ExportError):
+            build(None, [msg("\u200b", msg_type="APPROVAL_REQUEST")])
+
+    def test_approval_wait_counts_as_the_owners_open_work(self):
+        agent = by_id(build([task("T", status="AWAITING_APPROVAL")])["agents"])["worker-a"]
+        self.assertEqual((agent["open_task_count"], agent["other_status_count"]), (1, 1))
+        self.assertEqual(agent["current_tasks"][0]["id"], "T")
+
     def test_annotated_approval_status_is_listed(self):
         rows = [task(f"T{i}", status=s) for i, s in enumerate(
             ("AWAITING APPROVAL", "awaiting_approval (user)", "APPROVAL_REQUIRED - 대기", "APPROVAL_REQUIRED_DONE", "OPEN", "AWAITING_APPROVAL - USER"))]
@@ -287,13 +296,15 @@ class PrivacyAndIdentityTests(unittest.TestCase):
         self.assertEqual(by_id(snap["agents"])["old"]["last_verified_at"], "")
         self.assertNotIn("ALL", by_id(snap["agents"]))
         self.assertEqual(len({t["id"] for t in snap["tracks"]}), 4)
+        clash = build([task(str(i), research_id=n) for i, n in enumerate(("A", "A-3", "a"))])
+        self.assertEqual(len({t["id"] for t in clash["tracks"]}), 3)
         with self.assertRaises(exporter.ExportError):
             exporter.sample_rows(datetime(1, 1, 1, tzinfo=exporter.KST))
 
     def test_late_difference_and_extreme_dates(self):
         snap = build([task("X", instruction="가" * 200 + "1"), task("X", instruction="가" * 200 + "2")])
         self.assertEqual(snap["duplicate_tasks"][0]["conflict_fields"], ["content"])
-        for when in ("9999-12-31T23:59:59+00:00", "0001-01-01T00:00:00+14:00", "2026-02-30"):
+        for when in ("9999-12-31T23:59:59+00:00", "0001-01-01T00:00:00+14:00", "2026-02-30", "2026-12-21T10:00:00+15:00"):
             self.assertEqual(build([task("T", created_at=when)])["tasks"][0]["time_status"], "unknown", when)
 
     def test_fraction_of_a_second_does_not_split_exporter_and_app(self):
