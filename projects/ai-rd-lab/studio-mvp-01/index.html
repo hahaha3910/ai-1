@@ -39,13 +39,13 @@
       <button type="button" id="btn-stop" class="btn danger">긴급 중지(STOP)</button>
     </div>
   </div>
+  <p id="stepper-help" class="sr-only">단계 버튼에서 좌우 화살표, Home, End 키로 이동하고 Enter 키로 단계를 엽니다.</p>
 </header>
 
 <div id="banner" class="banner" role="alert" hidden></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <nav id="stepper" class="stepper" aria-label="9단계 작업 흐름" aria-describedby="stepper-help"></nav>
-<p id="stepper-help" class="sr-only">단계 버튼에서 좌우 화살표, Home, End 키로 이동하고 Enter 키로 단계를 엽니다.</p>
 
 <main id="main" class="wrap" tabindex="-1">
 
@@ -263,7 +263,7 @@
     </div>
     <div id="s9-errors" class="errors" role="alert" tabindex="-1"></div>
     <h3>발표용 요약 미리보기</h3>
-    <pre id="s9-summary-md" class="summary-preview"></pre>
+    <pre id="s9-summary-md" class="summary-preview" tabindex="0" role="region" aria-label="발표용 요약 미리보기"></pre>
     <h3>데이터 백업·복구 안내</h3>
     <ul class="guide">
       <li><strong>자동 저장:</strong> 입력 내용은 이 브라우저의 <code>localStorage</code>(키 <code>studio-mvp-01:v1</code>)에 자동 저장됩니다. 외부로 전송되지 않습니다.</li>
@@ -306,7 +306,7 @@
       <button type="button" id="slot-skill-export-md" class="btn ghost">현재 번들 MD 다운로드</button>
     </div>
     <div id="slot-skill-status" class="muted" role="status" aria-live="polite"></div>
-    <pre id="slot-skill-output" class="summary-preview" aria-live="polite">아직 적용한 스킬 카드가 없습니다.</pre>
+    <pre id="slot-skill-output" class="summary-preview" tabindex="0" role="region" aria-label="스킬 카드 적용 결과" aria-live="polite">아직 적용한 스킬 카드가 없습니다.</pre>
     <div id="slot-skill-errors" class="errors" role="alert"></div>
 
     <h3>외부 도구 MOCK adapter 상태 계약 (0원 · STOP=TRUE 차단 확인)</h3>

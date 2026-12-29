@@ -47,7 +47,7 @@ def start_server(root: Path) -> tuple[socketserver.TCPServer, int]:
 def run(out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import expect, sync_playwright
     except Exception as exc:  # noqa: BLE001
         return {"schema": "studio-mvp-01-e2e/1", "syntheticOnly": True, "ok": False, "blocked": f"playwright import 실패: {exc}"}
 
@@ -94,7 +94,7 @@ def run(out_dir: Path) -> dict[str, Any]:
 
                 # ---------- B. 합성 예제 ① (최초 완주 예제) 불러오기 ----------
                 page.click("#btn-example-p1")
-                page.wait_for_function("document.getElementById('s1-topic').value.length > 0")
+                expect(page.locator("#s1-topic")).not_to_have_value("")
                 check("example_p1_loaded", "캠퍼스 시설" in page.input_value("#s1-topic"), page.input_value("#s1-topic"))
                 check("stepper_done_count", page.locator("#stepper button.done").count() >= 5,
                       f"done={page.locator('#stepper button.done').count()}")
@@ -335,7 +335,7 @@ def run(out_dir: Path) -> dict[str, Any]:
                 page.wait_for_timeout(100)
                 check("new_project_cleared", page.input_value("#s1-topic") == "")
                 page.set_input_files("#file-import", str(rec_path))
-                page.wait_for_function("document.getElementById('s1-topic').value.length > 0")
+                expect(page.locator("#s1-topic")).not_to_have_value("")
                 check("import_restores_project", "캠퍼스 시설" in page.input_value("#s1-topic"))
                 # L-05: 파일에서 불러온 APPROVED는 무검증 통과하지 않고 승인 게이트 재확인 상태로 돌린다.
                 imp_badge = page.inner_text("#badge-status")
@@ -1102,7 +1102,7 @@ def run(out_dir: Path) -> dict[str, Any]:
                 check("file_url_loads", page2.locator("#stepper button").count() == 9,
                       f"count={page2.locator('#stepper button').count()}")
                 page2.click("#btn-example-p1")
-                page2.wait_for_function("document.getElementById('s1-topic').value.length > 0")
+                expect(page2.locator("#s1-topic")).not_to_have_value("")
                 check("file_url_example_works", "캠퍼스 시설" in page2.input_value("#s1-topic"))
                 page2.locator("#stepper button").nth(7).click()
                 page2.click("#s8-auto-run")

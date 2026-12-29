@@ -598,6 +598,13 @@ class AccessibilityMarkupTests(unittest.TestCase):
             self.assertIn(f'<h2 id="h-step{n}" tabindex="-1">', self.html)
             self.assertIn(f'<div id="s{n}-errors" class="errors" role="alert" tabindex="-1">', self.html)
 
+    def test_scrollable_previews_are_keyboard_reachable(self):
+        for pid in ("s9-summary-md", "slot-skill-output"):
+            self.assertRegex(self.html, rf'<pre id="{pid}"[^>]*tabindex="0" role="region" aria-label="[^"]+"')
+
+    def test_stepper_help_is_inside_header_landmark(self):
+        self.assertLess(self.html.index('id="stepper-help"'), self.html.index("</header>"))
+
     def test_aria_id_references_resolve(self):
         import re
         ids = re.findall(r'\sid="([^"]+)"', self.html)
